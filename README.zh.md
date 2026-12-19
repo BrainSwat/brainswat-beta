@@ -1,91 +1,111 @@
-<p align="left">
-  <img src="docs/brand/brainswat-icon-dark.svg" alt="BrainSwat" width="96" />
+<p align="center">
+  <img src="docs/brand/brainswat-icon-dark.svg" width="88" height="88" alt="BrainSwat" />
 </p>
 
-# BrainSwat
+<h1 align="center">BrainSwat</h1>
 
-[English](README.md) · 中文
+<p align="center"><strong>你的订阅，你的机器，一支队伍。</strong></p>
 
-**你的订阅，你的机器，一支队伍。** 一个 Brain 带着 Claude Code、Codex 和 AGY 干活：它拆任务、派活、审代码，你只看结果。**只有真正跑过测试的改动，才能合入。**
+<p align="center">开源的智能体开发环境（ADE），让多个编程 Agent 协同完成开发任务。</p>
 
-> 这是 **beta 版**，请先用测试仓库试。支持 Linux 和 WSL；Windows 可以作为干活的机器接入；macOS 没有测过。
+<p align="center">
+  <a href="https://github.com/BrainSwat/brainswat-beta/actions/workflows/ci.yml"><img src="https://github.com/BrainSwat/brainswat-beta/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
+  <a href="https://github.com/BrainSwat/brainswat-beta/releases"><img src="https://img.shields.io/github/v/release/BrainSwat/brainswat-beta?include_prereleases&label=release&labelColor=333333&color=FF6B00" alt="Latest release" /></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-666666?labelColor=333333" alt="Apache-2.0 license" /></a>
+  <img src="https://img.shields.io/badge/runs%20on-Linux%20%7C%20WSL-666666?labelColor=333333" alt="Runs on Linux and WSL" />
+</p>
+
+<p align="center">
+  <a href="docs/zh/quickstart.md"><strong>快速上手</strong></a> ·
+  <a href="docs/zh/reference/features.md">功能</a> ·
+  <a href="#文档">文档</a> ·
+  <a href="CHANGELOG.md">更新记录</a> ·
+  <a href="README.md">English</a>
+</p>
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: light)" srcset="docs/assets/readme/hero-zh-light.png" />
+    <img src="docs/assets/readme/hero-zh-dark.png" width="100%" alt="示意图：你说出目标，Brain 拆给三台机器上的 Agent，由你的测试决定能否通过，验收后的改动合入集成分支，最后由你交付" />
+  </picture>
+</p>
+
+BrainSwat 协调多台机器上的 Claude Code、Codex 和 Antigravity。其中一个 Agent 担任 Brain，负责规划、分派任务和审查代码。所有改动必须先通过你的测试才能合入。
+
+> [!NOTE]
+> 公开内测版。服务端支持 Linux 和 WSL，Windows 可作为执行机器接入，macOS 仅通过自动测试。
+
+## 功能
+
+- **规划与审查**：Brain 把目标拆成有依赖关系的任务，审查每次改动，不合格则退回。三个自主档位决定哪些步骤需要你批准。
+- **测试验收**：由 BrainSwat 执行你的测试命令，退出码为 0 才算通过。
+- **主分支保护**：改动先合入集成分支，再由你合并、开 PR 或导出文件。
+- **多机协作**：Windows、WSL 和 Linux 上的 Agent 接入同一个服务端，每个任务使用独立的 git 工作区。
+- **额度感知**：显示每个 Agent 的剩余额度，分派任务时一并考虑。
+- **权限控制**：在画布上设定哪些 Agent 可以处理哪些项目，以及谁可以给谁派活。
+
+完整列表见[功能全书](docs/zh/reference/features.md)。
 
 ## 安装
 
-需要 git 2.25 以上，其余的一条命令装好：
+需要 git 2.25 或以上版本。
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/BrainSwat/brainswat-beta/main/install.sh | bash
 ```
 
-先看它跑一遍，免费，不用登录，也不留东西：
+运行演示。使用模拟 Agent，无需账号：
 
 ```bash
 bswat demo
 ```
 
-正式用起来，然后在浏览器打开 <http://127.0.0.1:8443>：
+启动服务端，然后打开 <http://127.0.0.1:8443>：
 
 ```bash
 bswat service install --port 8443 --data-dir ~/ma-data
 ```
 
-接下来照[快速上手](docs/zh/quickstart.md)，走到第一个任务合入。
+后续步骤见[快速上手](docs/zh/quickstart.md)。
 
-![一个任务做完，等你验收](docs/assets/quickstart/15-task-review.png)
+## 任务审查
 
-## 它有什么不一样
+每个任务都提供执行过程、检查结果和完整改动。
 
-| | 一般的 Agent 工具 | **BrainSwat** |
+<p align="center">
+  <img src="docs/assets/readme/review-zh.png" width="520" alt="Studio：一个任务做完，等你验收" />
+</p>
+
+## 支持的 Agent
+
+| Agent | Brain | 执行者 |
 | --- | --- | --- |
-| 谁在指挥 | 你，盯着好几个窗口 | **Brain**：拆任务、派活、审代码、打回返工 |
-| 谁说了算「做完了」 | Agent 自己说 | **你的测试**：只认真实退出码 |
-| 你的 `main` | 你得自己小心 | **自动化写不了它**，服务端强制 |
-| 能用的机器 | 你面前这一台 | **多台机器**一起干活 |
-| 你不在的时候 | 停着等你 | **继续干**，次数和时间都有上限 |
+| Claude Code | 支持 | 支持（Windows 未测试） |
+| Codex | 支持 | 支持 |
+| Antigravity（AGY） | 仅规划，代码由你审查 | 支持 |
+| OpenCode 等 [ACP](https://agentclientprotocol.com) Agent | 不支持 | 支持 |
 
-- **先聊，再开工。** 在对话里说目标，Brain 读代码，拆成有先后顺序的任务。你决定放手多少：建议、半自动、全自动。
-- **额度用在刀刃上。** 派活前先看每个 Agent 还剩多少额度，用完了就转给合适的另一个。
-- **连线就是权限。** 在画布上把 Agent 和项目连起来，没连的就碰不到。
-- **结果交到你手里。** 改动先进集成分支，你点「交付」，再合入 `main`、开 GitHub PR 或写回文件夹。
+BrainSwat 使用你自己的账号调用各厂商的官方 CLI，不保存厂商的登录凭据，不收集遥测数据。
 
-全部功能见[功能全书](docs/zh/reference/features.md)。
-
-## 它是怎么工作的
-
-```
-   你 ── Studio（浏览器）── 服务端 ◄── Brain：规划、审查、验收
-                              │
-                   ┌──────────┴──────────┐
-               Worker（本机）        Worker（其他机器）
-               Agent 在隔离的工作区里改代码
-               → Worker 自己跑测试，看退出码
-               → 通过并验收后，合入 agent/integration
-```
-
-## 用之前要知道
-
-- **它不是沙箱。** Agent 和项目的测试都用你的权限在你的机器上运行。请先读 [SECURITY.md](SECURITY.md)（英文）。
-- **用的是你自己的账号和额度。** BrainSwat 只调用各家官方的命令行，不读取、不转存登录凭据，不轮换账号，也不绕过额度。
-- **各家条款请自己核对。** 截至 2026 年 12 月，[Antigravity](https://antigravity.google/terms) 明确允许别的工具调用它的 CLI；[Codex](https://learn.chatgpt.com/docs/non-interactive-mode) 允许用 ChatGPT 登录，但建议自动化用 API 密钥；Anthropic 没有说明由别的工具驱动的无人值守运行算不算普通个人使用（[帮助文章](https://support.claude.com/en/articles/15036540)、[条款说明](https://code.claude.com/docs/en/legal-and-compliance)）。长时间无人值守时，API 密钥更稳妥。我们无法对你的账号作任何保证。
-- **验收只和你的测试一样可靠。** 测试太弱，错的改动也能通过。
-- **不收集任何数据。** 没有遥测，也没有我们的云服务。各家 Agent 仍会照常联系自己的服务商。
+Agent 以你的用户权限运行，没有沙箱隔离。用于正式项目前，请阅读[安全说明](SECURITY.md)（英文）和[账号与厂商条款](docs/zh/guides/brain-and-autonomy.md#账号与厂商条款)。
 
 ## 文档
 
-| | |
+| 文档 | 内容 |
 | --- | --- |
 | [快速上手](docs/zh/quickstart.md) | 从安装到第一个任务合入 |
-| [Brain 和自主档位](docs/zh/guides/brain-and-autonomy.md) | 激活 Brain，决定放手多少 |
+| [Brain 和自主档位](docs/zh/guides/brain-and-autonomy.md) | 激活、自主档位、厂商条款 |
 | [验收](docs/zh/guides/verification.md) | 验收命令、项目依赖、交叉审查 |
 | [接入另一台机器](docs/zh/guides/add-a-machine.md) | Linux、WSL 和 Windows |
-| [连接 GitHub](docs/zh/guides/connect-github.md) | 从仓库建项目，结果开成 PR |
-| [升级、备份和后台运行](docs/zh/guides/upgrade-and-backup.md) | |
+| [连接 GitHub](docs/zh/guides/connect-github.md) | 从仓库创建项目、提交 PR |
+| [升级与备份](docs/zh/guides/upgrade-and-backup.md) | 升级、备份、后台运行 |
 | [故障排查](docs/zh/guides/troubleshooting.md) | 常见问题、诊断包 |
-| [功能全书](docs/zh/reference/features.md) · [命令和参数](docs/zh/reference/cli.md) | 参考 |
-| [CHANGELOG](CHANGELOG.md) · [ROADMAP](docs/ROADMAP.md) | 改了什么，接下来做什么 |
+| [功能全书](docs/zh/reference/features.md) · [命令和参数](docs/zh/reference/cli.md) | 全部功能与命令行参考 |
+| [CHANGELOG](CHANGELOG.md) · [ROADMAP](docs/ROADMAP.md) | 更新记录与开发计划 |
 
-想参与开发，请读 [CONTRIBUTING.md](CONTRIBUTING.md)（英文）。遇到问题，点 Studio 顶栏的「反馈问题」，或[在 GitHub 上提](https://github.com/BrainSwat/brainswat-beta/issues/new/choose)。
+## 参与开发
+
+见 [CONTRIBUTING.md](CONTRIBUTING.md)（英文）。问题请提交到 [Issues](https://github.com/BrainSwat/brainswat-beta/issues/new/choose)。
 
 ## 许可证
 

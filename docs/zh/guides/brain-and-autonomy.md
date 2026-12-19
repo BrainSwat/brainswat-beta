@@ -14,7 +14,7 @@ Claude Code、Codex 和 AGY 都能当 Brain。目前用得最多、测得最全�
 2. 点「激活 Brain」，等四项检查都通过。
 3. 顶部出现「N 个 Agent 的说明文件待更新 · 同步」时，点「同步」，再写入。以后改了连线或说明，也要再同步一次。
 4. 选它怎么运行：
-   - **托管：** 在「高级配置」里打开托管。有事要处理时服务端才唤醒它，处理完就退出，空闲时不耗额度。用订阅账号长时间无人值守前，先看看[各家条款](../../../README.zh.md#用之前要知道)。
+   - **托管：** 在「高级配置」里打开托管。有事要处理时服务端才唤醒它，处理完就退出，空闲时不耗额度。用订阅账号长时间无人值守前，先看看[各家条款](#账号与厂商条款)。
    - **自己开着：** 在那个目录里启动 Claude Code，并允许 `.mcp.json` 里的 `ma-broker`。先同步，再启动。
 
 托管的 Brain 要审查代码时，它那台机器的 Worker 会先把改动取过来，所以 Brain 和服务端不在同一台机器上也能看到完整的 diff。万一没取到，或者 AGY 当 Brain（它的沙箱读不到取来的代码），Brain 不能合入这个改动，会转给你验收。自己开着的 Brain 由它自己取代码。
@@ -49,3 +49,9 @@ Claude Code、Codex 和 AGY 都能当 Brain。目前用得最多、测得最全�
 顶栏「需要你」会显示数字：等你批准的计划、等你验收的任务、Brain 的提问、暂停的批次。你手动派的任务归你验收，Brain 不会碰；想交给它，在对话的「批次」页里点「···」转给它。
 
 Brain 没反应时，见[故障排查](troubleshooting.md#brain)。
+
+## 账号与厂商条款
+
+BrainSwat 只调用各厂商的官方命令行，用的是你自己的账号和额度。它不读取、不转存登录凭据，不轮换账号，也不绕过额度。是否符合各厂商的条款，请自己核对。
+
+截至 2026 年 12 月，[Antigravity](https://antigravity.google/terms) 明确允许别的工具调用它的 CLI；[Codex](https://learn.chatgpt.com/docs/non-interactive-mode) 允许用 ChatGPT 登录，但建议自动化用 API 密钥；Anthropic 没有说明由别的工具驱动的无人值守运行算不算普通个人使用（[帮助文章](https://support.claude.com/en/articles/15036540)、[条款说明](https://code.claude.com/docs/en/legal-and-compliance)）。长时间无人值守时，API 密钥更稳妥。我们无法对你的账号作任何保证。

@@ -1,91 +1,111 @@
-<p align="left">
-  <img src="docs/brand/brainswat-icon-dark.svg" alt="BrainSwat" width="96" />
+<p align="center">
+  <img src="docs/brand/brainswat-icon-dark.svg" width="88" height="88" alt="BrainSwat" />
 </p>
 
-# BrainSwat
+<h1 align="center">BrainSwat</h1>
 
-English · [中文](README.zh.md)
+<p align="center"><strong>Your subscriptions, your machines, one team.</strong></p>
 
-**Your subscriptions, your machines, one team.** A Brain leads Claude Code, Codex and AGY: it splits the work, dispatches it and reviews the code, and you look at the result. **Only changes whose tests really ran can merge.**
+<p align="center">An open-source agentic development environment (ADE) for running coding agents as a team.</p>
 
-> This is a **beta**: start with a test repository. It runs on Linux and WSL, Windows machines can join as workers, and macOS is untested.
+<p align="center">
+  <a href="https://github.com/BrainSwat/brainswat-beta/actions/workflows/ci.yml"><img src="https://github.com/BrainSwat/brainswat-beta/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
+  <a href="https://github.com/BrainSwat/brainswat-beta/releases"><img src="https://img.shields.io/github/v/release/BrainSwat/brainswat-beta?include_prereleases&label=release&labelColor=333333&color=FF6B00" alt="Latest release" /></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-666666?labelColor=333333" alt="Apache-2.0 license" /></a>
+  <img src="https://img.shields.io/badge/runs%20on-Linux%20%7C%20WSL-666666?labelColor=333333" alt="Runs on Linux and WSL" />
+</p>
+
+<p align="center">
+  <a href="docs/en/quickstart.md"><strong>Quick start</strong></a> ·
+  <a href="docs/en/reference/features.md">Features</a> ·
+  <a href="#docs">Docs</a> ·
+  <a href="CHANGELOG.md">Changelog</a> ·
+  <a href="README.zh.md">中文</a>
+</p>
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: light)" srcset="docs/assets/readme/hero-en-light.png" />
+    <img src="docs/assets/readme/hero-en-dark.png" width="100%" alt="Illustration: you state a goal, the Brain splits it between agents on three machines, your tests decide what passes, accepted work merges into an integration branch, and you deliver it" />
+  </picture>
+</p>
+
+BrainSwat coordinates Claude Code, Codex and Antigravity across your machines. One agent acts as the Brain: it plans the work, assigns tasks and reviews the code. Every change must pass your tests before it merges.
+
+> [!NOTE]
+> Public beta. The server runs on Linux and WSL; Windows machines can join as workers. macOS passes automated tests only.
+
+## Features
+
+- **Planning and review.** The Brain splits a goal into ordered tasks, reviews each diff and returns work that falls short. Three autonomy levels control what needs your approval.
+- **Verification.** BrainSwat runs your test commands itself and accepts a task only on exit code 0.
+- **Protected main branch.** Changes merge into an integration branch. You deliver them by merging, opening a pull request or exporting files.
+- **Multiple machines.** Agents on Windows, WSL and Linux share one server. Each task runs in its own git worktree.
+- **Quota-aware dispatch.** Remaining quota is visible per agent and considered when tasks are assigned.
+- **Access control.** A canvas defines which agents can work on which projects and who can assign work to whom.
+
+See the [feature reference](docs/en/reference/features.md) for the full list.
 
 ## Install
 
-You need git 2.25 or later. One command installs everything else:
+Requires git 2.25 or later.
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/BrainSwat/brainswat-beta/main/install.sh | bash
 ```
 
-Watch it work once. This is free, needs no sign-in and leaves nothing behind:
+Run a demo. It uses a mock agent, so no account is needed:
 
 ```bash
 bswat demo
 ```
 
-To start using it, run this and open <http://127.0.0.1:8443>:
+Start the server and open <http://127.0.0.1:8443>:
 
 ```bash
 bswat service install --port 8443 --data-dir ~/ma-data
 ```
 
-The [quick start](docs/en/quickstart.md) takes you from there to a first merged task.
+Continue with the [quick start](docs/en/quickstart.md).
 
-![A finished task waiting for you to accept it](docs/assets/quickstart-en/15-task-review.png)
+## Task review
 
-## How it is different
+Each task shows its timeline, check results and full diff.
 
-| | Typical agent tools | **BrainSwat** |
+<p align="center">
+  <img src="docs/assets/readme/review-en.png" width="520" alt="Studio: a finished task waiting for you to accept it" />
+</p>
+
+## Supported agents
+
+| Agent | Brain | Executor |
 | --- | --- | --- |
-| Who is in charge | You, watching several windows | **The Brain**: splits tasks, dispatches, reviews, sends work back |
-| Who decides "done" | The agent says so | **Your tests**: real exit codes only |
-| Your `main` | Up to you to be careful | **Automation cannot write it**; the server enforces this |
-| Machines | The one in front of you | **Several machines** working together |
-| While you are away | Waits for you | **Keeps working**, with limits on attempts and time |
+| Claude Code | Yes | Yes (untested on Windows) |
+| Codex | Yes | Yes |
+| Antigravity (AGY) | Planning only; you review the code | Yes |
+| [ACP](https://agentclientprotocol.com) agents such as OpenCode | No | Yes |
 
-- **Talk first, then start.** State the goal in a conversation. The Brain reads the code and splits it into ordered tasks. You decide how far to let go: Suggest, Semi-auto or Full-auto.
-- **Quota goes where it counts.** The Brain checks what each agent has left before it dispatches, and work moves to a suitable agent when one runs out.
-- **Edges are permissions.** Connect agents and projects on a canvas. What is not connected cannot be touched.
-- **You deliver the result.** Changes go into an integration branch first. Click Deliver to merge into `main`, open a GitHub pull request or write the files back to a folder.
+BrainSwat calls each vendor's official CLI with your own account. It stores no vendor credentials and collects no telemetry.
 
-The [feature book](docs/en/reference/features.md) lists everything.
-
-## How it works
-
-```
-   You ── Studio (browser) ── server ◄── Brain: plans, reviews, accepts
-                                │
-                     ┌──────────┴──────────┐
-              Worker (this machine)   Worker (another machine)
-              agents change code in isolated worktrees
-              → the Worker runs the tests itself and reads the exit codes
-              → passed and accepted work merges into agent/integration
-```
-
-## Before you use it
-
-- **It is not a sandbox.** Agents and your project's tests run on your machines with your permissions. Read [SECURITY.md](SECURITY.md) first.
-- **It uses your own accounts and quota.** BrainSwat only runs each vendor's official command line. It does not read or store their credentials, rotate accounts or get around limits.
-- **Check each vendor's terms yourself.** As of December 2026, [Antigravity](https://antigravity.google/terms) expressly allows other tools to run its CLI. [Codex](https://learn.chatgpt.com/docs/non-interactive-mode) allows a ChatGPT sign-in but recommends an API key for automation. Anthropic does not say whether unattended runs driven by another tool count as ordinary individual use ([help article](https://support.claude.com/en/articles/15036540), [legal page](https://code.claude.com/docs/en/legal-and-compliance)). For long unattended runs an API key is the safer choice. We cannot make promises about your account.
-- **Acceptance is only as good as your tests.** With weak tests, a wrong change can pass.
-- **Nothing is collected.** There is no telemetry and no cloud service of ours. Each agent still talks to its own vendor as usual.
+Agents run with your user permissions and are not sandboxed. Read [Security](SECURITY.md) and [Accounts and vendor terms](docs/en/guides/brain-and-autonomy.md#accounts-and-vendor-terms) before using it on real projects.
 
 ## Docs
 
-| | |
+| Guide | Contents |
 | --- | --- |
 | [Quick start](docs/en/quickstart.md) | From installing to a first merged task |
-| [The Brain and its autonomy levels](docs/en/guides/brain-and-autonomy.md) | Activate a Brain and decide how far to let go |
+| [The Brain and its autonomy levels](docs/en/guides/brain-and-autonomy.md) | Activation, autonomy levels, vendor terms |
 | [Verification](docs/en/guides/verification.md) | Checks, project dependencies, cross-review |
 | [Add another machine](docs/en/guides/add-a-machine.md) | Linux, WSL and Windows |
 | [Connect GitHub](docs/en/guides/connect-github.md) | Create projects from repositories, deliver pull requests |
-| [Upgrades, backups and running in the background](docs/en/guides/upgrade-and-backup.md) | |
+| [Upgrades and backups](docs/en/guides/upgrade-and-backup.md) | Upgrading, backups, background service |
 | [Troubleshooting](docs/en/guides/troubleshooting.md) | Common problems, the diagnostics file |
-| [Feature book](docs/en/reference/features.md) · [Commands and options](docs/en/reference/cli.md) | Reference |
-| [CHANGELOG](CHANGELOG.md) · [ROADMAP](docs/ROADMAP.md) (Chinese) | What changed, what comes next |
+| [Feature book](docs/en/reference/features.md) · [Commands and options](docs/en/reference/cli.md) | Full feature list and CLI reference |
+| [CHANGELOG](CHANGELOG.md) · [ROADMAP](docs/ROADMAP.md) (Chinese) | Release notes and plans |
 
-To contribute, read [CONTRIBUTING.md](CONTRIBUTING.md). If something goes wrong, use "Report a problem" in Studio's top bar or [open an issue](https://github.com/BrainSwat/brainswat-beta/issues/new/choose).
+## Contributing
+
+See [CONTRIBUTING.md](CONTRIBUTING.md). Report bugs in [Issues](https://github.com/BrainSwat/brainswat-beta/issues/new/choose).
 
 ## Licence
 
