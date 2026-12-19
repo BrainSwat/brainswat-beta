@@ -304,7 +304,8 @@ def test_a_failure_on_the_env_is_reported_with_its_own_message(lab: Lab):
     _tree(lab.worktree / "src", {"f": os.urandom(3_000_000)})
     (lab.work_dir / "taken").write_bytes(b"")  # a file where the directory should go: tar never reads the archive
     blocked = lab.call("upload_to_env", local_path="src", remote_path="taken")
-    assert not blocked["ok"] and "taken" in blocked["error"]
+    # The Env's own mkdir words it: GNU names the path and says "File exists", newer Ubuntu says "Already exists".
+    assert not blocked["ok"] and "exists" in blocked["error"]
 
 
 def test_worker_launch_argument_sets_the_worktree(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):

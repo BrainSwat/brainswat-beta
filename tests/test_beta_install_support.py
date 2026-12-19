@@ -165,7 +165,8 @@ def test_service_install_writes_the_unit_and_uninstall_removes_only_its_own(tmp_
     unit = service.unit_path("bswat")
     text = unit.read_text()
     assert 'Environment="PATH=/opt/my agents/bin:/odd%%h\\"dir"' in text  # the agent CLIs stay reachable
-    assert f'"--data-dir" "{tmp_path}/my $$data"' in text  # absolute, and systemd does not expand it
+    data_dir = str(tmp_path / "my $data").replace("\\", "\\\\").replace("$", "$$")
+    assert f'"--data-dir" "{data_dir}"' in text  # absolute, and systemd does not expand it
     assert '"--port" "8555"' in text
     assert ("enable", "bswat") in systemd and ("restart", "bswat") in systemd
     assert "http://localhost:8555" in capsys.readouterr().out
