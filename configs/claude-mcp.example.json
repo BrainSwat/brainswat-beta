@@ -1,0 +1,18 @@
+{
+  "mcpServers": {
+    "ma-broker": {
+      "command": ".venv/Scripts/python.exe",
+      "args": [
+        "-m",
+        "ma_brain.mcp_server",
+        "--broker-url",
+        "http://127.0.0.1:8443",
+        "--transport",
+        "stdio"
+      ],
+      "env": {
+        "NO_PROXY": "127.0.0.1,localhost,100.64.0.0/10"
+      }
+    }
+  }
+}

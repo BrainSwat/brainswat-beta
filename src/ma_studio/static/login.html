@@ -1,0 +1,139 @@
+<!doctype html>
+<html lang="en" data-reason="__REASON__">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <meta name="referrer" content="no-referrer" />
+  <title>BrainSwat Studio</title>
+  <style>
+    :root { color-scheme: light dark; --bg: #f6f7f9; --panel: #fff; --ink: #14171c; --ink2: #5b6270; --line: #d5d9e0; --solid: #14171c; --on-solid: #fff; --danger: #b3261e; }
+    @media (prefers-color-scheme: dark) { :root { --bg: #0d0f12; --panel: #12151a; --ink: #eceef2; --ink2: #9ba1ad; --line: #2e3440; --solid: #eceef2; --on-solid: #0d0f12; --danger: #ff9499; } }
+    * { box-sizing: border-box; }
+    body { margin: 0; min-height: 100vh; display: grid; place-items: center; padding: 20px; background: var(--bg); color: var(--ink); font: 15px/1.6 system-ui, -apple-system, "Segoe UI", "Microsoft YaHei", sans-serif; }
+    main { width: 100%; max-width: 440px; padding: 28px; background: var(--panel); border: 1px solid var(--line); border-radius: 12px; }
+    header { display: flex; justify-content: space-between; align-items: baseline; gap: 12px; }
+    h1 { margin: 0 0 8px; font-size: 20px; }
+    h2 { margin: 24px 0 6px; font-size: 14px; }
+    p { margin: 0 0 12px; color: var(--ink2); }
+    label { display: block; margin-bottom: 6px; font-weight: 600; }
+    input { width: 100%; padding: 10px 12px; font: inherit; color: inherit; background: transparent; border: 1px solid var(--line); border-radius: 8px; }
+    button { font: inherit; cursor: pointer; border-radius: 8px; border: 1px solid var(--line); background: transparent; color: inherit; padding: 8px 12px; }
+    #submit { width: 100%; margin-top: 12px; padding: 10px; background: var(--solid); color: var(--on-solid); border-color: var(--solid); font-weight: 600; }
+    button:disabled { opacity: .6; cursor: default; }
+    #lang { border: 0; padding: 0; color: var(--ink2); }
+    .command { display: flex; gap: 8px; align-items: stretch; margin-bottom: 8px; }
+    code { flex: 1; min-width: 0; padding: 8px 12px; border: 1px solid var(--line); border-radius: 8px; font: 14px/1.5 ui-monospace, Consolas, monospace; overflow-wrap: anywhere; user-select: all; }
+    #error { margin: 10px 0 0; color: var(--danger); }
+    #error:empty { display: none; }
+    a { color: inherit; }
+    :focus-visible { outline: 2px solid #ff6b00; outline-offset: 2px; }
+    [hidden] { display: none !important; }
+  </style>
+</head>
+<body>
+  <main>
+    <header><h1 data-t="title"></h1><button id="lang" type="button"></button></header>
+    <section id="signin" hidden>
+      <p data-t="intro"></p>
+      <form id="form">
+        <label for="token" data-t="label"></label>
+        <input id="token" type="password" autocomplete="current-password" autocapitalize="off" spellcheck="false" required />
+        <p id="error" role="alert"></p>
+        <button id="submit" type="submit" data-t="submit"></button>
+      </form>
+      <h2 data-t="getTitle"></h2>
+      <p data-t="getText"></p>
+      <div class="command"><code id="command">bswat login</code><button id="copy" type="button" data-t="copy"></button></div>
+      <p data-t="getNote"></p>
+      <p data-t="phone"></p>
+    </section>
+    <section id="local" hidden>
+      <p data-t="local"></p>
+      <p><a id="local-link"></a></p>
+      <p data-t="localOther"></p>
+    </section>
+  </main>
+  <script>
+    const TEXT = {
+      zh: {
+        other: "English", title: "登录 Studio", intro: "从其他设备访问时需要操作员令牌。登录后，这个浏览器 30 天内不用再填。",
+        label: "操作员令牌", submit: "登录", getTitle: "令牌在哪里？", getText: "在运行服务端的电脑上执行这条命令，它会给出登录链接和令牌：",
+        copy: "复制", copied: "已复制", getNote: "服务端如果是手动启动的，在命令后面加上它用的 --data-dir。",
+        phone: "用手机时更方便：在已登录的电脑上点「用手机登录」，扫二维码即可。",
+        bad_token: "令牌不对。重新执行 bswat login 取一次。", bad_code: "这个登录码已过期或已用过。在电脑上重新生成二维码，或在这里填令牌。",
+        failed: "连不上服务端，请稍后再试。",
+        local: "这个服务端只允许本机访问。请在运行它的电脑上打开：", localOther: "要从手机或其他电脑访问，用 --network-mode lan 或 tailscale 重新启动服务端。",
+      },
+      en: {
+        other: "中文", title: "Sign in to Studio", intro: "Opening Studio from another device needs the operator token. This browser then stays signed in for 30 days.",
+        label: "Operator token", submit: "Sign in", getTitle: "Where is the token?", getText: "On the computer that runs the server, run this command. It prints a sign-in link and the token:",
+        copy: "Copy", copied: "Copied", getNote: "If you started the server by hand, add the --data-dir it uses.",
+        phone: "Easier on a phone: on a computer that is signed in, click \"Log in on phone\" and scan the code.",
+        bad_token: "That token is not correct. Run bswat login again to get it.", bad_code: "This sign-in code has expired or was already used. Create a new QR code on your computer, or enter the token here.",
+        failed: "The server cannot be reached. Try again in a moment.",
+        local: "This server accepts connections from its own computer only. On that computer, open:", localOther: "To use it from a phone or another computer, restart the server with --network-mode lan or tailscale.",
+      },
+    };
+    const $ = (id) => document.getElementById(id);
+    let lang = null;
+    try { lang = localStorage.getItem("bswat-lang"); } catch { /* storage is off */ }
+    if (lang !== "zh" && lang !== "en") lang = navigator.language.toLowerCase().startsWith("zh") ? "zh" : "en";
+    const reason = document.documentElement.dataset.reason;
+    let error = reason === "bad_token" || reason === "bad_code" ? reason : "";
+
+    function render() {
+      document.documentElement.lang = lang === "zh" ? "zh-CN" : "en";
+      document.querySelectorAll("[data-t]").forEach((el) => { el.textContent = TEXT[lang][el.dataset.t]; });
+      $("lang").textContent = TEXT[lang].other;
+      $("error").textContent = error ? TEXT[lang][error] : "";
+    }
+
+    /** Reopen this address without the spent token or code. A navigation that starts here carries the Strict cookie;
+        a reload would count as coming from wherever this page was opened from. */
+    function enter() {
+      const url = new URL(location.href);
+      ["token", "login_code"].forEach((name) => url.searchParams.delete(name));
+      url.hash = "";
+      location.replace(url);
+    }
+
+    $("lang").onclick = () => {
+      lang = lang === "zh" ? "en" : "zh";
+      try { localStorage.setItem("bswat-lang", lang); } catch { /* storage is off */ }
+      render();
+    };
+    $("copy").onclick = () => {
+      getSelection().selectAllChildren($("command")); // the clipboard API is missing on plain http
+      if (document.execCommand("copy")) $("copy").textContent = TEXT[lang].copied;
+    };
+    $("form").onsubmit = async (event) => {
+      event.preventDefault();
+      $("submit").disabled = true;
+      error = "";
+      try {
+        const res = await fetch("/login", {
+          method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ token: $("token").value.trim() }),
+        });
+        if (res.ok) return enter();
+        error = res.status === 401 ? "bad_token" : "failed";
+      } catch { error = "failed"; }
+      $("submit").disabled = false;
+      render();
+      $("token").select();
+    };
+
+    const local = reason === "local";
+    $("local").hidden = !local;
+    $("signin").hidden = local;
+    const here = `http://localhost${location.port ? `:${location.port}` : ""}/`;
+    $("local-link").href = here;
+    $("local-link").textContent = here;
+    render();
+    // A link in another site or app arrives without the Strict cookie although this browser is signed in.
+    let tried = null;
+    try { tried = sessionStorage.getItem("bswat-login-tried"); sessionStorage.setItem("bswat-login-tried", "1"); } catch { tried = "1"; }
+    if (!local && !tried) fetch("/login").then((res) => { if (res.ok) enter(); else $("token").focus(); }).catch(() => {});
+    else if (!local) { $("token").focus(); try { sessionStorage.removeItem("bswat-login-tried"); } catch { /* storage is off */ } }
+  </script>
+</body>
+</html>

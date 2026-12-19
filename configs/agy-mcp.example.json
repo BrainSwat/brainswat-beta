@@ -1,0 +1,15 @@
+{
+  "mcpServers": {
+    "ma-worker-callback": {
+      "command": ".venv/Scripts/python.exe",
+      "args": [
+        "-m",
+        "ma_worker.callback_mcp",
+        "--config",
+        "configs/worker.example.toml",
+        "--transport",
+        "stdio"
+      ]
+    }
+  }
+}

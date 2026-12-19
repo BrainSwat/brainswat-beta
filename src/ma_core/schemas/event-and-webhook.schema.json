@@ -1,0 +1,157 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://multi-agent.local/schemas/event-and-webhook.schema.json",
+  "title": "AuditEventAndWebhookEnvelope",
+  "description": "不可变审计事件账本（SQLite / JSONL）、只读看板 SSE 流及可插拔 Webhook 告警共享的统一事件信封格式。",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "event_id",
+    "occurred_at",
+    "event_type",
+    "severity",
+    "project_id",
+    "actor",
+    "summary",
+    "payload"
+  ],
+  "properties": {
+    "schema_version": {
+      "type": "string",
+      "const": "1.0"
+    },
+    "event_id": {
+      "type": "string",
+      "description": "单调递增或 ULID 全局唯一事件 ID，支持 SSE Last-Event-ID 断点续传与幂等去重。"
+    },
+    "occurred_at": {
+      "type": "string",
+      "format": "date-time"
+    },
+    "event_type": {
+      "type": "string",
+      "enum": [
+        "run.started",
+        "run.owner_changed",
+        "run.planning_requested",
+        "run.dag_rejected",
+        "run.milestone_completed",
+        "run.completed",
+        "run.pr_opened",
+        "run.pr_failed",
+        "run.reopened",
+        "run.verifying",
+        "run.verification_failed",
+        "run.paused_circuit_open",
+        "run.paused_environment",
+        "run.resumed",
+        "run.aborted",
+        "run.archived",
+        "run.unarchived",
+        "task.archived",
+        "task.unarchived",
+        "project.archived",
+        "project.unarchived",
+        "project.canvas_switched",
+        "project.deleted",
+        "task.created",
+        "task.spec_amended",
+        "task.leased",
+        "task.progress",
+        "task.submitted",
+        "task.needs_decision",
+        "task.escalated",
+        "task.cross_review_skipped",
+        "task.exploration_branch_deleted",
+        "task.policy_blocked",
+        "task.quota_stuck",
+        "task.quota_rerouted",
+        "task.scope_wait",
+        "task.accepted",
+        "task.rejected",
+        "task.merge_conflict",
+        "task.merge_verifying",
+        "task.failed_retryable",
+        "task.environment_retry",
+        "task.failed_exhausted",
+        "task.cancelled",
+        "integration.synced",
+        "project.imported",
+        "project.upstream_synced",
+        "project.upstream_pushed",
+        "node.retired",
+        "node.credentials_revoked",
+        "worker.online",
+        "worker.offline",
+        "worker.lease_expired",
+        "node.paired",
+        "node.executor_updated",
+        "executor.paused",
+        "executor.resumed",
+        "node.diagnostic_completed",
+        "node.upgrade_requested",
+        "node.upgrade_finished",
+        "node.upgrade_failed",
+        "brain.created",
+        "brain.config_updated",
+        "brain.revoked",
+        "brain.token_rotated",
+        "brain.message",
+        "brain.reply",
+        "run.milestone_report",
+        "brain.wakeup_started",
+        "brain.wakeup_finished",
+        "brain.wakeup_failed",
+        "brain.turn_started",
+        "brain.turn_failed",
+        "brain.turns_circuit_open",
+        "brain.session_changed",
+        "conversation.created",
+        "conversation.updated",
+        "conversation.archived",
+        "conversation.unarchived",
+        "timer_rule.fired",
+        "timer_rule.disabled"
+      ]
+    },
+    "severity": {
+      "type": "string",
+      "enum": ["INFO", "SUCCESS", "WARN", "CRITICAL"]
+    },
+    "project_id": { "type": "string" },
+    "run_id": { "type": ["string", "null"] },
+    "task_id": { "type": ["string", "null"] },
+    "attempt_no": { "type": ["integer", "null"], "minimum": 1 },
+    "actor": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["kind", "id"],
+      "properties": {
+        "kind": {
+          "type": "string",
+          "enum": ["claude_brain", "broker", "event_driver", "local_worker", "human"]
+        },
+        "id": { "type": "string" }
+      }
+    },
+    "summary": {
+      "type": "string",
+      "maxLength": 500,
+      "description": "面向人类通知与时间线列表的单行高信息密度摘要。"
+    },
+    "payload": {
+      "type": "object",
+      "description": "按 event_type 变化的紧凑结构化元数据（如 circuit_reason、integration_commit、report_path、agent_id、target_agent 等）。",
+      "additionalProperties": true
+    },
+    "links": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "report_path": { "type": "string" },
+        "dashboard_path": { "type": "string" }
+      }
+    }
+  }
+}

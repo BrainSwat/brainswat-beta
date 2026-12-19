@@ -1,0 +1,282 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://multi-agent.local/schemas/worker-profile.schema.json",
+  "title": "WorkerNodeRegistration",
+  "description": "本机 Worker 节点向远端 Broker 注册和心跳上报的执行器能力画像，供远端 Claude 动态路由决策。",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "node_id",
+    "host_os",
+    "reported_at",
+    "executors"
+  ],
+  "properties": {
+    "schema_version": {
+      "type": "string",
+      "const": "1.0"
+    },
+    "node_id": {
+      "type": "string",
+      "pattern": "^[a-z0-9][a-z0-9_-]{1,31}$",
+      "description": "执行节点标识（例如 win-local-01）。"
+    },
+    "host_os": {
+      "type": "string",
+      "enum": ["windows", "macos", "linux"]
+    },
+    "verification_programs": {
+      "type": "array",
+      "maxItems": 16384,
+      "uniqueItems": true,
+      "items": {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 255,
+        "not": { "pattern": "[/\\\\:\\u0000-\\u001f\\u007f]|^\\.{1,2}$|^\\s*$" }
+      },
+      "description": "Complete snapshot of executable bare names on the Worker's verification PATH. An empty array means no programs. Omit if unknown or if the complete snapshot cannot be supplied. A Worker that sends verification_programs_digest sends this only on its first registration, when the snapshot changes, or when the Broker asks for it."
+    },
+    "verification_programs_digest": {
+      "type": "string",
+      "pattern": "^sha256:[0-9a-f]{64}$",
+      "description": "B82: digest of the current verification_programs snapshot. Sent alone, it tells the Broker to keep the snapshot it stored under this digest; the Broker answers resend_verification_programs when it has none."
+    },
+    "worker_version": {
+      "type": ["string", "null"],
+      "maxLength": 64,
+      "description": "B82: installed brainswat package version of the Worker, or null when unknown."
+    },
+    "worker_build": {
+      "type": ["string", "null"],
+      "maxLength": 64,
+      "description": "B82: git commit the Worker package was built from, recorded at build time, or null when unknown."
+    },
+    "worker_capabilities": {
+      "type": "array",
+      "maxItems": 64,
+      "uniqueItems": true,
+      "items": { "type": "string", "pattern": "^[a-z0-9_]+(\\.[a-z0-9_]+)*$", "maxLength": 64 },
+      "description": "B82: Worker features the Broker may rely on, such as verification.direct_exec (verification commands run as argument lists, with shell only when declared)."
+    },
+    "tailscale_ip": {
+      "type": "string",
+      "description": "节点 Tailscale 100.x.y.z 私网地址。"
+    },
+    "reported_at": {
+      "type": "string",
+      "format": "date-time"
+    },
+    "executors": {
+      "type": "array",
+      "minItems": 0,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "executor_type",
+          "adapter_mode",
+          "health",
+          "capabilities",
+          "max_concurrency",
+          "current_load",
+          "agent_id"
+        ],
+        "properties": {
+          "agent_id": {
+            "type": "string",
+            "pattern": "^[a-z0-9][a-z0-9_-]{1,31}$",
+            "description": "执行器唯一 ID（例如 local-codex-1、local-agy-1），由 Claude 在 TaskSpec.target_agent 指定。优先使用此字段。"
+          },
+          "executor_type": {
+            "type": "string",
+            "enum": ["codex", "claude_code", "agy", "mock", "custom", "acp"]
+          },
+          "adapter_mode": {
+            "type": "string",
+            "enum": ["cli_exec", "mcp_server", "python_sdk", "mock"]
+          },
+          "model_hint": {
+            "type": "string",
+            "description": "当前执行器底层默认模型标识（可选，仅供参考）。"
+          },
+          "reasoning_effort": {
+            "type": "string",
+            "enum": ["", "low", "medium", "high", "xhigh", "max", "ultra"],
+            "description": "推理强度 / 思考深度档位（可选）。"
+          },
+          "available_models": {
+            "type": "array",
+            "items": { "type": "string" },
+            "description": "本机 CLI 探测到的可用模型列表（供 Studio 下拉选择）。"
+          },
+          "models_exhaustive": {
+            "type": "boolean",
+            "default": true,
+            "description": "Whether available_models is a complete list. False allows other model names."
+          },
+          "default_model": {
+            "type": "string",
+            "maxLength": 200,
+            "description": "The model the executor uses when none is configured, when the CLI reports it (ACP: the new session's current model)."
+          },
+          "models_detail": {
+            "type": "string",
+            "maxLength": 160,
+            "description": "Why available_models could not be read on the last probe (for example: not logged in, timed out)."
+          },
+          "cli_version": {
+            "type": "string",
+            "maxLength": 40
+          },
+          "account": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["auth_mode", "windows", "checked_at", "source"],
+            "properties": {
+              "auth_mode": {"enum": ["subscription", "api", "unknown"]},
+              "windows": {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": ["name", "remaining_percent", "resets_at"],
+                  "properties": {
+                    "name": {"type": "string", "minLength": 1},
+                    "remaining_percent": {"type": ["number", "null"], "minimum": 0, "maximum": 100},
+                    "resets_at": {"type": ["string", "null"], "format": "date-time", "pattern": "Z$|\\+00:00$"},
+                    "group": {
+                      "type": "string",
+                      "minLength": 1,
+                      "description": "B53: model group whose limit this is, when the executor's model is unknown. The executor counts as out of quota only when every group has an exhausted window."
+                    }
+                  }
+                }
+              },
+              "checked_at": {
+                "type": "string",
+                "format": "date-time",
+                "pattern": "Z$|\\+00:00$",
+                "description": "Time of the last successful account probe, when available."
+              },
+              "observed_at": {
+                "type": "string",
+                "format": "date-time",
+                "pattern": "Z$|\\+00:00$",
+                "description": "Time at which the reported quota windows were observed."
+              },
+              "source": {"type": "string", "minLength": 1, "maxLength": 64},
+              "error": {"type": "string", "maxLength": 160}
+            }
+          },
+          "health": {
+            "type": "string",
+            "enum": ["READY", "DEGRADED", "OFFLINE"]
+          },
+          "health_detail": {
+            "type": "string",
+            "maxLength": 500
+          },
+          "capabilities": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "enum": [
+                "code_edit",
+                "refactor",
+                "unit_test",
+                "static_review",
+                "frontend_ui",
+                "browser_e2e",
+                "multimodal_inspect",
+                "mcp_tools",
+                "research",
+                "shell_exec",
+                "windows_build"
+              ]
+            },
+            "uniqueItems": true
+          },
+          "strengths_hint": {
+            "type": "string",
+            "maxLength": 400,
+            "description": "面向 Claude 规划器的自然语言能力提示，不作为硬路由规则。"
+          },
+          "max_concurrency": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 16
+          },
+          "current_load": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "supported_sandboxes": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "enum": ["workspace-write", "read-only"]
+            },
+            "default": ["workspace-write", "read-only"]
+          }
+        }
+      }
+    },
+    "active_lease_ids": {
+      "type": "array",
+      "uniqueItems": true,
+      "items": { "type": "string", "minLength": 1 },
+      "description": "Worker 当前持有的租约。省略时 Broker 不回收未上报的租约。"
+    },
+    "active_worktrees": {
+      "type": "array",
+      "description": "本机当前现存的 Worktree 列表，用于重启/断网恢复时的租约对账与僵尸清理。",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["project_id", "task_id", "attempt_no", "lease_id", "path"],
+        "properties": {
+          "project_id": { "type": "string" },
+          "task_id": { "type": "string" },
+          "attempt_no": { "type": "integer", "minimum": 1 },
+          "lease_id": { "type": "string" },
+          "path": { "type": "string" }
+        }
+      }
+    },
+    "network_mode": {
+      "type": "string",
+      "enum": ["local", "lan", "tailscale", "public_https"]
+    },
+    "discovered_tools": {
+      "type": "array",
+      "description": "本机自动扫描发现的 CLI/SDK 执行工具列表，供 Studio 零配置一键启用。",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["name", "executor_type", "available"],
+        "properties": {
+          "name": { "type": "string" },
+          "executor_type": { "type": "string" },
+          "adapter_mode": { "type": "string" },
+          "binary": { "type": "string" },
+          "binary_path": { "type": ["string", "null"] },
+          "version": { "type": ["string", "null"] },
+          "available": { "type": "boolean" },
+          "install_supported": { "type": "boolean" },
+          "update_supported": { "type": "boolean" },
+          "install_command": { "type": "string", "maxLength": 500 },
+          "update_command": { "type": "string", "maxLength": 500 },
+          "docs_url": { "type": "string" },
+          "login_state": { "enum": ["logged_in", "logged_out", "unknown"] },
+          "login_command": { "type": "string" },
+          "recommended_agent_id": { "type": "string", "description": "推荐的执行器 ID。" },
+          "command_template": { "type": ["string", "null"] },
+          "command": { "type": ["array", "null"], "items": { "type": "string" }, "description": "ACP 执行器的启动命令（argv）。" },
+          "detail": { "type": "string" }
+        }
+      }
+    }
+  }
+}

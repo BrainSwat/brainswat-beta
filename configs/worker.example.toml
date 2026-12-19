@@ -1,0 +1,44 @@
+# Local Multi-Agent Worker Daemon Configuration (Local PC / Execution Node)
+#
+# Production over Tailscale:
+#   Point broker_url to the Remote Broker's Tailscale address (or Caddy HTTPS reverse proxy).
+# Single-machine local dev smoke test:
+#   Override with `--broker-url http://127.0.0.1:8443 --allow-loopback-dev`.
+
+[worker]
+node_id = "win-local-01"
+broker_url = "http://100.100.10.1:8443"
+local_root = "C:/ma"
+
+worker_token_ref = "env:MA_WORKER_TOKEN"
+hmac_secret_ref = "env:MA_HMAC_SECRET"
+
+tailscale_ip = "100.100.20.2"
+peer_tailscale_ip = "100.100.10.1"
+allow_loopback_dev = false
+
+heartbeat_interval_sec = 20.0
+poll_interval_sec = 3.0
+max_artifact_bytes = 5242880
+
+# Always-available mock executor for loopback / smoke verification
+[[worker.enabled_executors]]
+agent_id = "local-mock-1"
+executor_type = "mock"
+max_concurrency = 2
+
+# Local Codex CLI worker (backend / algorithms / unit tests)
+[[worker.enabled_executors]]
+agent_id = "local-codex-1"
+executor_type = "codex"
+binary = "codex"
+model_hint = "gpt-5-codex"
+max_concurrency = 1
+
+# Local AGY worker (frontend UI / full-stack / browser E2E), driven through the official `agy` CLI.
+[[worker.enabled_executors]]
+agent_id = "local-agy-1"
+executor_type = "agy"
+adapter_mode = "cli_exec"
+binary = "agy"
+max_concurrency = 1

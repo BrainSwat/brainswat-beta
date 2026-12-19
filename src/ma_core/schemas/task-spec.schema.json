@@ -1,0 +1,265 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://multi-agent.local/schemas/task-spec.schema.json",
+  "title": "TaskSpec",
+  "description": "远端 Claude 拆解并下发给本机执行器（Codex / AGY）的标准任务契约。",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "project_id",
+    "run_id",
+    "task_id",
+    "title",
+    "task_type",
+    "sandbox_mode",
+    "objective",
+    "verification",
+    "target_agent"
+  ],
+  "properties": {
+    "schema_version": {
+      "type": "string",
+      "const": "1.0"
+    },
+    "project_id": {
+      "type": "string",
+      "pattern": "^[a-z0-9][a-z0-9_-]{1,31}$"
+    },
+    "run_id": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 64
+    },
+    "task_id": {
+      "type": "string",
+      "pattern": "^[a-z0-9][a-z0-9_-]{1,47}$"
+    },
+    "title": {
+      "type": "string",
+      "minLength": 3,
+      "maxLength": 140
+    },
+    "task_type": {
+      "type": "string",
+      "enum": [
+        "IMPLEMENT",
+        "REFACTOR",
+        "BUGFIX",
+        "TEST",
+        "REVIEW",
+        "VERIFY",
+        "RESEARCH",
+        "CONFLICT_RESOLVE"
+      ]
+    },
+    "priority": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 100,
+      "default": 50,
+      "description": "数值越大优先级越高。"
+    },
+    "target_agent": {
+      "type": "string",
+      "minLength": 1,
+      "description": "由远端 Claude 显式指定的目标执行器 agent_id（如 local-codex-1 或 local-agy-1）。"
+    },
+    "routing_rationale": {
+      "type": "string",
+      "maxLength": 400,
+      "description": "Claude 记录选择该执行器的简短理由，便于审计与后续复盘优化。"
+    },
+    "depends_on": {
+      "type": "array",
+      "items": { "type": "string" },
+      "uniqueItems": true,
+      "default": [],
+      "description": "前置依赖 task_id 列表，所有依赖均 ACCEPTED 后该任务才会进入 QUEUED。"
+    },
+    "scope": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["paths"],
+      "properties": {
+        "paths": {
+          "type": "array",
+          "maxItems": 50,
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "pattern": "^(?!/|(?:\\./)*[A-Za-z]:)(?!(?:[^/]*/)*\\.\\.(?:/|$))[^\\\\\\u0000]+$"
+          }
+        },
+        "exclusive": { "type": "boolean", "default": true }
+      }
+    },
+    "review_of": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["task_id", "head_commit"],
+      "description": "F31 交叉审查：本 REVIEW 任务审查的任务及其提交（至少 7 位）。Broker 从该提交开工，审查者必须是另一个执行者。",
+      "properties": {
+        "task_id": { "type": "string", "minLength": 1 },
+        "head_commit": { "type": "string", "pattern": "^[0-9a-f]{7,64}$" }
+      }
+    },
+    "base_commit": {
+      "type": "string",
+      "description": "任务起点 Commit SHA；省略时由 Broker 在任务进入 QUEUED/LEASED 时锁定当前 integration 分支 HEAD。"
+    },
+    "explore": {
+      "type": "boolean",
+      "default": false,
+      "description": "F69 探索任务：照常执行与验收，但接受后永不合入 integration 分支，只保留其分支供比较；不参与范围重叠排队。仅限改代码的任务类型。"
+    },
+    "base_from_task": {
+      "type": "string",
+      "pattern": "^[a-z0-9][a-z0-9_-]{1,47}$",
+      "description": "F69：从同一项目中一个已接受的探索任务的分支头开工（而非 integration 分支）；接受后照常合入 integration。"
+    },
+    "sandbox_mode": {
+      "type": "string",
+      "enum": ["workspace-write", "read-only"]
+    },
+    "objective": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["summary", "acceptance_criteria"],
+      "properties": {
+        "summary": {
+          "type": "string",
+          "maxLength": 8000,
+          "description": "清晰可执行的任务目标描述。"
+        },
+        "spec_doc_path": {
+          "type": "string",
+          "description": "仓库内详细技术说明书路径（例如 .collab/specs/t-001.md）。"
+        },
+        "non_goals": {
+          "type": "array",
+          "items": { "type": "string" },
+          "default": [],
+          "description": "明确禁止顺手修改的范围，防止并行任务互相踩踏。"
+        },
+        "acceptance_criteria": {
+          "type": "array",
+          "items": { "type": "string" },
+          "minItems": 1,
+          "description": "可客观核验的验收条目清单。"
+        }
+      }
+    },
+    "context_pack": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "context_files": {
+          "type": "array",
+          "items": { "type": "string" },
+          "maxItems": 30,
+          "description": "建议执行器优先阅读的强相关文件列表。"
+        },
+        "allowed_paths": {
+          "type": "array",
+          "items": { "type": "string" },
+          "description": "允许写入的路径 glob 白名单；为空则仅受 forbidden_paths 约束。"
+        },
+        "forbidden_paths": {
+          "type": "array",
+          "items": { "type": "string" },
+          "description": "禁止修改的路径 glob 黑名单（与项目级 global_forbidden_paths 取并集）。"
+        },
+        "previous_attempt_feedback": {
+          "type": "string",
+          "maxLength": 4000,
+          "description": "若为打回重试或改派任务，注入上次失败根因与 Claude 审查修改意见。"
+        },
+        "previous_summary": {
+          "type": "string",
+          "maxLength": 4000,
+          "description": "上一轮执行器输出摘要，用于不支持原生会话恢复的 CLI 兜底拼接上下文。"
+        },
+        "followup_prompt": {
+          "type": "string",
+          "maxLength": 6000,
+          "description": "用户在任务会话中继续追问或追加修改的指令。"
+        },
+        "resume_session_id": {
+          "type": "string",
+          "maxLength": 128,
+          "description": "可选：上一轮 CLI 返回的原生会话/线程 ID（如 Codex thread_id 或 AGY conversation_id）。"
+        },
+        "resume_from_branch": {
+          "type": "string",
+          "maxLength": 200,
+          "description": "可选：原位续聊时继承上一轮已推送分支的文件快照。"
+        },
+        "conflict_context": {
+          "type": "object",
+          "additionalProperties": false,
+          "description": "仅 task_type == CONFLICT_RESOLVE 时填写。",
+          "properties": {
+            "source_branch": { "type": "string" },
+            "target_integration_commit": { "type": "string" },
+            "conflict_files": {
+              "type": "array",
+              "items": { "type": "string" }
+            }
+          }
+        }
+      }
+    },
+    "verification": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["commands"],
+      "properties": {
+        "commands": {
+          "type": "array",
+          "description": "由 Local Worker 的 Verification Harness 独立执行的确定性校验命令清单。",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["name", "cmd", "required"],
+            "properties": {
+              "name": { "type": "string", "minLength": 1, "maxLength": 64 },
+              "cmd": {
+                "type": "string",
+                "minLength": 1,
+                "not": { "pattern": "[\\r\\n]", "description": "Use one command per entry. Split lines into separate entries." }
+              },
+              "shell": { "type": "boolean", "default": false },
+              "cwd_relative": { "type": "string", "default": "." },
+              "timeout_sec": { "type": "integer", "minimum": 5, "maximum": 1800, "default": 300 },
+              "required": { "type": "boolean", "default": true }
+            }
+          }
+        },
+        "require_clean_git_diff": {
+          "type": "boolean",
+          "default": false,
+          "description": "只读审查/验证任务设为 true，禁止留下代码改动。"
+        },
+        "max_diff_lines_override": {
+          "type": "integer",
+          "minimum": 100
+        },
+        "allow_empty": {
+          "type": "boolean",
+          "default": false,
+          "description": "显式允许不带验收命令；否则 commands 为空时 Broker 用项目默认验收命令补齐或拒绝派单。"
+        }
+      }
+    },
+    "execution_limits": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "timeout_sec": { "type": "integer", "minimum": 60, "maximum": 7200 },
+        "max_retries": { "type": "integer", "minimum": 1, "maximum": 10 },
+        "local_fix_rounds": { "type": "integer", "minimum": 0, "maximum": 5 }
+      }
+    }
+  }
+}

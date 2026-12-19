@@ -1,0 +1,437 @@
+{
+ "schema_version": "1.3",
+ "active_canvas_id": "canvas-main",
+ "inventory": {
+  "agents": [
+   {
+    "id": "remote-claude",
+    "kind": "agent",
+    "name": "Remote Claude Code",
+    "summary_hint": "远端总设计师与动态调度大脑，负责架构规划、任务拆解、Diff 终审与集成合并",
+    "provider": {
+     "type": "claude_code",
+     "model_hint": "claude-opus / sonnet",
+     "custom_command_template": "claude -p --mcp-config broker-mcp.json --allowedTools mcp__ma-broker__*"
+    },
+    "connector": {
+     "type": "tailscale_worker",
+     "endpoint": "100.100.10.1:8443",
+     "host_env_id": "env-remote-pc",
+     "probe_target": "100.100.10.1:8443",
+     "credential_ref": "env:MA_BROKER_TOKEN"
+    },
+    "status": {
+     "state": "IDLE",
+     "current_task": null,
+     "error_detail": null,
+     "last_probed_at": "2026-12-05T01:39:38Z"
+    },
+    "visibility_depth": "2",
+    "base_prompt": "你是本项目的 Principal Architect & Orchestrator。\n- 负责全局方案设计、任务 DAG 拆解、动态路由决定（自主选择派给 Codex 或 AGY）、Diff 审查与合入 agent/integration。\n- 严禁直接修改或推送 main/master 分支；遇到连续失败或架构歧义及时熔断暂停。",
+    "sync_target": {
+     "mode": "dual",
+     "file_path": "studio/synced_prompts/remote-claude/CLAUDE.md",
+     "runtime_channel": "broker://prompts/remote-claude"
+    },
+    "sync_state": {
+     "last_synced_hash": null,
+     "last_synced_at": null,
+     "pending_sync": false,
+     "pending_prompt": null,
+     "pending_hash": null,
+     "pending_canvas_id": null
+    }
+   },
+   {
+    "id": "local-codex",
+    "kind": "agent",
+    "name": "Local Codex",
+    "summary_hint": "本机高精度代码执行器，擅长后端核心逻辑、复杂重构、严格单测与静态 Code Review",
+    "provider": {
+     "type": "codex",
+     "model_hint": "codex-cli",
+     "custom_command_template": "codex exec --json --sandbox workspace-write"
+    },
+    "connector": {
+     "type": "local",
+     "endpoint": "local://codex",
+     "host_env_id": "env-local-win",
+     "probe_target": "codex",
+     "credential_ref": "env:OPENAI_API_KEY"
+    },
+    "status": {
+     "state": "RUNNING",
+     "current_task": "M-01.2: JWT 中间件与权限单测",
+     "error_detail": null,
+     "last_probed_at": "2026-12-05T01:39:38Z"
+    },
+    "visibility_depth": "2",
+    "base_prompt": "你是本机高精度代码工程执行器（Codex）。\n- 仅在分配的隔离 Git Worktree 中读写代码，严格遵守任务边界并补齐单元测试。\n- 禁止删减断言测试，禁止修改 .collab/ARCHITECTURE.md 等全局共享文档。",
+    "sync_target": {
+     "mode": "dual",
+     "file_path": "studio/synced_prompts/local-codex/AGENTS.md",
+     "runtime_channel": "broker://prompts/local-codex"
+    },
+    "sync_state": {
+     "last_synced_hash": null,
+     "last_synced_at": null,
+     "pending_sync": false,
+     "pending_prompt": null,
+     "pending_hash": null,
+     "pending_canvas_id": null
+    }
+   },
+   {
+    "id": "local-agy",
+    "kind": "agent",
+    "name": "Local AGY",
+    "summary_hint": "本机全栈与浏览器 E2E 执行器，擅长前端 UI、工具集成、页面交互截图验收与调研",
+    "provider": {
+     "type": "agy",
+     "model_hint": "gemini-pro / flash",
+     "custom_command_template": "agy / google-antigravity SDK"
+    },
+    "connector": {
+     "type": "local",
+     "endpoint": "local://agy",
+     "host_env_id": "env-local-win",
+     "probe_target": "agy",
+     "credential_ref": ""
+    },
+    "status": {
+     "state": "RUNNING",
+     "current_task": "M-01.3: 登录与权限 UI + 浏览器 E2E",
+     "error_detail": null,
+     "last_probed_at": "2026-12-05T01:39:38Z"
+    },
+    "visibility_depth": "2",
+    "base_prompt": "你是本机全栈与浏览器端到端验证执行器（AGY）。\n- 擅长 UI 实现、浏览器真实页面交互验证、截图证据归档与多工具调研。\n- 浏览器验证后务必关闭临时本地测试服务进程，截图与日志必须写入 Worktree 外的 Artifact 目录。",
+    "sync_target": {
+     "mode": "dual",
+     "file_path": "studio/synced_prompts/local-agy/AGY-TOPOLOGY-RULE.md",
+     "runtime_channel": "broker://prompts/local-agy"
+    },
+    "sync_state": {
+     "last_synced_hash": null,
+     "last_synced_at": null,
+     "pending_sync": false,
+     "pending_prompt": null,
+     "pending_hash": null,
+     "pending_canvas_id": null
+    }
+   },
+   {
+    "id": "ops-ssh-agent",
+    "kind": "agent",
+    "name": "Staging Ops Agent (SSH)",
+    "summary_hint": "远端预发环境巡检与只读诊断 Agent（示例：可连 SSH 服务器）",
+    "provider": {
+     "type": "custom_cli",
+     "model_hint": "generic-cli",
+     "custom_command_template": "ssh staging-box 'agent-cli --read-only'"
+    },
+    "connector": {
+     "type": "ssh",
+     "endpoint": "10.0.0.55:22",
+     "host_env_id": "env-staging-ssh",
+     "probe_target": "10.0.0.55:22",
+     "credential_ref": "ssh-agent"
+    },
+    "status": {
+     "state": "FAULT",
+     "current_task": null,
+     "error_detail": "SSH 连接超时（10.0.0.55:22 不可达）— 示例故障状态",
+     "last_probed_at": "2026-12-05T01:39:38Z"
+    },
+    "visibility_depth": "1",
+    "base_prompt": "你是预发环境只读巡检 Agent，仅执行日志采集、健康检查与配置审计，严禁执行破坏性写操作。",
+    "sync_target": {
+     "mode": "runtime_store",
+     "file_path": "studio/synced_prompts/ops-ssh-agent/PROMPT.md",
+     "runtime_channel": "broker://prompts/ops-ssh-agent"
+    },
+    "sync_state": {
+     "last_synced_hash": null,
+     "last_synced_at": null,
+     "pending_sync": false,
+     "pending_prompt": null,
+     "pending_hash": null,
+     "pending_canvas_id": null
+    }
+   }
+  ],
+  "projects": [
+   {
+    "id": "dir-multi-agent",
+    "kind": "project",
+    "name": "multi-agent (主仓库)",
+    "summary_hint": "多 Agent 编排框架与协议仓库，受保护分支 main，自动合入 agent/integration",
+    "project_id": "multi-agent",
+    "path": "C:/ma/repos/multi-agent",
+    "git_remote": "https://100.100.10.1:8443/git/multi-agent.git",
+    "integration_branch": "agent/integration",
+    "protected_branches": [
+     "main",
+     "master"
+    ],
+    "worktree_mode": true,
+    "base_prompt": "项目说明：跨端多 Agent 协作框架主仓库。\n- 架构与协议规范位于 docs/ 与 schemas/，Agent 模板位于 templates/。\n- 严禁直接推 main；所有代码修改需通过本机 Worktree 测试后合入 agent/integration。"
+   },
+   {
+    "id": "dir-web-demo",
+    "kind": "project",
+    "name": "web-dashboard (前端项目)",
+    "summary_hint": "独立前端控制台仓库，使用 Vite/TypeScript，需通过浏览器 E2E 验收",
+    "project_id": "web-dashboard",
+    "path": "C:/ma/repos/web-dashboard",
+    "git_remote": "https://100.100.10.1:8443/git/web-dashboard.git",
+    "integration_branch": "agent/integration",
+    "protected_branches": [
+     "main"
+    ],
+    "worktree_mode": true,
+    "base_prompt": "项目说明：可视化 Web 控制台仓库。\n- 提交前必须通过类型检查与无 Console Error 的浏览器核心流程 E2E 校验。"
+   }
+  ],
+  "envs": [
+   {
+    "id": "env-remote-pc",
+    "kind": "env",
+    "name": "Remote PC (Tailscale 控制端)",
+    "summary_hint": "远端 macOS/Windows 主机，运行 Claude Code CLI、Broker 与内网 Git 裸仓",
+    "env_type": "tailscale",
+    "host": "100.100.10.1",
+    "port": 8443,
+    "os": "macos",
+    "credential_ref": "env:MA_BROKER_TOKEN",
+    "base_prompt": "环境约束：Tailscale 纯内网分流模式（严禁开启 Exit Node，--accept-dns=false）。\n- 仅承担思考、MCP 调度、Diff 审查与轻量 Git 托管，不在此处运行重型编译。"
+   },
+   {
+    "id": "env-local-win",
+    "kind": "env",
+    "name": "Local Windows PC (构建验证机)",
+    "summary_hint": "本机 Windows 11 执行环境，含 Python 3.12、Git Worktree 根目录 C:\\ma\\wt\\ 与本地浏览器",
+    "env_type": "local",
+    "host": "100.100.10.2",
+    "port": null,
+    "os": "windows",
+    "credential_ref": "local-os-session",
+    "base_prompt": "环境信息：本机 Windows 执行节点。\n- 所有隔离任务 Worktree 位于短路径 C:\\ma\\wt\\，外置日志与截图存放在 C:\\ma\\artifacts\\。\n- 已就绪工具：Python 3.12、Git、OpenSSH、本地浏览器；注意统一 LF 换行符与任务结束清理子进程。"
+   },
+   {
+    "id": "env-staging-ssh",
+    "kind": "env",
+    "name": "Staging Linux (SSH)",
+    "summary_hint": "预发 Linux 服务器（SSH 访问），用于集成冒烟验证与只读日志巡检",
+    "env_type": "ssh",
+    "host": "10.0.0.55",
+    "port": 22,
+    "os": "linux",
+    "credential_ref": "ssh-agent (~/.ssh/config:staging)",
+    "base_prompt": "环境信息：Linux 预发 SSH 环境（Ubuntu 24.04 + Docker）。\n- 仅允许部署测试容器与只读查日志，禁止重启宿主机或修改生产环境变量。"
+   }
+  ]
+ },
+ "canvases": [
+  {
+   "id": "canvas-main",
+   "name": "主项目：multi-agent 协作拓扑",
+   "description": "一页整项目画布，同时并发运行多个大任务（M-01 / M-02 / M-03）并跨 Agent 拆解执行",
+   "cards": [
+    {
+     "entity_id": "env-remote-pc",
+     "kind": "env",
+     "x": 60,
+     "y": 40,
+     "canvas_prompt_override": ""
+    },
+    {
+     "entity_id": "remote-claude",
+     "kind": "agent",
+     "x": 60,
+     "y": 230,
+     "canvas_prompt_override": "当前画布任务重点：统筹 multi-agent 整项目多个大任务并发推进，Codex 与 AGY 分工由你动态指派。"
+    },
+    {
+     "entity_id": "local-codex",
+     "kind": "agent",
+     "x": 430,
+     "y": 75,
+     "canvas_prompt_override": ""
+    },
+    {
+     "entity_id": "local-agy",
+     "kind": "agent",
+     "x": 430,
+     "y": 310,
+     "canvas_prompt_override": ""
+    },
+    {
+     "entity_id": "dir-multi-agent",
+     "kind": "project",
+     "x": 810,
+     "y": 75,
+     "canvas_prompt_override": ""
+    },
+    {
+     "entity_id": "env-local-win",
+     "kind": "env",
+     "x": 810,
+     "y": 310,
+     "canvas_prompt_override": ""
+    }
+   ],
+   "edges": [
+    {
+     "id": "edge-claude-remote-env",
+     "source": "remote-claude",
+     "target": "env-remote-pc",
+     "direction": "bidirectional",
+     "permission": "exec",
+     "note": "Claude 运行于此远端控制环境"
+    },
+    {
+     "id": "edge-claude-codex",
+     "source": "remote-claude",
+     "target": "local-codex",
+     "direction": "bidirectional",
+     "permission": "peer",
+     "note": "通过 Tailscale Broker/MCP 派发任务与回收 TaskReport"
+    },
+    {
+     "id": "edge-claude-agy",
+     "source": "remote-claude",
+     "target": "local-agy",
+     "direction": "bidirectional",
+     "permission": "peer",
+     "note": "通过 Tailscale Broker/MCP 派发任务与回收 E2E 证据"
+    },
+    {
+     "id": "edge-codex-agy",
+     "source": "local-codex",
+     "target": "local-agy",
+     "direction": "bidirectional",
+     "permission": "review-only",
+     "note": "必要时由 Claude 发起双方交叉审查或前后端联调接力"
+    },
+    {
+     "id": "edge-codex-dir",
+     "source": "local-codex",
+     "target": "dir-multi-agent",
+     "direction": "bidirectional",
+     "permission": "worktree-rw",
+     "note": "独占 Worktree 读写并运行单测"
+    },
+    {
+     "id": "edge-agy-dir",
+     "source": "local-agy",
+     "target": "dir-multi-agent",
+     "direction": "bidirectional",
+     "permission": "worktree-rw",
+     "note": "独占 Worktree 读写前端/UI 与验证脚本"
+    },
+    {
+     "id": "edge-codex-win",
+     "source": "local-codex",
+     "target": "env-local-win",
+     "direction": "bidirectional",
+     "permission": "exec",
+     "note": "在本机 Windows 运行构建与单测"
+    },
+    {
+     "id": "edge-agy-win",
+     "source": "local-agy",
+     "target": "env-local-win",
+     "direction": "bidirectional",
+     "permission": "exec",
+     "note": "在本机 Windows 运行构建与浏览器 E2E"
+    },
+    {
+     "id": "edge-dir-win",
+     "source": "dir-multi-agent",
+     "target": "env-local-win",
+     "direction": "directed",
+     "permission": "hosted-on",
+     "note": "本地工作克隆与 Worktree 宿主于此环境"
+    }
+   ]
+  },
+  {
+   "id": "canvas-web-ops",
+   "name": "场景 2：前端联调 + SSH 预发巡检",
+   "description": "演示全局节点库跨画布复用，以及节点故障触发失败重试与动态改派",
+   "cards": [
+    {
+     "entity_id": "remote-claude",
+     "kind": "agent",
+     "x": 70,
+     "y": 190,
+     "canvas_prompt_override": "当前聚焦 web-dashboard 发布前联调与预发环境健康检查。"
+    },
+    {
+     "entity_id": "local-agy",
+     "kind": "agent",
+     "x": 430,
+     "y": 90,
+     "canvas_prompt_override": "重点负责页面回归截图与交互验收。"
+    },
+    {
+     "entity_id": "ops-ssh-agent",
+     "kind": "agent",
+     "x": 430,
+     "y": 310,
+     "canvas_prompt_override": ""
+    },
+    {
+     "entity_id": "dir-web-demo",
+     "kind": "project",
+     "x": 810,
+     "y": 90,
+     "canvas_prompt_override": ""
+    },
+    {
+     "entity_id": "env-staging-ssh",
+     "kind": "env",
+     "x": 810,
+     "y": 310,
+     "canvas_prompt_override": ""
+    }
+   ],
+   "edges": [
+    {
+     "id": "edge-c2-claude-agy",
+     "source": "remote-claude",
+     "target": "local-agy",
+     "direction": "directed",
+     "permission": "delegate",
+     "note": "单向派单：Claude 指派前端修复与 E2E"
+    },
+    {
+     "id": "edge-c2-claude-ops",
+     "source": "remote-claude",
+     "target": "ops-ssh-agent",
+     "direction": "directed",
+     "permission": "delegate",
+     "note": "单向派单：请求预发日志巡检"
+    },
+    {
+     "id": "edge-c2-agy-web",
+     "source": "local-agy",
+     "target": "dir-web-demo",
+     "direction": "bidirectional",
+     "permission": "read-write",
+     "note": "修改并验证前端仓库"
+    },
+    {
+     "id": "edge-c2-ops-ssh",
+     "source": "ops-ssh-agent",
+     "target": "env-staging-ssh",
+     "direction": "bidirectional",
+     "permission": "inspect-only",
+     "note": "仅允许 SSH 只读日志检查"
+    }
+   ]
+  }
+ ],
+ "sync_history": []
+}

@@ -1,0 +1,677 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://multi-agent.local/schemas/topology-studio.schema.json",
+  "title": "VisualTopologyStudioState",
+  "description": "可视化多 Agent 拓扑 Studio 的状态：全局卡片库（Agent/项目/环境）与多画布视图（卡片布局、画布级 Prompt 覆写与有权限连线）。运行时状态只来自 Broker。",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "inventory",
+    "canvases"
+  ],
+  "properties": {
+    "schema_version": {
+      "type": "string",
+      "enum": [
+        "1.3"
+      ]
+    },
+    "active_canvas_id": {
+      "type": "string"
+    },
+    "project_canvas": {
+      "description": "每个项目的生效画布（项目 ID → 画布 ID；null 表示需要操作员选择）。由服务端维护，保存画布时不采用客户端传来的值。",
+      "type": "object",
+      "additionalProperties": {
+        "type": ["string", "null"]
+      }
+    },
+    "inventory": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "agents",
+        "projects",
+        "envs"
+      ],
+      "properties": {
+        "agents": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/AgentEntity"
+          }
+        },
+        "projects": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/ProjectEntity"
+          }
+        },
+        "envs": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/EnvEntity"
+          }
+        }
+      }
+    },
+    "canvases": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "$ref": "#/$defs/TopologyCanvas"
+      }
+    }
+  },
+  "$defs": {
+    "AgentEntity": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "kind",
+        "name",
+        "provider",
+        "connector",
+        "base_prompt"
+      ],
+      "properties": {
+        "id": {
+          "type": "string",
+          "pattern": "^[a-z0-9][a-z0-9_-]{1,47}$"
+        },
+        "kind": {
+          "type": "string",
+          "const": "agent"
+        },
+        "agent_id": {
+          "type": "string",
+          "description": "执行器 ID。"
+        },
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "summary_hint": {
+          "type": "string",
+          "maxLength": 200,
+          "description": "面向 2-Hop 拓扑摘要的一句话定位。"
+        },
+        "provider": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "type"
+          ],
+          "properties": {
+            "type": {
+              "type": "string",
+              "enum": [
+                "claude_code",
+                "codex",
+                "agy",
+                "cursor",
+                "aider",
+                "openhands",
+                "openai_api",
+                "generic_mcp",
+                "acp",
+                "custom_cli"
+              ]
+            },
+            "model_hint": {
+              "type": "string"
+            },
+            "custom_command_template": {
+              "type": "string"
+            }
+          }
+        },
+        "connector": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "type"
+          ],
+          "properties": {
+            "type": {
+              "type": "string",
+              "enum": [
+                "local",
+                "tailscale_worker",
+                "ssh",
+                "http_mcp"
+              ]
+            },
+            "endpoint": {
+              "type": "string"
+            },
+            "host_env_id": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "probe_target": {
+              "type": "string"
+            },
+            "credential_ref": {
+              "type": "string",
+              "description": "凭据引用（如 env:MA_WORKER_TOKEN 或 ssh-agent），禁止存放明文密钥。"
+            }
+          }
+        },
+        "visibility_depth": {
+          "type": "string",
+          "enum": [
+            "1",
+            "2",
+            "full"
+          ],
+          "default": "2"
+        },
+        "base_prompt": {
+          "type": "string",
+          "maxLength": 8000,
+          "description": "该 Agent 的全局基础角色与能力 Prompt。"
+        },
+        "sync_state": {
+          "type": "object",
+          "additionalProperties": false,
+          "description": "Brain 的拓扑块最近一次交给节点写入的记录（U5）。执行者无此记录：每个任务开始时由 Worker 写入。",
+          "properties": {
+            "last_sent": {
+              "type": [
+                "object",
+                "null"
+              ],
+              "additionalProperties": false,
+              "properties": {
+                "prompt_hash": {
+                  "type": "string"
+                },
+                "diag_id": {
+                  "type": "string"
+                },
+                "node_id": {
+                  "type": "string"
+                },
+                "path": {
+                  "type": "string"
+                },
+                "sent_at": {
+                  "type": "string",
+                  "format": "date-time"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "ProjectEntity": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "kind",
+        "name",
+        "path",
+        "base_prompt"
+      ],
+      "properties": {
+        "id": {
+          "type": "string",
+          "pattern": "^[a-z0-9][a-z0-9_-]{1,47}$"
+        },
+        "kind": {
+          "type": "string",
+          "const": "project"
+        },
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "summary_hint": {
+          "type": "string",
+          "maxLength": 200
+        },
+        "project_id": {
+          "type": "string"
+        },
+        "path": {
+          "type": "string",
+          "minLength": 1
+        },
+        "git_remote": {
+          "type": "string"
+        },
+        "integration_branch": {
+          "type": "string",
+          "default": "agent/integration"
+        },
+        "protected_branches": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": [
+            "main",
+            "master"
+          ]
+        },
+        "worktree_mode": {
+          "type": "boolean",
+          "default": true
+        },
+        "base_prompt": {
+          "type": "string",
+          "maxLength": 8000
+        }
+      }
+    },
+    "EnvEntity": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "kind",
+        "name",
+        "env_type",
+        "base_prompt"
+      ],
+      "properties": {
+        "id": {
+          "type": "string",
+          "pattern": "^[a-z0-9][a-z0-9_-]{1,47}$"
+        },
+        "kind": {
+          "type": "string",
+          "const": "env"
+        },
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "summary_hint": {
+          "type": "string",
+          "maxLength": 200
+        },
+        "env_type": {
+          "type": "string",
+          "enum": [
+            "local",
+            "ssh",
+            "tailscale",
+            "docker",
+            "wsl",
+            "k8s",
+            "cloud_sandbox"
+          ]
+        },
+        "host": {
+          "type": "string"
+        },
+        "port": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 1,
+          "maximum": 65535
+        },
+        "os": {
+          "type": "string",
+          "enum": [
+            "windows",
+            "macos",
+            "linux",
+            "unknown"
+          ]
+        },
+        "credential_ref": {
+          "type": "string",
+          "description": "凭据引用标识（如 ssh-agent / ~/.ssh/config:staging / env:SSH_KEY_PATH），绝不存明文密码。"
+        },
+        "work_dir": {
+          "type": "string",
+          "maxLength": 500,
+          "description": "F62：传文件工具在这个环境上只能读写这个绝对路径之下；为空时不能传文件。"
+        },
+        "transfer_max_files": {
+          "type": ["integer", "null"],
+          "minimum": 1
+        },
+        "transfer_max_mb": {
+          "type": ["integer", "null"],
+          "minimum": 1
+        },
+        "exclusive_only": {
+          "type": "boolean",
+          "description": "独占：该环境上的每条命令都独占环境锁（一次只跑一条）。"
+        },
+        "base_prompt": {
+          "type": "string",
+          "maxLength": 8000
+        }
+      }
+    },
+    "TopologyCanvas": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "name",
+        "cards",
+        "edges"
+      ],
+      "properties": {
+        "id": {
+          "type": "string",
+          "pattern": "^[a-z0-9][a-z0-9_-]{1,47}$"
+        },
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "description": {
+          "type": "string",
+          "maxLength": 500
+        },
+        "cards": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "entity_id",
+              "kind",
+              "x",
+              "y"
+            ],
+            "properties": {
+              "entity_id": {
+                "type": "string"
+              },
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "agent",
+                  "project",
+                  "env"
+                ]
+              },
+              "x": {
+                "type": "number"
+              },
+              "y": {
+                "type": "number"
+              },
+              "canvas_prompt_override": {
+                "type": "string",
+                "maxLength": 4000,
+                "default": "",
+                "description": "当前画布专属的附加/覆写 Prompt 片段。"
+              }
+            }
+          }
+        },
+        "edges": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "id",
+              "source",
+              "target",
+              "direction",
+              "permission"
+            ],
+            "properties": {
+              "id": {
+                "type": "string"
+              },
+              "source": {
+                "type": "string"
+              },
+              "target": {
+                "type": "string"
+              },
+              "direction": {
+                "type": "string",
+                "enum": [
+                  "bidirectional",
+                  "directed"
+                ]
+              },
+              "permission": {
+                "type": "string",
+                "enum": [
+                  "peer",
+                  "delegate",
+                  "review-only",
+                  "read-write",
+                  "read-only",
+                  "worktree-rw",
+                  "exec",
+                  "inspect-only",
+                  "hosted-on",
+                  "network-reachable"
+                ]
+              },
+              "note": {
+                "type": "string",
+                "maxLength": 300,
+                "description": "可选连线说明，将直接编入关联 Agent 的 Prompt。"
+              }
+            }
+          }
+        },
+        "runs": {
+          "type": "array",
+          "description": "当前项目画布下的多个大任务（Macro-Tasks / Runs）及其跨 Agent 拆解的小任务 DAG。",
+          "items": {
+            "$ref": "#/$defs/MacroRun"
+          }
+        }
+      }
+    },
+    "MacroRun": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "code",
+        "title",
+        "color",
+        "status",
+        "tasks"
+      ],
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "code": {
+          "type": "string"
+        },
+        "title": {
+          "type": "string"
+        },
+        "goal": {
+          "type": "string"
+        },
+        "autonomy": {
+          "type": "string",
+          "enum": ["suggest", "semi", "full"],
+          "default": "semi"
+        },
+        "color": {
+          "type": "string"
+        },
+        "status": {
+          "type": "string",
+          "enum": [
+            "ACTIVE",
+            "PAUSED_CIRCUIT_OPEN",
+            "COMPLETED"
+          ]
+        },
+        "created_at": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "tasks": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/SubTaskItem"
+          }
+        }
+      }
+    },
+    "SubTaskItem": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "code",
+        "title",
+        "task_type",
+        "assignee_agent_id",
+        "depends_on",
+        "status"
+      ],
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "code": {
+          "type": "string"
+        },
+        "title": {
+          "type": "string"
+        },
+        "task_type": {
+          "type": "string",
+          "enum": [
+            "PLAN",
+            "IMPLEMENT",
+            "REFACTOR",
+            "BUGFIX",
+            "TEST",
+            "REVIEW",
+            "VERIFY",
+            "CONFLICT_RESOLVE",
+            "MERGE"
+          ]
+        },
+        "dispatcher_agent_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "assignee_agent_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "directory_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "env_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "worktree_branch": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "depends_on": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "status": {
+          "type": "string",
+          "enum": [
+            "AWAITING_APPROVAL",
+            "BLOCKED_DEPS",
+            "QUEUED",
+            "RUNNING",
+            "IN_REVIEW",
+            "ACCEPTED",
+            "FAILED"
+          ]
+        },
+        "needs_operator": {
+          "type": "boolean"
+        },
+        "escalation_reasons": {
+          "type": "array",
+          "items": { "type": "string" }
+        },
+        "stage_label": {
+          "type": "string"
+        },
+        "attempt_no": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "max_retries": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "elapsed_sec": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "verification": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "name",
+              "passed"
+            ],
+            "properties": {
+              "name": {
+                "type": "string"
+              },
+              "passed": {
+                "type": [
+                  "boolean",
+                  "null"
+                ]
+              },
+              "exit_code": {
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              }
+            }
+          }
+        },
+        "summary": {
+          "type": "string"
+        }
+      }
+    }
+  }
+}

@@ -1,0 +1,21 @@
+{
+  "schema_version": "1.0",
+  "project_id": "multi-agent",
+  "name": "Multi-Agent Orchestrator",
+  "description": "Cross-machine orchestration framework with Broker, Git Smart HTTP sync, and Visual Topology Studio.",
+  "git": {
+    "bare_repo_url": "http://127.0.0.1:8443/git/multi-agent.git",
+    "protected_branches": ["main"],
+    "integration_branch": "agent/integration"
+  },
+  "guardrails": {
+    "default_task_timeout_sec": 900,
+    "max_retries_per_task": 2,
+    "max_consecutive_failures": 3,
+    "max_total_attempts_per_run": 24,
+    "max_run_duration_sec": 28800,
+    "stall_warn_sec": 600,
+    "max_tasks_per_submit": 12,
+    "max_tasks_per_run": 40
+  }
+}

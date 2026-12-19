@@ -1,0 +1,71 @@
+"""Where each agent CLI reads its standing instructions, and the managed topology block written there (U5).
+
+Stdlib only: used by the Worker (writes the files on its node) and by Studio (shows where they go).
+"""
+
+from __future__ import annotations
+
+import re
+
+# The file each CLI loads from its working directory on its own. Claude gets the `.local` variant so the block
+# never lands in a checked-in CLAUDE.md; AGY (verified 2026-12-05) reads both AGENTS.md and GEMINI.md, and GEMINI.md
+# leaves a project's own AGENTS.md alone. OpenCode (an ACP agent) reads AGENTS.md.
+INSTRUCTION_FILE_BY_CLI = {
+    "claude": "CLAUDE.local.md",
+    "codex": "AGENTS.md",
+    "agy": "GEMINI.md",
+    "opencode": "AGENTS.md",
+}
+
+# F56: a project's task language (Studio project card `task_language`), as named to agents.
+TASK_LANGUAGES = {"zh-CN": "Simplified Chinese", "en": "English"}
+
+
+def task_language_note(code: str | None) -> str:
+    """One static sentence that keeps an executor in the project's task language, or "" when it has none.
+
+    Repeated at the end of the task prompt and with each fix round's feedback: the Worker's English feedback
+    otherwise pulls the executor back to English."""
+    language = TASK_LANGUAGES.get(str(code or ""))
+    if not language:
+        return ""
+    return (
+        f"Language: write your summary, notes and replies for this project in {language}; leave commands, paths, "
+        "code, identifiers, raw logs and quoted output unchanged."
+    )
+
+
+_FILENAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}\.md$")
+BEGIN_RE = re.compile(r"<!--\s*MA:TOPOLOGY:BEGIN\b[^>]*-->")
+END_RE = re.compile(r"<!--\s*MA:TOPOLOGY:END\s*-->")
+
+
+def instruction_file_for_cli(cli: str | None) -> str | None:
+    """Instruction file for a CLI name or binary path (`claude`, `/usr/bin/codex`, ...); None when unknown."""
+    name = re.split(r"[\\/]", str(cli or "").strip())[-1].lower()
+    name = name[:-4] if name.endswith(".exe") else name
+    if name == "claude_code":
+        name = "claude"
+    return INSTRUCTION_FILE_BY_CLI.get(name)
+
+
+def valid_instruction_filename(name: str | None) -> bool:
+    """A plain Markdown file name in the working directory: no directories, no hidden files."""
+    return bool(name) and bool(_FILENAME_RE.fullmatch(str(name)))
+
+
+def render_topology_block(markdown: str) -> str:
+    return f"<!-- MA:TOPOLOGY:BEGIN -->\n{markdown.rstrip()}\n<!-- MA:TOPOLOGY:END -->\n"
+
+
+def inject_topology_block(existing_text: str | None, block: str) -> str:
+    """Replace the managed block in place, or append it; everything outside the markers is kept."""
+    if not existing_text:
+        return block
+    begin, end = BEGIN_RE.search(existing_text), END_RE.search(existing_text)
+    if begin and end and end.start() >= begin.end():
+        after = existing_text[end.end():]
+        after = after[2:] if after.startswith("\r\n") else after[1:] if after.startswith("\n") else after
+        return f"{existing_text[: begin.start()]}{block}{after}"
+    separator = "\n" if existing_text.endswith("\n") else "\n\n"
+    return f"{existing_text}{separator}{block}"

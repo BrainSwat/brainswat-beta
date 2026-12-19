@@ -1,0 +1,42 @@
+name: Report a problem / 反馈问题
+description: Something did not work, or was hard to understand. Chinese and English are both fine. 中文英文都可以。
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        **This page is public.** Please check that nothing here shows a token, a private path or private code.
+        **这个页面是公开的。** 提交前请确认没有令牌、私有路径或私有代码。
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened? / 发生了什么？
+      description: What you did, what you expected and what you saw instead. / 做了什么、以为会怎样、实际怎样。
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: BrainSwat version / 版本
+      description: Filled in from Studio, or run `bswat --version`.
+    validations:
+      required: true
+  - type: input
+    id: system
+    attributes:
+      label: System / 系统
+      placeholder: WSL (Ubuntu), Windows 11, macOS 15…
+    validations:
+      required: true
+  - type: input
+    id: agents
+    attributes:
+      label: Agents involved / 用到的 Agent
+      placeholder: Claude Code, Codex, AGY, OpenCode…
+  - type: textarea
+    id: files
+    attributes:
+      label: Diagnostics and screenshots / 诊断包和截图
+      description: |
+        Studio → "Report a problem" → "Download diagnostics", or run `bswat diagnostics`. Look through the zip, then drop it here.
+        Studio「反馈问题」→「下载诊断包」，或运行 `bswat diagnostics`。看过内容后拖到这里。

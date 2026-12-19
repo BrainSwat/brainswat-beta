@@ -1,0 +1,61 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "brainswat"
+version = "0.5.0b2"
+description = "BrainSwat: a Brain-led squad of coding agents across your machines. Cross-machine multi-agent orchestration framework with Tailscale split-tunnel verification, Git Smart HTTP sync, MCP brain control plane, and Visual Topology Studio."
+readme = "README.md"
+license = "Apache-2.0"
+license-files = ["LICENSE"]
+requires-python = ">=3.12"
+dependencies = [
+  "fastapi>=0.115",
+  "uvicorn>=0.30",
+  "sse-starlette>=2.0",
+  "httpx>=0.27",
+  "mcp>=2.0",
+  "jsonschema>=4.20",
+  "pydantic>=2.7",
+  "cryptography>=42.0",
+  "PyJWT>=2.8",
+  "pywin32>=306; sys_platform == 'win32'",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=8.0", "pytest-xdist>=3.6"]
+
+[project.scripts]
+bswat = "ma_core.serve:main"
+bswat-doctor = "ma_network.cli:main"
+bswat-broker = "ma_broker.cli:main"
+bswat-mcp = "ma_brain.mcp_server:main"
+bswat-worker = "ma_worker.cli:main"
+bswat-worker-callback = "ma_worker.callback_mcp:main"
+# Pre-0.3.0 names, kept as aliases for now.
+ma = "ma_core.serve:main"
+ma-doctor = "ma_network.cli:main"
+ma-broker = "ma_broker.cli:main"
+ma-mcp = "ma_brain.mcp_server:main"
+ma-worker = "ma_worker.cli:main"
+ma-worker-callback = "ma_worker.callback_mcp:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+# F3: everything read at runtime ships in the wheel.
+[tool.setuptools.package-data]
+ma_core = ["schemas/*.json", "project_template.json"]
+ma_worker = ["templates/*.md"]
+ma_studio = ["static/*.html", "static/*.css", "static/js/*.js", "static/fonts/*", "static/brand/*.svg"]
+
+[tool.pytest.ini_options]
+pythonpath = ["src"]
+testpaths = ["tests"]
+addopts = "-v"
+faulthandler_timeout = 600
+markers = [
+    "slow: takes seconds, not milliseconds: boots a real server process (subprocess or uvicorn thread plus Worker) or drives a whole dispatch -> execute -> verify -> merge loop. Deselect with -m \"not slow\".",
+    "timing: passes only when a real child process or server answers within a wall-clock limit, so a loaded machine can fail it. Skipped unless MA_TEST_TIMING=1 (CI sets it): task verification, a run's closing check and landing do not run these.",
+]

@@ -1,0 +1,751 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>BrainSwat Studio</title>
+  <link rel="icon" type="image/svg+xml" href="/brand/brainswat-favicon.svg" />
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <div id="app" class="app-shell">
+    <!-- Always-dark Topbar -->
+    <header class="topbar">
+      <div class="topbar-left">
+        <div class="brand">
+          <div class="brand-logo">
+            <svg xmlns="http://www.w3.org/2000/svg" viewBox="56 36 400 400" role="img" aria-label="BrainSwat"><mask id="brand-bsm0" maskUnits="userSpaceOnUse" x="0" y="0" width="512" height="512"><rect width="512" height="512" fill="white"/><path fill="none" stroke="black" stroke-width="10" d="M114 250L122 292L152 302L166 352L256 392L346 352L360 302L390 292L398 250L346 234L256 228L166 234Z" stroke-linejoin="round"/><path fill="black" stroke="black" stroke-width="10" d="M224 80L288 80L298 118L214 118Z"/><path fill="black" stroke="black" stroke-width="10" d="M232 132L118 142L92 168L144 186L236 168Z"/><path fill="black" stroke="black" stroke-width="10" d="M280 132L394 142L420 168L368 186L276 168Z"/><circle fill="black" stroke="black" stroke-width="10" cx="256" cy="144" r="28"/><circle fill="black" cx="256" cy="144" r="11"/><ellipse fill="black" stroke="black" stroke-width="12" cx="106" cy="218" rx="40" ry="46" transform="rotate(-12 106 218)"/><ellipse fill="black" stroke="black" stroke-width="12" cx="406" cy="218" rx="40" ry="46" transform="rotate(12 406 218)"/><circle fill="black" stroke="black" stroke-width="12" cx="196" cy="224" r="52"/><circle fill="black" stroke="black" stroke-width="12" cx="316" cy="224" r="52"/></mask><path fill="currentColor" d="M114 250L122 292L152 302L166 352L256 392L346 352L360 302L390 292L398 250L346 234L256 228L166 234Z" stroke-linejoin="round" mask="url(#brand-bsm0)"/><mask id="brand-bsm1" maskUnits="userSpaceOnUse" x="0" y="0" width="512" height="512"><rect width="512" height="512" fill="white"/><path fill="none" stroke="black" stroke-width="10" d="M224 80L288 80L298 118L214 118Z"/><path fill="black" stroke="black" stroke-width="10" d="M232 132L118 142L92 168L144 186L236 168Z"/><path fill="black" stroke="black" stroke-width="10" d="M280 132L394 142L420 168L368 186L276 168Z"/><circle fill="black" stroke="black" stroke-width="10" cx="256" cy="144" r="28"/><circle fill="black" cx="256" cy="144" r="11"/><ellipse fill="black" stroke="black" stroke-width="12" cx="106" cy="218" rx="40" ry="46" transform="rotate(-12 106 218)"/><ellipse fill="black" stroke="black" stroke-width="12" cx="406" cy="218" rx="40" ry="46" transform="rotate(12 406 218)"/><circle fill="black" stroke="black" stroke-width="12" cx="196" cy="224" r="52"/><circle fill="black" stroke="black" stroke-width="12" cx="316" cy="224" r="52"/></mask><path fill="currentColor" d="M224 80L288 80L298 118L214 118Z" mask="url(#brand-bsm1)"/><mask id="brand-bsm2" maskUnits="userSpaceOnUse" x="0" y="0" width="512" height="512"><rect width="512" height="512" fill="white"/><path fill="none" stroke="black" stroke-width="10" d="M232 132L118 142L92 168L144 186L236 168Z"/><path fill="black" stroke="black" stroke-width="10" d="M280 132L394 142L420 168L368 186L276 168Z"/><circle fill="black" stroke="black" stroke-width="10" cx="256" cy="144" r="28"/><circle fill="black" cx="256" cy="144" r="11"/><ellipse fill="black" stroke="black" stroke-width="12" cx="106" cy="218" rx="40" ry="46" transform="rotate(-12 106 218)"/><ellipse fill="black" stroke="black" stroke-width="12" cx="406" cy="218" rx="40" ry="46" transform="rotate(12 406 218)"/><circle fill="black" stroke="black" stroke-width="12" cx="196" cy="224" r="52"/><circle fill="black" stroke="black" stroke-width="12" cx="316" cy="224" r="52"/></mask><path fill="currentColor" d="M232 132L118 142L92 168L144 186L236 168Z" mask="url(#brand-bsm2)"/><mask id="brand-bsm3" maskUnits="userSpaceOnUse" x="0" y="0" width="512" height="512"><rect width="512" height="512" fill="white"/><path fill="none" stroke="black" stroke-width="10" d="M280 132L394 142L420 168L368 186L276 168Z"/><circle fill="black" stroke="black" stroke-width="10" cx="256" cy="144" r="28"/><circle fill="black" cx="256" cy="144" r="11"/><ellipse fill="black" stroke="black" stroke-width="12" cx="106" cy="218" rx="40" ry="46" transform="rotate(-12 106 218)"/><ellipse fill="black" stroke="black" stroke-width="12" cx="406" cy="218" rx="40" ry="46" transform="rotate(12 406 218)"/><circle fill="black" stroke="black" stroke-width="12" cx="196" cy="224" r="52"/><circle fill="black" stroke="black" stroke-width="12" cx="316" cy="224" r="52"/></mask><path fill="currentColor" d="M280 132L394 142L420 168L368 186L276 168Z" mask="url(#brand-bsm3)"/><mask id="brand-bsm4" maskUnits="userSpaceOnUse" x="0" y="0" width="512" height="512"><rect width="512" height="512" fill="white"/><circle fill="none" stroke="black" stroke-width="10" cx="256" cy="144" r="28"/><circle fill="black" cx="256" cy="144" r="11"/><ellipse fill="black" stroke="black" stroke-width="12" cx="106" cy="218" rx="40" ry="46" transform="rotate(-12 106 218)"/><ellipse fill="black" stroke="black" stroke-width="12" cx="406" cy="218" rx="40" ry="46" transform="rotate(12 406 218)"/><circle fill="black" stroke="black" stroke-width="12" cx="196" cy="224" r="52"/><circle fill="black" stroke="black" stroke-width="12" cx="316" cy="224" r="52"/></mask><circle fill="currentColor" cx="256" cy="144" r="28" mask="url(#brand-bsm4)"/><mask id="brand-bsm6" maskUnits="userSpaceOnUse" x="0" y="0" width="512" height="512"><rect width="512" height="512" fill="white"/><ellipse fill="none" stroke="black" stroke-width="12" cx="106" cy="218" rx="40" ry="46" transform="rotate(-12 106 218)"/><ellipse fill="black" stroke="black" stroke-width="12" cx="406" cy="218" rx="40" ry="46" transform="rotate(12 406 218)"/><circle fill="black" stroke="black" stroke-width="12" cx="196" cy="224" r="52"/><circle fill="black" stroke="black" stroke-width="12" cx="316" cy="224" r="52"/></mask><g mask="url(#brand-bsm6)"><ellipse fill="currentColor" cx="106" cy="218" rx="40" ry="46" transform="rotate(-12 106 218)"/></g><mask id="brand-bsm7" maskUnits="userSpaceOnUse" x="0" y="0" width="512" height="512"><rect width="512" height="512" fill="white"/><ellipse fill="none" stroke="black" stroke-width="12" cx="406" cy="218" rx="40" ry="46" transform="rotate(12 406 218)"/><circle fill="black" stroke="black" stroke-width="12" cx="196" cy="224" r="52"/><circle fill="black" stroke="black" stroke-width="12" cx="316" cy="224" r="52"/></mask><g mask="url(#brand-bsm7)"><ellipse fill="currentColor" cx="406" cy="218" rx="40" ry="46" transform="rotate(12 406 218)"/></g><mask id="brand-bsm8" maskUnits="userSpaceOnUse" x="0" y="0" width="512" height="512"><rect width="512" height="512" fill="white"/><circle fill="none" stroke="black" stroke-width="12" cx="196" cy="224" r="52"/><circle fill="black" stroke="black" stroke-width="12" cx="316" cy="224" r="52"/></mask><circle fill="currentColor" cx="196" cy="224" r="52" mask="url(#brand-bsm8)"/><mask id="brand-bsm9" maskUnits="userSpaceOnUse" x="0" y="0" width="512" height="512"><rect width="512" height="512" fill="white"/><circle fill="none" stroke="black" stroke-width="12" cx="316" cy="224" r="52"/></mask><circle style="fill: var(--head-signal)" cx="316" cy="224" r="52" mask="url(#brand-bsm9)"/></svg>
+          </div>
+          <div class="brand-title">BrainSwat Studio</div>
+        </div>
+
+        <div id="mode-switch" class="mode-switch" role="group" aria-label="Studio 模式切换" data-i18n-aria-label="topbar.modeSwitchAria">
+          <button id="btn-mode-run" class="mode-switch-btn active" type="button" data-studio-mode="run" aria-pressed="true" data-i18n="topbar.modeRun">运行</button>
+          <button id="btn-mode-build" class="mode-switch-btn" type="button" data-studio-mode="build" aria-pressed="false" data-i18n="topbar.modeBuild">搭建</button>
+        </div>
+
+        <!-- F61 ⑦: one canvas selector for both modes; the project selector shows only when the canvas has several projects -->
+        <label id="topbar-canvas-field" class="topbar-field" for="topbar-canvas">
+          <span class="topbar-field-label" data-i18n="topbar.canvasLabel">画布</span>
+          <select id="topbar-canvas" class="topbar-select" aria-label="画布" data-i18n-aria-label="topbar.canvasLabel" title="选择画布：一张画布是一套完整的配置（项目、团队、环境和连线）" data-i18n-title="topbar.canvasSelectTitle"></select>
+        </label>
+        <label id="topbar-project-field" class="topbar-field hidden" for="live-run-project">
+          <span class="topbar-field-label" data-i18n="topbar.projectLabel">项目</span>
+          <select id="live-run-project" class="topbar-select" aria-label="项目" data-i18n-aria-label="topbar.projectLabel" title="这张画布上有多个项目：选择要看的项目" data-i18n-title="topbar.projectSelectTitle"></select>
+        </label>
+      </div>
+
+      <div class="topbar-spacer"></div>
+
+      <div class="topbar-actions">
+        <button id="broker-conn" class="broker-conn is-offline" type="button" aria-expanded="false">
+          <span class="broker-conn-dot"></span><span id="broker-conn-label" data-i18n="topbar.connectingBroker">正在连接 Broker…</span>
+        </button>
+        <button id="btn-topbar-inbox" class="topbar-inbox-btn hidden" type="button" title="查看需要你处理的事项" data-i18n-title="topbar.inboxTitle">
+          <span class="topbar-inbox-dot" aria-hidden="true"></span>
+          <span id="topbar-inbox-label">需要你 0</span>
+        </button>
+        <button id="btn-theme-toggle" class="theme-toggle-btn" type="button" aria-label="切换到白天模式" title="切换到白天模式">
+          <svg class="theme-icon theme-icon-sun" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <circle cx="12" cy="12" r="4"></circle>
+            <path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M4.93 19.07l1.41-1.41M17.66 6.34l1.41-1.41"></path>
+          </svg>
+          <svg class="theme-icon theme-icon-moon" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"></path>
+          </svg>
+        </button>
+        <button id="btn-lang-toggle" class="lang-toggle-btn" type="button" aria-label="切换到英文" title="切换到英文">EN</button>
+        <button id="btn-mobile-login" class="mobile-login-btn" type="button" aria-label="用手机登录" data-i18n-aria-label="topbar.mobileLoginTitle" title="用手机登录" data-i18n-title="topbar.mobileLoginTitle">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <rect x="6" y="2" width="12" height="20" rx="2" ry="2"></rect>
+            <line x1="12" y1="18" x2="12.01" y2="18"></line>
+          </svg>
+        </button>
+        <button id="btn-feedback" class="mobile-login-btn" type="button" aria-label="反馈问题" data-i18n-aria-label="feedback.title" title="反馈问题" data-i18n-title="feedback.title">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M21 15a2 2 0 0 1-2 2H8l-5 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"></path>
+            <path d="M12 7v4M12 14h.01"></path>
+          </svg>
+        </button>
+        <button id="btn-new-run" class="btn btn-primary btn-sm" type="button" data-i18n="topbar.newRun">＋ 派活</button>
+        <span class="phone-overflow-wrap">
+          <button id="btn-phone-more" class="btn btn-ghost btn-xs" type="button" aria-haspopup="menu" aria-expanded="false" aria-label="更多操作" data-i18n-aria-label="topbar.moreActions" title="更多操作" data-i18n-title="topbar.moreActions">···</button>
+          <div id="phone-overflow-menu" class="phone-overflow-menu hidden" role="menu">
+            <button id="btn-phone-new-run" class="phone-overflow-item" type="button" role="menuitem" data-i18n="topbar.newRun">＋ 派活</button>
+            <button id="btn-phone-theme" class="phone-overflow-item" type="button" role="menuitem">Theme</button>
+            <button id="btn-phone-lang" class="phone-overflow-item" type="button" role="menuitem">EN / 中文</button>
+            <button id="btn-phone-integrations" class="phone-overflow-item" type="button" role="menuitem" data-i18n="integrations.entry">集成</button>
+            <button id="btn-phone-feedback" class="phone-overflow-item" type="button" role="menuitem" data-i18n="feedback.title">反馈问题</button>
+          </div>
+        </span>
+      </div>
+    </header>
+
+    <!-- Broker Online Status Popover -->
+    <div id="broker-conn-popover" class="broker-conn-popover hidden" role="dialog" aria-label="在线情况详情" data-i18n-aria-label="topbar.brokerPopoverAria"></div>
+
+    <div id="tailscale-banner" class="circuit-banner hidden" role="status" style="overflow-wrap:anywhere;">
+      <span id="tailscale-banner-text"></span>
+    </div>
+
+    <!-- Live Broker Circuit-Breaker Recovery Banner -->
+    <div id="circuit-banner" class="circuit-banner hidden">
+      <div class="circuit-banner-text">
+        <span>⚠️ <strong data-i18n="circuit.bannerTitle">熔断保护已触发</strong> (<span id="circuit-project-label"></span>)</span>
+        <span id="circuit-reason" class="muted"></span>
+      </div>
+      <button id="btn-resume-circuit" class="btn btn-danger btn-xs" data-i18n="circuit.resumeBtn">重置熔断并恢复调度</button>
+    </div>
+
+    <!-- F61 ⑤: on a canvas that does not govern one of its projects: which canvas does, and "Use this canvas" -->
+    <div id="governing-banner" class="governing-banner hidden" role="status"></div>
+
+    <!-- Run Mode: Run List | Run Detail | Inbox (Task Detail opens in right slide-out drawer) -->
+    <div id="run-workspace" class="run-workspace">
+      <aside id="run-list-pane" class="run-list-pane">
+        <div class="panel-header">
+          <span data-i18n="chat.listTitle">对话</span>
+          <span class="chat-list-actions">
+            <button id="btn-chat-new" class="btn btn-ghost btn-xs" type="button" data-i18n="chat.newBtn">＋ 新对话</button>
+            <button id="btn-run-refresh" class="btn btn-ghost btn-xs" type="button" title="立即从 Broker 重新读取批次与 Agent 状态" data-i18n="run.refreshBtn" data-i18n-title="run.refreshTitle">⟳ 刷新</button>
+          </span>
+        </div>
+        <div id="run-list-body" class="run-list-scroll"></div>
+      </aside>
+
+      <!-- F54: the conversation feed and Runs tab. The composer is static so refreshes never reset what is being typed. -->
+      <main id="run-detail-pane" class="run-detail-pane">
+        <div id="chat-head" class="chat-head"></div>
+        <div id="chat-tabs" class="chat-tabs hidden" role="tablist" aria-label="对话视图" data-i18n-aria-label="chat.tabsAria">
+          <button id="btn-chat-tab-chat" type="button" class="chat-tab-btn active" role="tab" aria-selected="true" data-chat-tab="chat" data-i18n="chat.tabChat">对话</button>
+          <button id="btn-chat-tab-runs" type="button" class="chat-tab-btn" role="tab" aria-selected="false" data-chat-tab="runs">
+            <span data-i18n="chat.tabRuns">批次</span>
+            <span id="chat-tab-runs-count" class="chat-tab-count">0</span>
+          </button>
+        </div>
+        <div id="chat-scroll" class="chat-scroll">
+          <div id="chat-feed" class="chat-feed"></div>
+        </div>
+        <div id="chat-runs-pane" class="chat-runs-pane hidden">
+          <div id="chat-runs-note" class="chat-composer-note hidden"></div>
+          <div id="chat-runs-selector" class="chat-runs-selector"></div>
+          <div id="chat-runs-actions" class="chat-runs-actions hidden"></div>
+          <div id="run-detail-body" class="run-detail-scroll chat-run-detail"></div>
+        </div>
+        <div id="chat-live" class="chat-live hidden"></div>
+        <div id="chat-composer" class="chat-composer">
+          <div id="chat-composer-note" class="chat-composer-note hidden"></div>
+          <div id="chat-lag" class="chat-lag hidden"></div>
+          <textarea id="chat-input" class="textarea chat-input" rows="3" placeholder="和 Brain 讨论，或写下目标点「开工」（Enter 发送）" data-i18n-placeholder="chat.inputPlaceholder"></textarea>
+          <div class="chat-composer-bar">
+            <select id="chat-brain" class="select chat-picker hidden" aria-label="Brain" data-i18n-aria-label="chat.brainPickerAria"></select>
+            <select id="chat-autonomy" class="select chat-picker" title="自主档位：Brain 能自己做到哪一步" data-i18n-title="chat.autonomyTitle">
+              <option value="suggest" data-i18n="chat.autonomy.suggest">建议（人工审批）</option>
+              <option value="semi" data-i18n="chat.autonomy.semi">半自动（高风险审批）</option>
+              <option value="full" data-i18n="chat.autonomy.full">全自动</option>
+            </select>
+            <span class="chat-agents-wrap">
+              <button id="btn-chat-agents" class="btn btn-secondary btn-xs chat-picker" type="button" aria-haspopup="true">可用的 Agent：全部</button>
+              <div id="chat-agents-menu" class="chat-agents-menu hidden"></div>
+            </span>
+            <input id="chat-verify" class="input chat-picker chat-verify" type="text" spellcheck="false" aria-label="验收命令" data-i18n-aria-label="chat.verifyAria">
+            <button id="btn-chat-settings" class="btn btn-secondary btn-sm chat-settings-btn" type="button" aria-expanded="false" title="自主档位、可用的 Agent、验收命令" data-i18n="chat.settingsBtn" data-i18n-title="chat.settingsTitle">⚙ 选项</button>
+            <span class="chat-composer-spacer"></span>
+            <button id="btn-chat-send" class="btn btn-secondary btn-sm" type="button" title="纯聊天：Brain 只读，不改代码、不派任务" data-i18n="chat.sendBtn" data-i18n-title="chat.sendTitle">发送</button>
+            <button id="btn-chat-start" class="btn btn-accent btn-sm" type="button" data-i18n="chat.startBtn">开工</button>
+          </div>
+        </div>
+      </main>
+
+      <aside id="run-inbox-pane" class="run-inbox-pane" aria-label="需要你" data-i18n-aria-label="run.inboxTitle">
+        <div class="panel-header">
+          <button id="btn-inbox-back" type="button" class="btn btn-ghost btn-xs inbox-back" data-i18n="chat.inboxBack">‹ 返回</button>
+          <span class="run-inbox-header-title"><span data-i18n="run.inboxTitle">需要你</span> <span id="run-inbox-count" class="inbox-count-badge hidden">0</span></span>
+        </div>
+        <div id="run-inbox-body" class="run-inbox-scroll"></div>
+      </aside>
+    </div>
+
+    <!-- Build Mode: Toolbar + 3-Column Studio Body -->
+    <div id="build-workspace" class="build-workspace hidden">
+      <div id="build-toolbar" class="build-toolbar">
+        <div id="canvas-dropdown-wrap" class="canvas-dropdown-wrap">
+          <button id="btn-canvas-dropdown" class="canvas-dropdown-trigger" type="button" aria-haspopup="menu" aria-expanded="false">
+            <span id="canvas-dropdown-label" data-i18n="build.defaultCanvasName">主工作画布</span>
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <polyline points="6 9 12 15 18 9"></polyline>
+            </svg>
+          </button>
+          <div id="canvas-dropdown-menu" class="canvas-dropdown-menu hidden" role="menu"></div>
+        </div>
+        <div class="build-toolbar-actions">
+          <div id="sync-prompt-banner" class="sync-prompt-banner hidden" role="status">
+            <span id="sync-prompt-banner-text" data-i18n="build.syncBannerZero">0 个 Agent 的说明文件待更新</span>
+            <button id="btn-sync-prompt-banner" class="btn btn-signal btn-sm" type="button" data-i18n="build.syncBtn">同步</button>
+          </div>
+          <input id="import-file-input" type="file" accept=".json" class="hidden" />
+        </div>
+      </div>
+
+      <div class="phone-readonly-note" role="note" data-i18n="core.canvasReadOnlyPhone">手机上只能查看画布；要修改请用电脑</div>
+
+      <!-- Main 3-Column Studio Body -->
+      <div class="workspace">
+      <!-- Left: Slim Build Palette (Add buttons + Edge Legend) -->
+      <aside id="sidebar-left" class="sidebar-left">
+        <div class="panel-header">
+          <span data-i18n="build.paletteTitle">卡片库</span>
+        </div>
+        <div class="build-palette-body">
+          <button id="btn-add-agent" class="palette-add-btn" type="button" data-add-card="agent">
+            <span class="dot dot-agent" aria-hidden="true"></span>
+            <span data-i18n="build.addAgent">＋ Agent</span>
+          </button>
+          <button id="btn-add-project" class="palette-add-btn" type="button" data-add-card="project">
+            <span class="dot dot-dir" aria-hidden="true"></span>
+            <span data-i18n="build.addProject">＋ 项目</span>
+          </button>
+          <button id="btn-add-env" class="palette-add-btn" type="button" data-add-card="env">
+            <span class="dot dot-env" aria-hidden="true"></span>
+            <span data-i18n="build.addEnv">＋ 环境</span>
+          </button>
+          <div class="palette-divider"></div>
+          <button id="btn-add-machine" class="palette-add-btn palette-add-machine" type="button" title="打开节点中心配对页接入新机器" data-i18n-title="build.addMachineTitle">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <rect x="2" y="3" width="20" height="14" rx="2" ry="2"></rect>
+              <line x1="8" y1="21" x2="16" y2="21"></line>
+              <line x1="12" y1="17" x2="12" y2="21"></line>
+            </svg>
+            <span data-i18n="build.addMachine">＋ 接入一台机器</span>
+          </button>
+          <button id="btn-integrations" class="palette-add-btn palette-add-machine" type="button" title="连接 GitHub 等外部服务，查看连接状态" data-i18n-title="integrations.entryTitle">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M10 13a5 5 0 0 0 7.07 0l3-3a5 5 0 0 0-7.07-7.07l-1.5 1.5"></path>
+              <path d="M14 11a5 5 0 0 0-7.07 0l-3 3a5 5 0 0 0 7.07 7.07l1.5-1.5"></path>
+            </svg>
+            <span data-i18n="integrations.entry">集成</span>
+          </button>
+          <!-- Projects on no canvas and archived projects; empty and hidden when there are none -->
+          <div id="project-shelf" class="project-shelf hidden"></div>
+        </div>
+
+        <div id="edge-legend" class="edge-legend">
+          <div class="edge-legend-title" data-i18n="build.edgeLegendTitle">连线图例</div>
+          <div class="edge-legend-item">
+            <svg class="edge-legend-svg" width="28" height="10" viewBox="0 0 28 10" aria-hidden="true">
+              <line x1="1" y1="5" x2="27" y2="5" stroke="currentColor" stroke-width="2"></line>
+            </svg>
+            <span data-i18n="build.edgeLegendSolid">实线：可以派活</span>
+          </div>
+          <div class="edge-legend-item">
+            <svg class="edge-legend-svg" width="28" height="10" viewBox="0 0 28 10" aria-hidden="true">
+              <line x1="1" y1="5" x2="27" y2="5" stroke="currentColor" stroke-width="2" stroke-dasharray="5 3"></line>
+            </svg>
+            <span data-i18n="build.edgeLegendDashed">虚线：可以改代码 / 只读</span>
+          </div>
+        </div>
+      </aside>
+
+      <!-- Center: Interactive Topology Canvas -->
+      <main class="canvas-area">
+        <!-- Focus banner: a strip above the canvas, so it never covers a card (B122) -->
+        <div id="focus-banner" class="focus-banner hidden"></div>
+        <div id="canvas-viewport" class="canvas-viewport">
+          <div id="canvas-stage" class="canvas-stage">
+            <svg id="edge-svg" class="edge-svg">
+              <defs>
+                <marker id="arrow-default" markerWidth="10" markerHeight="10" refX="8" refY="3.5" orient="auto">
+                  <polygon points="0 0, 9 3.5, 0 7" fill="var(--edge)" />
+                </marker>
+                <marker id="arrow-selected" markerWidth="10" markerHeight="10" refX="8" refY="3.5" orient="auto">
+                  <polygon points="0 0, 9 3.5, 0 7" fill="var(--edge-selected)" />
+                </marker>
+                <marker id="arrow-hosted" markerWidth="10" markerHeight="10" refX="8" refY="3.5" orient="auto">
+                  <polygon points="0 0, 9 3.5, 0 7" fill="var(--edge-hosted)" />
+                </marker>
+                <marker id="arrow-infra-ok" markerWidth="10" markerHeight="10" refX="8" refY="3.5" orient="auto">
+                  <polygon points="0 0, 9 3.5, 0 7" fill="var(--ok)" />
+                </marker>
+                <marker id="arrow-infra-warn" markerWidth="10" markerHeight="10" refX="8" refY="3.5" orient="auto">
+                  <polygon points="0 0, 9 3.5, 0 7" fill="var(--warn)" />
+                </marker>
+              </defs>
+              <g id="edge-layer"></g>
+              <path id="temp-edge" class="temp-edge hidden" d="" />
+            </svg>
+            <div id="node-layer" class="node-layer"></div>
+          </div>
+
+          <!-- L0 Infra Floating Quick Toolbar -->
+          <div id="infra-floating-bar" class="infra-floating-bar hidden">
+            <button id="btn-infra-float-pair" class="btn btn-primary btn-xs" data-i18n="build.infraPairBtn">🔑 配对节点</button>
+            <button id="btn-infra-float-ssh" class="btn btn-secondary btn-xs" data-i18n="build.infraSshBtn">+ 外部服务器 (SSH/远端)</button>
+            <button id="btn-infra-float-refresh" class="btn btn-ghost btn-xs" data-i18n="build.infraRefreshBtn">⟳ 刷新</button>
+          </div>
+
+          <!-- Empty Canvas Onboarding Guide (U11 S1) -->
+          <div id="canvas-empty-guide" class="canvas-empty-guide hidden">
+            <div class="canvas-empty-guide-title" data-i18n="build.emptyGuideTitle">开始配置你的协作拓扑</div>
+            <ol class="canvas-empty-guide-steps">
+              <li data-i18n="build.emptyGuideStep1">先到「节点中心 → Agent」启用节点上已发现的 CLI（启用后会自动放上画布）。</li>
+              <li data-i18n="build.emptyGuideStep2">点击左侧「项目卡片 +」新建或绑定项目卡片。</li>
+              <li data-i18n="build.emptyGuideStep3">拖拽卡片两侧的圆点将 Agent 连线到项目（多 Agent 协作可再连线指定 Brain 与队友）。</li>
+            </ol>
+            <div class="canvas-empty-guide-actions">
+              <button id="btn-guide-node-hub" type="button" class="btn btn-primary btn-sm" data-i18n="build.emptyGuideNodeHubBtn">打开节点中心 → Agent</button>
+              <button id="btn-guide-new-project" type="button" class="btn btn-secondary btn-sm" data-i18n="build.emptyGuideNewProjectBtn">+ 新建项目卡片</button>
+            </div>
+          </div>
+
+          <!-- Floating Canvas Controls -->
+          <div class="canvas-controls">
+            <button id="btn-zoom-in" class="btn-icon" title="放大" data-i18n-title="build.zoomInTitle">+</button>
+            <span id="zoom-label" class="zoom-label">100%</span>
+            <button id="btn-zoom-out" class="btn-icon" title="缩小" data-i18n-title="build.zoomOutTitle">−</button>
+            <button id="btn-fit-view" class="btn btn-ghost btn-xs" title="重置视图" data-i18n="build.fitViewBtn" data-i18n-title="build.fitViewTitle">居中</button>
+          </div>
+
+          <!-- Floating Hint Bar -->
+          <div id="canvas-hint" class="canvas-hint" data-i18n="build.canvasHint">
+            拖卡片两侧的圆点连线 · 滚轮缩放 · 空白处拖拽平移
+          </div>
+        </div>
+      </main>
+
+      <!-- Right: Dynamic Inspector Panel -->
+      <aside class="sidebar-right">
+        <div id="inspector-header" class="panel-header">
+          <span id="inspector-title" data-i18n="build.inspectorTitle">选中对象</span>
+        </div>
+        <div id="inspector-body" class="inspector-scroll"></div>
+      </aside>
+      </div>
+    </div>
+  </div>
+
+  <!-- Task Detail Drawer (F37 Step 2) -->
+  <div id="task-drawer-backdrop" class="task-drawer-backdrop hidden" aria-hidden="true"></div>
+  <aside id="task-drawer" class="task-drawer hidden" role="dialog" aria-modal="false" aria-labelledby="task-drawer-title">
+    <div id="task-drawer-content" class="task-drawer-content"></div>
+  </aside>
+
+  <!-- Task Session Modal (migrated from bottom drawer) -->
+  <div id="task-session-modal" class="modal-backdrop hidden">
+    <div class="modal-card task-session-modal-card">
+      <div class="modal-header">
+        <div id="task-session-title" class="task-session-modal-title" data-i18n="taskSession.title">任务对话</div>
+        <div class="task-session-modal-head-right">
+          <div id="task-session-controls" class="task-session-modal-controls"></div>
+          <button id="btn-close-task-session" type="button" class="btn-icon" aria-label="关闭任务对话" data-i18n-aria-label="taskSession.closeAria">✕</button>
+        </div>
+      </div>
+      <div id="task-session-body" class="task-session-modal-body"></div>
+    </div>
+  </div>
+
+  <!-- Update Prompt Diff & Sync Modal -->
+  <div id="sync-modal" class="modal-backdrop hidden">
+    <div class="modal-card modal-lg">
+      <div class="modal-header">
+        <div>
+          <h2 class="modal-title" data-i18n="syncModal.title">同步 Prompt</h2>
+          <p class="modal-sub" data-i18n="syncModal.sub">执行者：每个任务开始时由 Worker 写入工作区里它的 CLI 读取的说明文件，保存画布即生效。Brain：在这里发给它所在的节点，写入工作目录，下次会话开始时生效；只替换受控区块，其余内容保留。</p>
+        </div>
+        <button id="btn-close-sync-modal" class="btn-icon">✕</button>
+      </div>
+      <div class="sync-modal-body">
+        <div id="sync-agent-list" class="sync-agent-list"></div>
+        <div class="sync-preview-pane">
+          <div class="sync-preview-toolbar">
+            <span class="form-label" data-i18n="syncModal.previewLabel">编译后的拓扑块</span>
+            <span id="sync-preview-meta" class="muted text-xs"></span>
+          </div>
+          <pre id="sync-preview-code" class="code-view"></pre>
+        </div>
+      </div>
+      <div class="modal-footer">
+        <span></span>
+        <div class="modal-footer-btns">
+          <button id="btn-cancel-sync" class="btn btn-secondary" data-i18n="modal.close">关闭</button>
+          <button id="btn-confirm-sync" class="btn btn-primary" data-i18n="syncModal.confirmBtn">写入选中的 Brain</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Zero-Config Node Onboarding, Dynamic Executor Manager & Live Debugger Modal -->
+  <div id="node-hub-modal" class="modal-backdrop hidden">
+    <div class="modal-card modal-lg">
+      <div class="modal-header">
+        <div>
+          <h2 class="modal-title" data-i18n="nodeHub.title">节点中心</h2>
+          <p class="modal-sub" data-i18n="nodeHub.sub">用一次性配对码接入节点，管理节点上的 Agent，运行诊断。</p>
+        </div>
+        <button id="btn-close-node-hub" class="btn-icon">✕</button>
+      </div>
+      <div class="node-hub-tabs">
+        <div class="segmented">
+          <button id="nh-tab-pair" class="seg-btn active" data-i18n="nodeHub.tabPair">配对</button>
+          <button id="nh-tab-executors" class="seg-btn" data-i18n="nodeHub.tabExecutors">Agent</button>
+          <button id="nh-tab-debug" class="seg-btn" data-i18n="nodeHub.tabDebug">诊断</button>
+        </div>
+        <button id="btn-nh-refresh" class="btn btn-secondary btn-xs" data-i18n="nodeHub.refreshBtn">⟳ 刷新</button>
+      </div>
+      <div id="node-hub-body" class="node-hub-body"></div>
+      <div class="modal-footer">
+        <span id="node-hub-footer-note" class="muted text-xs" data-i18n="nodeHub.footerNote">单机 / 局域网 / Tailscale / HTTPS 通用；仅节点需要运行 Worker 守护进程。</span>
+        <div class="modal-footer-btns">
+          <button id="btn-done-node-hub" class="btn btn-secondary" data-i18n="modal.close">关闭</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- One-Step Dispatch Modal (F37 Step 4 · §6.2) -->
+  <div id="dispatch-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="dm-modal-title">
+    <div class="modal-card dispatch-modal-card">
+      <div class="modal-header">
+        <div>
+          <h2 id="dm-modal-title" class="modal-title" data-i18n="dm.titleDispatch">派活</h2>
+          <p id="dm-modal-subtitle" class="modal-sub hidden"></p>
+        </div>
+        <button id="btn-close-dispatch" type="button" class="btn-icon" aria-label="关闭派活窗口" data-i18n-aria-label="dm.closeAria">✕</button>
+      </div>
+      <div class="node-hub-body dispatch-modal-body">
+        <div id="dm-base-from" class="dm-base-from text-xs hidden"></div>
+        <div class="form-group">
+          <label class="form-label" for="dm-prompt" data-i18n="dm.promptLabel">想让它做什么？</label>
+          <textarea id="dm-prompt" class="textarea dispatch-prompt-input" rows="4" placeholder="第一行作为标题，换行后写详细目标和要求…" data-i18n-placeholder="dm.promptPlaceholder"></textarea>
+        </div>
+
+        <div class="form-group">
+          <label class="form-label" data-i18n="dm.assigneeLabel">交给谁</label>
+          <div class="dm-assignee-choices" role="group" aria-label="选择派活对象" data-i18n-aria-label="dm.assigneeGroupAria">
+            <button id="dm-choice-brain" type="button" class="dm-choice-card" aria-pressed="false">
+              <div class="dm-choice-title" data-i18n="dm.choiceBrainTitle">Brain 拆解派发</div>
+              <div class="dm-choice-desc" data-i18n="dm.choiceBrainDesc">交给画布上已激活的 Brain 规划任务并协调队友</div>
+            </button>
+            <button id="dm-choice-agent" type="button" class="dm-choice-card" aria-pressed="false">
+              <div class="dm-choice-title" data-i18n="dm.choiceAgentTitle">我指定一个 Agent</div>
+              <div class="dm-choice-desc" data-i18n="dm.choiceAgentDesc">直接把任务派给你选定的执行者</div>
+            </button>
+          </div>
+
+          <div id="dm-brain-panel" class="dm-assignee-panel hidden">
+            <select id="dm-brain-select" class="select" aria-label="选择负责的 Brain" data-i18n-aria-label="dm.brainSelectAria"></select>
+            <div id="dm-brain-hint" class="muted text-xs dm-brain-hint"></div>
+          </div>
+
+          <div id="dm-agent-panel" class="dm-assignee-panel hidden">
+            <div id="dm-agent-list" class="dm-agent-list" role="radiogroup" aria-label="选择执行 Agent" data-i18n-aria-label="dm.agentListAria"></div>
+          </div>
+        </div>
+
+        <div id="dm-verify-section" class="form-group dm-verify-section">
+          <div class="dm-verify-row">
+            <span id="dm-verify-summary" class="dm-verify-summary" data-i18n="dm.verifyMissing">这个项目还没设验收命令</span>
+            <button id="btn-dm-toggle-verify" type="button" class="btn btn-secondary btn-xs" data-i18n="dm.verifyEditBtn">修改</button>
+          </div>
+          <label id="dm-allow-empty-wrap" class="checkbox-label dm-allow-empty-wrap hidden">
+            <input id="dm-allow-empty-verify" type="checkbox" />
+            <span data-i18n="dm.allowEmptyVerify">不验收（没有验证命令时 Harness 无法自动判定是否通过）</span>
+          </label>
+          <div id="dm-verify-editor" class="dm-verify-editor hidden">
+            <div id="dm-verify-container">
+              <div class="dm-verify-editor-head">
+                <span class="muted text-xs" data-i18n="dm.verifyEditorHead">验证命令（默认预填项目默认验收命令，各条独立限时）</span>
+                <button type="button" id="btn-dm-add-verify" class="btn btn-secondary btn-xs" data-add-command data-i18n="dm.addVerifyBtn">+ 添加验证命令</button>
+              </div>
+              <div id="dm-verify-list" class="post-merge-command-list" data-verify-cmd-list></div>
+              <div id="dm-verify-error" class="text-xs post-merge-error" role="alert"></div>
+            </div>
+          </div>
+        </div>
+
+        <details id="dm-more-options" class="dm-more-options">
+          <summary class="dm-more-summary" data-i18n="dm.moreOptions">更多选项</summary>
+          <div class="dm-more-body">
+            <div id="dm-more-agent-fields">
+              <div class="nh-grid-2">
+                <div class="form-group">
+                  <label class="form-label" for="dm-task-type" data-i18n="dm.taskTypeSandboxLabel">任务类型 / 工作区权限</label>
+                  <div class="dm-inline-pair">
+                    <select id="dm-task-type" class="select">
+                      <option value="IMPLEMENT" data-i18n="dm.taskType.IMPLEMENT">IMPLEMENT（写代码）</option>
+                      <option value="BUGFIX" data-i18n="dm.taskType.BUGFIX">BUGFIX（修 Bug）</option>
+                      <option value="TEST" data-i18n="dm.taskType.TEST">TEST（写测试）</option>
+                      <option value="VERIFY" data-i18n="dm.taskType.VERIFY">VERIFY（只读验证）</option>
+                      <option value="REVIEW" data-i18n="dm.taskType.REVIEW">REVIEW（代码审查）</option>
+                    </select>
+                    <select id="dm-sandbox" class="select">
+                      <option value="workspace-write" data-i18n="dm.sandbox.write">可写</option>
+                      <option value="read-only" data-i18n="dm.sandbox.readonly">只读</option>
+                    </select>
+                  </div>
+                </div>
+                <div class="form-group">
+                  <label class="form-label" for="dm-depends-on" data-i18n="dm.dependsOnLabel">前置依赖</label>
+                  <select id="dm-depends-on" class="select"></select>
+                </div>
+              </div>
+
+              <label id="dm-explore-wrap" class="checkbox-label" data-i18n-title="explore.dispatchHint" title="照常执行和验收，接受后只保留分支，不合入集成分支">
+                <input id="dm-explore" type="checkbox" />
+                <span data-i18n="explore.dispatchCheckbox">探索（不合入）</span>
+              </label>
+
+              <div id="dm-review-wrap" class="form-group hidden">
+                <label class="form-label" data-i18n="dm.reviewOfLabel">交叉审查对象（可选：被审任务 ID 与提交号）</label>
+                <div class="dm-inline-pair">
+                  <input id="dm-review-task" class="input" placeholder="被审任务 ID" data-i18n-placeholder="dm.reviewTaskPlaceholder" />
+                  <input id="dm-review-head" class="input" placeholder="提交号（至少 7 位）" data-i18n-placeholder="dm.reviewHeadPlaceholder" />
+                </div>
+              </div>
+
+              <div class="form-group">
+                <label class="form-label" for="dm-scope-paths" data-i18n="dm.scopePathsLabel">改动范围（scope.paths，可选）</label>
+                <input id="dm-scope-paths" class="input" placeholder="例如：src/ma_studio/, tests/studio/（逗号或换行分隔）" data-i18n-placeholder="dm.scopePathsPlaceholder" />
+              </div>
+
+              <div class="form-group">
+                <label class="form-label" for="dm-timeout-min" data-i18n="dm.timeoutLabel">执行时限（分钟，仅限执行者单次运行）</label>
+                <input id="dm-timeout-min" class="input" type="number" min="1" max="120" step="1" placeholder="留空 = 项目默认" data-i18n-placeholder="dm.timeoutDefaultPlaceholder" />
+                <div id="dm-timeout-hint" class="muted text-xs dm-timeout-hint" data-i18n="dm.timeoutHintFull">留空 = 项目默认；范围 1–120 分钟（60–7200 秒），区别于上方单条验证命令的超时（上限 1800 秒）。写代码并跑全部测试的大任务建议放宽时限，超时的尝试会从上次未完成的改动继续。</div>
+                <div id="dm-timeout-error" class="text-xs post-merge-error" role="alert"></div>
+              </div>
+            </div>
+
+            <div id="dm-more-brain-fields" class="hidden">
+              <div class="form-group">
+                <label class="form-label" data-i18n="dm.autonomyLabel">Brain 自主档位</label>
+                <div class="autonomy-option-list">
+                  <label class="autonomy-option">
+                    <input type="radio" name="dm-autonomy" value="suggest" />
+                    <div class="autonomy-option-text">
+                      <div class="autonomy-option-title" data-i18n="dm.autonomy.suggestTitle">建议</div>
+                      <div class="autonomy-option-desc" data-i18n="dm.autonomy.suggestDesc">Brain 出任务图，你在 Studio 批准后才入队，并由你验收合入。</div>
+                    </div>
+                  </label>
+                  <label class="autonomy-option">
+                    <input type="radio" name="dm-autonomy" value="semi" checked />
+                    <div class="autonomy-option-text">
+                      <div class="autonomy-option-title" data-i18n="dm.autonomy.semiTitle">半自动（默认）</div>
+                      <div class="autonomy-option-desc" data-i18n="dm.autonomy.semiDesc">Brain 自主规划、派发与验收；命中高风险或升级条件时交给你验收。</div>
+                    </div>
+                  </label>
+                  <label class="autonomy-option">
+                    <input type="radio" name="dm-autonomy" value="full" />
+                    <div class="autonomy-option-text">
+                      <div class="autonomy-option-title" data-i18n="dm.autonomy.fullTitle">全自动</div>
+                      <div class="autonomy-option-desc" data-i18n="dm.autonomy.fullDesc">Brain 全程规划、派发与验收，不升级转人工，仅受预算与熔断约束。</div>
+                    </div>
+                  </label>
+                </div>
+              </div>
+              <label class="checkbox-label dm-auto-merge-label">
+                <input id="dm-auto-merge" type="checkbox" />
+                <span data-i18n-html="dm.autoMergeHtml">低风险任务自动验收合入（<code>auto_merge_low_risk</code>）</span>
+              </label>
+            </div>
+          </div>
+        </details>
+
+        <div id="dm-error" class="dm-error-banner hidden" role="alert"></div>
+      </div>
+      <div class="modal-footer">
+        <span></span>
+        <div class="modal-footer-btns">
+          <button id="btn-cancel-dispatch" type="button" class="btn btn-secondary" data-i18n="modal.cancel">取消</button>
+          <button id="btn-submit-dispatch" type="button" class="btn btn-primary" data-i18n="dm.submitBtn">派出去</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Brain Chat Panel Modal (F24) -->
+  <div id="brain-chat-modal" class="modal-backdrop hidden">
+    <div class="modal-card brain-chat-card">
+      <div class="modal-header">
+        <div style="min-width:0">
+          <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+            <h2 id="brain-chat-title" class="modal-title" data-i18n="brainChat.title">Brain 对话</h2>
+            <span id="brain-chat-status-pill" class="pill"></span>
+          </div>
+          <p id="brain-chat-subtitle" class="modal-sub"></p>
+        </div>
+        <div style="display:flex;align-items:center;gap:6px;flex-shrink:0">
+          <button id="btn-brain-chat-refresh" type="button" class="btn btn-secondary btn-xs" title="立即刷新对话" data-i18n="brainChat.refreshBtn" data-i18n-title="brainChat.refreshTitle">⟳ 刷新</button>
+          <button id="btn-close-brain-chat" type="button" class="btn-icon">✕</button>
+        </div>
+      </div>
+      <div id="brain-chat-messages" class="brain-chat-messages"></div>
+      <div class="brain-chat-composer-wrap">
+        <div id="brain-chat-offline-banner" class="brain-chat-offline-banner hidden" data-i18n="brainChat.offlineBanner">
+          当前 Brain 会话未在线：消息已记下，Brain 上线后在 await_events 里收到。
+        </div>
+        <div id="brain-chat-error" class="brain-chat-error hidden" role="alert"></div>
+        <div class="brain-chat-composer">
+          <textarea id="brain-chat-input" class="textarea brain-chat-input" rows="2" placeholder="向 Brain 下达目标、追问进度或补充意见（Enter 发送，Shift+Enter 换行）..." data-i18n-placeholder="brainChat.inputPlaceholder"></textarea>
+          <button id="btn-brain-chat-send" type="button" class="btn btn-primary btn-sm" data-i18n="brainChat.sendBtn">发送</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Canvas Settings Modal (F37 Step 5) -->
+  <div id="canvas-settings-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="canvas-settings-title">
+    <div class="modal-card canvas-settings-card">
+      <div class="modal-header">
+        <div>
+          <h2 id="canvas-settings-title" class="modal-title" data-i18n="canvasSettings.title">画布设置</h2>
+          <p class="modal-sub" data-i18n="canvasSettings.sub">修改当前画布名称与描述，或导入导出、清空拓扑配置。</p>
+        </div>
+        <button id="btn-close-canvas-settings" type="button" class="btn-icon" aria-label="关闭画布设置" data-i18n-aria-label="canvasSettings.closeAria">✕</button>
+      </div>
+      <div id="canvas-settings-body" class="canvas-settings-body"></div>
+      <div class="modal-footer">
+        <span></span>
+        <div class="modal-footer-btns">
+          <button id="btn-done-canvas-settings" type="button" class="btn btn-secondary" data-i18n="modal.close">关闭</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Prompt editor page: every card's instructions on this canvas (U40) -->
+  <div id="prompt-editor-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="prompt-editor-title">
+    <div class="modal-card prompt-editor-card">
+      <div class="modal-header">
+        <div>
+          <h2 id="prompt-editor-title" class="modal-title" data-i18n="prompts.pageTitle">说明</h2>
+          <p class="modal-sub" data-i18n="prompts.pageSub">写给 Agent 的说明：选左边的卡片，在中间编辑，右边是 Agent 最终收到的内容。</p>
+        </div>
+        <button id="btn-close-prompt-editor" type="button" class="btn-icon" aria-label="关闭" data-i18n-aria-label="modal.close">✕</button>
+      </div>
+      <div class="prompt-editor-body">
+        <nav id="prompt-editor-list" class="prompt-editor-list" aria-label="本画布的卡片" data-i18n-aria-label="prompts.listAria"></nav>
+        <div id="prompt-editor-fields" class="prompt-editor-fields"></div>
+        <section class="prompt-editor-preview" aria-labelledby="prompt-preview-title">
+          <div class="prompt-field-head">
+            <span id="prompt-preview-title" class="prompt-field-title" data-i18n="prompts.previewTitle">Agent 最终收到的内容</span>
+            <span id="prompt-preview-receiver"></span>
+          </div>
+          <div id="prompt-preview-delivery" class="muted text-xs"></div>
+          <div id="prompt-preview-stale" class="prompt-preview-stale text-xs hidden" role="status" data-i18n="prompts.previewStale">这是已保存的版本，保存后更新。</div>
+          <div id="prompt-preview-body" class="prompt-preview-body"></div>
+        </section>
+      </div>
+      <div class="modal-footer">
+        <span id="prompt-editor-note" class="text-xs prompt-editor-note" role="status"></span>
+        <div class="modal-footer-btns">
+          <button id="btn-discard-prompt" type="button" class="btn btn-secondary" data-i18n="prompts.discard">撤销这张卡片的修改</button>
+          <button id="btn-save-prompts" type="button" class="btn btn-primary">保存</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Mobile Login QR Modal -->
+  <div id="mobile-login-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="mobile-login-title">
+    <div class="modal-card mobile-login-modal-card">
+      <div class="modal-header">
+        <div>
+          <h2 id="mobile-login-title" class="modal-title" data-i18n="mobileLogin.title">用手机登录</h2>
+          <p class="modal-sub" data-i18n="mobileLogin.sub">用手机相机扫描二维码即可登录 Studio</p>
+        </div>
+        <button id="btn-close-mobile-login" type="button" class="btn-icon" aria-label="关闭手机登录窗口" data-i18n-aria-label="mobileLogin.closeAria">✕</button>
+      </div>
+      <div id="mobile-login-body" class="mobile-login-body"></div>
+      <div class="modal-footer">
+        <span><button id="btn-mobile-login-copy" type="button" class="btn btn-ghost btn-sm hidden" data-i18n="mobileLogin.copyLink">复制链接</button></span>
+        <div class="modal-footer-btns">
+          <button id="btn-mobile-login-regen" type="button" class="btn btn-secondary btn-sm hidden" data-i18n="mobileLogin.regenerate">重新生成</button>
+          <button id="btn-done-mobile-login" type="button" class="btn btn-secondary btn-sm" data-i18n="modal.close">关闭</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Report a problem -->
+  <div id="sign-in-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="sign-in-title">
+    <form id="sign-in-form" class="modal-card feedback-card">
+      <div class="modal-header">
+        <h2 id="sign-in-title" class="modal-title" data-i18n="signIn.title">需要重新登录</h2>
+        <button id="btn-close-sign-in" type="button" class="btn-icon" aria-label="关闭" data-i18n-aria-label="modal.close">✕</button>
+      </div>
+      <div class="feedback-body">
+        <p data-i18n="signIn.intro">这个浏览器的登录已失效。填入操作员令牌就能继续，当前页面上的内容不会丢。</p>
+        <label class="form-label" for="sign-in-token" data-i18n="signIn.label">操作员令牌</label>
+        <input id="sign-in-token" class="input" type="password" autocomplete="current-password" required />
+        <p id="sign-in-error" class="feedback-error" role="alert"></p>
+        <p class="muted" data-i18n="signIn.where">在运行服务端的电脑上执行这条命令取令牌（手动启动的服务端，加上它用的 --data-dir）：</p>
+        <div class="sign-in-command"><code id="sign-in-command">bswat login</code><button id="btn-copy-sign-in" type="button" class="btn btn-secondary btn-sm" data-i18n="signIn.copy">复制</button></div>
+      </div>
+      <div class="modal-footer">
+        <button id="btn-sign-in" type="submit" class="btn btn-primary btn-sm" data-i18n="signIn.submit">登录</button>
+      </div>
+    </form>
+  </div>
+
+  <div id="feedback-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="feedback-title">
+    <div class="modal-card feedback-card">
+      <div class="modal-header">
+        <h2 id="feedback-title" class="modal-title" data-i18n="feedback.title">反馈问题</h2>
+        <button id="btn-close-feedback" type="button" class="btn-icon" aria-label="关闭" data-i18n-aria-label="modal.close">✕</button>
+      </div>
+      <div id="feedback-body" class="feedback-body"></div>
+      <div class="modal-footer">
+        <a id="btn-feedback-diagnostics" class="btn btn-secondary btn-sm" href="/api/live/diagnostics" download data-i18n="feedback.download">下载诊断包</a>
+        <a id="btn-feedback-github" class="btn btn-primary btn-sm hidden" target="_blank" rel="noopener noreferrer" data-i18n="feedback.openGithub">到 GitHub 填写</a>
+      </div>
+    </div>
+  </div>
+
+  <!-- Toast Container -->
+  <div id="toast-container" class="toast-container"></div>
+
+  <script src="/js/i18n.js"></script>
+  <script src="/js/core.js"></script>
+  <script src="/js/markdown.js"></script>
+  <script src="/js/live.js"></script>
+  <script src="/js/agent-icons.js"></script>
+  <script src="/js/task-status.js"></script>
+  <script src="/js/live-task.js"></script>
+  <script src="/js/node-hub.js"></script>
+  <script src="/js/canvas.js"></script>
+  <script src="/js/infra.js"></script>
+  <script src="/js/cards.js"></script>
+  <script src="/js/dag.js"></script>
+  <script src="/js/topology-actions.js"></script>
+  <script src="/js/inspector-infra.js"></script>
+  <script src="/js/inspector-diff.js"></script>
+  <script src="/js/task-drawer.js"></script>
+  <script src="/js/inspector.js"></script>
+  <script src="/js/prompt-editor.js"></script>
+  <script src="/js/inspector-agent.js"></script>
+  <script src="/js/inspector-cards.js"></script>
+  <script src="/js/project-upstream.js"></script>
+  <script src="/js/project-dialog.js"></script>
+  <script src="/js/deliver.js"></script>
+  <script src="/js/baseline-sync.js"></script>
+  <script src="/js/canvas-setup.js"></script>
+  <script src="/js/project-shelf.js"></script>
+  <script src="/js/sync.js"></script>
+  <script src="/js/interactions.js"></script>
+  <script src="/js/brain-chat.js"></script>
+  <script src="/js/modes.js"></script>
+  <script src="/js/inbox.js"></script>
+  <script src="/js/run-mode.js"></script>
+  <script src="/js/chat.js"></script>
+  <script src="/js/dispatch-modal.js"></script>
+  <script src="/js/theme.js"></script>
+  <script src="/js/integrations.js"></script>
+  <script src="/js/github-panel.js"></script>
+  <script src="/js/timer-rules.js"></script>
+  <script src="/js/vendor-qrcode.js"></script>
+  <script src="/js/mobile-login.js"></script>
+  <script src="/js/feedback.js"></script>
+  <script src="/js/sign-in.js"></script>
+  <script src="/js/bootstrap.js"></script>
+</body>
+</html>

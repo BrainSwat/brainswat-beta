@@ -1,0 +1,299 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://multi-agent.local/schemas/task-report.schema.json",
+  "title": "TaskReport",
+  "description": "本机 Worker 在执行器结束且 Verification Harness 完成独立校验后，向远端 Broker 提交的紧凑结构化验收报告。",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "idempotency_key",
+    "project_id",
+    "run_id",
+    "task_id",
+    "attempt_no",
+    "lease_id",
+    "status",
+    "started_at",
+    "finished_at",
+    "git",
+    "verification_results",
+    "hygiene_checks",
+    "summary",
+    "agent_id"
+  ],
+  "properties": {
+    "schema_version": {
+      "type": "string",
+      "const": "1.0"
+    },
+    "idempotency_key": {
+      "type": "string",
+      "minLength": 8
+    },
+    "project_id": { "type": "string" },
+    "run_id": { "type": "string" },
+    "task_id": { "type": "string" },
+    "attempt_no": { "type": "integer", "minimum": 1 },
+    "lease_id": { "type": "string" },
+    "agent_id": { "type": "string", "description": "执行器 ID。" },
+    "session_id": {
+      "type": "string",
+      "maxLength": 128,
+      "description": "可选：本轮 CLI 会话/线程 ID（如 Codex thread_id / AGY conversation_id），供后续原会话续聊复用。"
+    },
+    "model": {
+      "type": "string",
+      "maxLength": 128,
+      "description": "可选：本次尝试使用的执行器模型，供 Studio 显示。"
+    },
+    "reasoning_effort": {
+      "type": "string",
+      "maxLength": 32,
+      "description": "可选：本次尝试使用的执行器推理强度，供 Studio 显示。"
+    },
+    "status": {
+      "type": "string",
+      "enum": [
+        "SUCCESS",
+        "FAILED_VERIFICATION",
+        "FAILED_HYGIENE",
+        "FAILED_EXECUTOR",
+        "FAILED_ENVIRONMENT",
+        "TIMED_OUT",
+        "BLOCKED_NEEDS_DECISION",
+        "CANCELLED"
+      ]
+    },
+    "started_at": { "type": "string", "format": "date-time" },
+    "finished_at": { "type": "string", "format": "date-time" },
+    "local_fix_rounds_used": {
+      "type": "integer",
+      "minimum": 0,
+      "default": 0
+    },
+    "git": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["base_commit", "branch", "head_commit", "pushed", "changed_files", "diff_stats"],
+      "properties": {
+        "base_commit": { "type": "string" },
+        "branch": { "type": "string" },
+        "head_commit": { "type": "string" },
+        "pushed": { "type": "boolean" },
+        "changed_files": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["path", "change_type", "additions", "deletions"],
+            "properties": {
+              "path": { "type": "string" },
+              "previous_path": { "type": "string", "description": "重命名前的文件路径。" },
+              "change_type": { "type": "string", "enum": ["A", "M", "D", "R"] },
+              "additions": { "type": "integer", "minimum": 0 },
+              "deletions": { "type": "integer", "minimum": 0 }
+            }
+          }
+        },
+        "diff_stats": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["files_changed", "total_additions", "total_deletions"],
+          "properties": {
+            "files_changed": { "type": "integer", "minimum": 0 },
+            "total_additions": { "type": "integer", "minimum": 0 },
+            "total_deletions": { "type": "integer", "minimum": 0 }
+          }
+        }
+      }
+    },
+    "scope_check": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["declared", "outside"],
+      "properties": {
+        "declared": { "type": "array", "maxItems": 50, "items": { "type": "string" } },
+        "outside": { "type": "array", "maxItems": 20, "items": { "type": "string" } }
+      }
+    },
+    "verification_results": {
+      "type": "array",
+      "description": "由 Local Worker Harness 直接运行得到的客观机器验证结果。",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["name", "cmd", "required", "passed", "exit_code", "duration_ms", "output_tail"],
+        "properties": {
+          "name": { "type": "string" },
+          "cmd": { "type": "string" },
+          "required": { "type": "boolean" },
+          "passed": { "type": "boolean" },
+          "skipped": { "type": "boolean" },
+          "exit_code": { "type": ["integer", "null"] },
+          "duration_ms": { "type": "integer", "minimum": 0 },
+          "output_tail": {
+            "type": "string",
+            "maxLength": 6000,
+            "description": "成功命令截断至 20 行内，失败命令截断至 80 行内。"
+          },
+          "full_log_artifact_id": { "type": "string" }
+        },
+        "if": {
+          "required": ["skipped"],
+          "properties": { "skipped": { "const": true } }
+        },
+        "then": {
+          "properties": {
+            "passed": { "const": false },
+            "exit_code": { "const": null },
+            "duration_ms": { "const": 0 }
+          }
+        },
+        "else": {
+          "properties": { "exit_code": { "type": "integer" } }
+        }
+      }
+    },
+    "hygiene_checks": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["path_policy_passed", "secret_scan_passed", "diff_size_passed"],
+      "properties": {
+        "path_policy_passed": { "type": "boolean" },
+        "path_violations": { "type": "array", "items": { "type": "string" } },
+        "secret_scan_passed": { "type": "boolean" },
+        "secret_findings_count": { "type": "integer", "minimum": 0 },
+        "diff_size_passed": { "type": "boolean" },
+        "findings": {
+          "type": "array",
+          "maxItems": 50,
+          "description": "仅包含检查位置、规则和限额，不包含匹配的密钥或源代码。",
+          "items": {
+            "oneOf": [
+              {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["path", "line", "rule"],
+                "properties": {
+                  "path": { "type": "string" },
+                  "line": { "type": "integer", "minimum": 1 },
+                  "rule": {
+                    "enum": ["api_key_prefix", "anthropic_api_key", "github_token", "bearer_token", "private_key", "credential_assignment"]
+                  }
+                }
+              },
+              {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["path", "reason"],
+                "properties": {
+                  "path": { "type": "string" },
+                  "reason": { "enum": ["read_only_change", "forbidden_path", "outside_allowed_paths", "symlink_escape"] }
+                }
+              },
+              {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["path", "size_bytes", "limit_bytes"],
+                "properties": {
+                  "path": { "type": "string" },
+                  "size_bytes": { "type": "integer", "minimum": 0 },
+                  "limit_bytes": { "type": "integer", "minimum": 0 }
+                }
+              },
+              {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["total_additions", "total_deletions", "limit_lines"],
+                "properties": {
+                  "total_additions": { "type": "integer", "minimum": 0 },
+                  "total_deletions": { "type": "integer", "minimum": 0 },
+                  "limit_lines": { "type": "integer", "minimum": 0 }
+                }
+              }
+            ]
+          }
+        }
+      }
+    },
+    "environment_failure": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["deterministic", "category", "detail"],
+      "properties": {
+        "deterministic": { "const": true },
+        "category": { "enum": ["executor_config", "login"] },
+        "detail": { "type": "string", "minLength": 1, "maxLength": 240, "not": { "pattern": "[\\r\\n]" } }
+      }
+    },
+    "retry_not_before": {
+      "type": "string",
+      "format": "date-time",
+      "pattern": "Z$|\\+00:00$",
+      "description": "仅 FAILED_ENVIRONMENT：执行器额度用尽时供应商给出的恢复时间（UTC），Broker 在此之前不重派。"
+    },
+    "summary": {
+      "type": "string",
+      "maxLength": 1500,
+      "description": "执行器精炼总结（核心实现、已验证点与已知限制），严禁粘贴大段代码。"
+    },
+    "review_findings": {
+      "type": "array",
+      "description": "仅 REVIEW / VERIFY 任务填写的结构化审查问题列表。",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["severity", "file", "message"],
+        "properties": {
+          "severity": { "type": "string", "enum": ["CRITICAL", "HIGH", "MEDIUM", "LOW", "INFO"] },
+          "file": { "type": "string" },
+          "line_start": { "type": "integer", "minimum": 1 },
+          "line_end": { "type": "integer", "minimum": 1 },
+          "message": { "type": "string", "maxLength": 1000 },
+          "suggestion": { "type": "string", "maxLength": 1000 }
+        }
+      }
+    },
+    "blockers": {
+      "type": "array",
+      "items": { "type": "string", "maxLength": 500 },
+      "description": "执行器遇到需要远端 Claude 裁决的架构歧义或环境阻塞点。"
+    },
+    "artifacts": {
+      "type": "array",
+      "description": "关联的离线证据文件索引（如 AGY Browser E2E 截图、测试 XML、完整日志）。",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["artifact_id", "kind", "filename", "size_bytes"],
+        "properties": {
+          "artifact_id": { "type": "string" },
+          "kind": { "type": "string", "enum": ["screenshot", "test_report", "build_log", "trace", "other"] },
+          "filename": { "type": "string" },
+          "size_bytes": { "type": "integer", "minimum": 0 },
+          "sha256": { "type": "string" }
+        }
+      }
+    },
+    "metrics": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "F32：本次尝试各轮 CLI 自报用量之和（首轮、续聊与本机自愈轮）。token 口径以各 CLI 为准；Codex 的缓存输入已从 input_tokens 中拆出。",
+      "properties": {
+        "duration_ms": { "type": "integer", "minimum": 0 },
+        "input_tokens": { "type": "integer", "minimum": 0 },
+        "output_tokens": { "type": "integer", "minimum": 0 },
+        "cache_read_tokens": { "type": "integer", "minimum": 0 },
+        "cache_write_tokens": { "type": "integer", "minimum": 0 },
+        "reasoning_tokens": { "type": "integer", "minimum": 0 },
+        "num_turns": { "type": "integer", "minimum": 0 },
+        "cost_usd": {
+          "type": "number",
+          "minimum": 0,
+          "description": "CLI 自报的花费；目前只有 Claude Code 报告，订阅账号下是按 API 价格折算的估计值。"
+        }
+      }
+    }
+  }
+}

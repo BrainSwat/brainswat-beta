@@ -1,0 +1,27 @@
+# Multi-Agent Orchestrator Broker Configuration (Remote PC)
+#
+# Production over Tailscale (Direct / Split-Tunnel mode):
+#   Set host to this machine's Tailscale 100.64.0.0/10 IP and peer_tailscale_ip
+#   to the Local Worker PC's Tailscale IP. Keep allow_loopback_dev = false.
+# Single-machine local dev smoke test:
+#   Override with `--host 127.0.0.1 --allow-loopback-dev` via CLI.
+
+[broker]
+host = "100.100.10.1"
+port = 8443
+data_dir = ".ma_data/broker"
+
+# Always use env: or secret-store refs rather than plaintext literals in files.
+worker_token_ref = "env:MA_WORKER_TOKEN"
+hmac_secret_ref = "env:MA_HMAC_SECRET"
+dashboard_token_ref = "env:MA_DASHBOARD_TOKEN"
+
+require_hmac = true
+allow_loopback_dev = false
+peer_tailscale_ip = "100.100.20.2"
+lease_reap_interval_sec = 15.0
+
+# Remote Brain orchestration mode:
+# - "mode_a_interactive": Default for interactive subscription CLI + MCP tools.
+# - "api_event_driver": Optional programmatic driver (disabled unless explicit API credentials exist).
+brain_mode = "mode_a_interactive"
