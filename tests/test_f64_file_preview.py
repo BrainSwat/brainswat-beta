@@ -49,14 +49,18 @@ async def test_before_and_after_are_the_diffs_two_versions_even_after_a_rename(d
 @pytest.mark.anyio
 async def test_paths_cannot_leave_the_commit_and_only_listed_types_are_served_inline(diff_setup):
     app, _, get, work, _, claim = diff_setup
-    for name, data in {"page.html": b"<b>x</b>", "run.js": b"1", "-x.png": PNG, ":(glob)y.png": PNG, "clip.mp4": b"0123456789"}.items():
+    odd = ["-x.png"] + ([":(glob)y.png"] if os.name != "nt" else [])  # Windows has no file names with a colon
+    for name, data in {"page.html": b"<b>x</b>", "run.js": b"1", "clip.mp4": b"0123456789", **dict.fromkeys(odd, PNG)}.items():
         (work / name).write_bytes(data)
-    os.symlink("/etc/passwd", work / "link.png")
-    report(app, work, claim, head_commit=commit(work, "files"))
+    commit(work, "files")
+    (work / "target").write_bytes(b"/etc/passwd")  # the link goes straight into git: making one on Windows needs a privilege
+    git(work, "update-index", "--add", "--cacheinfo", f"120000,{git(work, 'hash-object', '-w', 'target')},link.png")
+    git(work, "commit", "-q", "-m", "link")
+    report(app, work, claim, head_commit=git(work, "rev-parse", "HEAD"))
 
     for name in ("../config", "/etc/passwd", "a/../../config", "", "page.html/", "nope.png"):
         assert (await get(RAW, params=_task(path=name))).status_code == 404, name
-    for name in ("-x.png", ":(glob)y.png"):
+    for name in odd:
         assert (await get(RAW, params=_task(path=name))).content == PNG
     for name in ("page.html", "run.js", "link.png"):  # never as a document or script; a link is not followed
         answer = await get(RAW, params=_task(path=name))
