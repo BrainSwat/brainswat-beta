@@ -311,6 +311,7 @@ MESSAGES: dict[str, tuple[str, str]] = {
         "{failures} turns failed in a row and the circuit breaker is open; switch managed mode on again to resume. "
         "Last failure: {detail}",
     ),
+    "brain.retry_model": ("模型已更换，再试一次", "The model was changed; trying once more"),
     "brain.turn_failed": (
         "第 {failures} 次失败（{limit} 次熔断）：{detail}", "Failure {failures} (the breaker opens at {limit}): {detail}",
     ),

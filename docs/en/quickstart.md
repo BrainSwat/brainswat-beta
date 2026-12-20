@@ -59,7 +59,7 @@ Studio switches to Run mode and shows whether the task is queued, being worked o
 
 ## 7. Look at the change and accept it
 
-When the task reaches "Review", click "View changes". The drawer on the right shows what was done, whether the checks passed and the full diff; the exit code of each command is under "Technical Details":
+When the task reaches "Review", click "View changes". The drawer on the right shows what was done and whether the checks passed. Click "View diff" there for the full diff; the exit code of each command is under "Technical Details":
 
 ![A task waiting for review](../assets/quickstart-en/15-task-review.png)
 
@@ -82,9 +82,9 @@ To leave `main` alone, use "Pull to Local" in "Settings": it only updates the `a
 
 ## 9. Hand it to the Brain
 
-With Claude Code, Codex or AGY, a Brain can split the work, dispatch it and review it. [Activate it](guides/brain-and-autonomy.md#activate-the-brain) first, then click "＋ New chat" in Run mode:
+With Claude Code, Codex or AGY, a Brain can split the work, dispatch it and review it. [Activate it](guides/brain-and-autonomy.md#activate-the-brain) first, then click the new chat icon (a pen on paper) above the list in Run mode:
 
-- **Send** only talks: discuss a plan or ask about the code. Nothing is changed.
+- **Send** (the up arrow) only talks: discuss a plan or ask about the code. Nothing is changed.
 - **Start work** takes what you typed as the goal. The Brain splits it into tasks and dispatches them.
 
 Start with the "Suggest" level: you approve the plan first, and you accept the work.

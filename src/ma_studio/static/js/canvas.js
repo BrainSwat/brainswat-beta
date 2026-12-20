@@ -212,8 +212,8 @@ async function selectCanvas(targetId, { focusedRunId = null } = {}) {
   renderAll({ forceInspector: true });
   if (!changedCanvas) return;
   try {
-    // Build mode on a phone is view-only: the canvas is shown, the choice is not stored.
-    if (!isCanvasReadOnly()) await saveNow();
+    // Looking at another canvas on a phone does not change the one other devices open.
+    if (!isCanvasLayoutLocked()) await saveNow();
   } catch (err) {
     if (err.status !== 409) showToast(t("core.saveFailed", { message: err.message }), "error");
   }

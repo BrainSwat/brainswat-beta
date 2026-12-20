@@ -7,6 +7,7 @@ const taskDrawerState = {
   rejectOpen: false,
   rejectDraft: "",
   techOpen: false,
+  processOpen: null, // null: open only when the task failed or waits for a decision
   retryOptionsOpen: false,
   pendingOpenDiff: false,
   openLogKeys: new Set(),
@@ -28,6 +29,7 @@ function openTaskDrawer(runId, taskId, { openDiff = false } = {}) {
     taskDrawerState.rejectOpen = false;
     taskDrawerState.rejectDraft = "";
     taskDrawerState.techOpen = false;
+    taskDrawerState.processOpen = null;
     taskDrawerState.retryOptionsOpen = false;
     taskDrawerState.openLogKeys.clear();
     if (typeof resetTaskDiffState === "function") resetTaskDiffState();
@@ -48,6 +50,7 @@ function openTaskDrawer(runId, taskId, { openDiff = false } = {}) {
   }
   if (typeof renderAll === "function") renderAll({ forceInspector: true });
   else renderTaskDrawer({ force: true });
+  if (typeof syncPhoneHistory === "function") syncPhoneHistory();
 }
 
 function closeTaskDrawer({ render = true } = {}) {
@@ -68,6 +71,7 @@ function closeTaskDrawer({ render = true } = {}) {
     contentEl.dataset.drawerRenderSig = "";
     contentEl.innerHTML = "";
   }
+  if (typeof syncPhoneHistory === "function") syncPhoneHistory();
   if (render && typeof renderAll === "function") renderAll({ forceInspector: true });
 }
 
@@ -173,6 +177,7 @@ function renderTaskDrawer({ force = false } = {}) {
 
   const progress = detail?.task?.progress || task.progress || null;
   const workersSig = (appState.live.workers || []).map((w) => `${w.agent_id}:${w.health}`).join(",");
+  const phone = typeof isPhoneLayout === "function" && isPhoneLayout();
   const langSig = typeof getLang === "function" ? getLang() : "zh";
   const stage = task.stage || detail?.task?.stage;
   const verification = rawStatus === "RUNNING" && stage === "VERIFYING"
@@ -186,7 +191,7 @@ function renderTaskDrawer({ force = false } = {}) {
         minutes: Math.floor(elapsed / 60), seconds: elapsed % 60,
       })
     : "";
-  const renderSig = [langSig, run.id, task.id, rawStatus, task.attempt_no || 0, statusInfo.phase, statusInfo.text, statusInfo.tone, needsOperator ? 1 : 0, escalationReasons.join(";"), task.branch_deleted ? 1 : 0, detailFp, isDiffOpen ? 1 : 0, taskDrawerState.rejectOpen ? 1 : 0, taskDrawerState.pendingOpenDiff ? 1 : 0, progress?.last_action || "", progress?.files_changed ?? "", progress?.idle_sec ?? "", progress?.stalled ? 1 : 0, verificationLabel, verification?.tail || "", workersSig].join("|");
+  const renderSig = [langSig, phone ? 1 : 0, run.id, task.id, rawStatus, task.attempt_no || 0, statusInfo.phase, statusInfo.text, statusInfo.tone, needsOperator ? 1 : 0, escalationReasons.join(";"), task.branch_deleted ? 1 : 0, detailFp, isDiffOpen ? 1 : 0, taskDrawerState.rejectOpen ? 1 : 0, taskDrawerState.pendingOpenDiff ? 1 : 0, progress?.last_action || "", progress?.files_changed ?? "", progress?.idle_sec ?? "", progress?.stalled ? 1 : 0, verificationLabel, verification?.tail || "", workersSig].join("|");
 
   drawerEl.classList.remove("hidden");
   backdropEl?.classList.remove("hidden");
@@ -202,11 +207,6 @@ function renderTaskDrawer({ force = false } = {}) {
   const executorId = task.target_agent || task.assignee_agent_id || "";
   const executorLabel = executorAgent?.name || executorId;
   const executorIcon = executorId && typeof agentIconForAgent === "function" ? agentIconForAgent(executorAgent || executorId) : "";
-  const changedFilesCount = Array.isArray(latestReport?.git?.changed_files)
-    ? latestReport.git.changed_files.length
-    : typeof taskDiffState !== "undefined" && taskDiffState.key === diffKey && typeof taskDiffState.data?.total_files === "number"
-    ? taskDiffState.data.total_files
-    : null;
 
   const showEscList = needsOperator && Array.isArray(escalationReasons) && escalationReasons.filter(Boolean).length > 0 && rawStatus !== "NEEDS_DECISION";
   const reportSummary = String(latestReport?.summary || "").trim();
@@ -221,11 +221,6 @@ function renderTaskDrawer({ force = false } = {}) {
   const canRetry = task._live && LIVE_RETRY_STATUSES.includes(rawStatus);
   const canDrop = task._live && !["ACCEPTED", "DROPPED", "CANCELLED"].includes(rawStatus);
   const canArchive = task._live && (Boolean(task.archived_at) || LIVE_ARCHIVABLE_TASK_STATUSES.includes(rawStatus));
-  const diffBtnLabel = isDiffOpen
-    ? t("drawer.diffCollapse")
-    : changedFilesCount !== null
-    ? t("drawer.diffViewCount", { count: changedFilesCount })
-    : t("drawer.diffView");
 
   const isExplore = Boolean(task.explore);
   const exploreKept = isExplore && task._live && !task.branch_deleted && Boolean(task.worktree_branch)
@@ -245,16 +240,31 @@ function renderTaskDrawer({ force = false } = {}) {
   const btns = [];
   if (canApprove) {
     btns.push(`<button id="btn-drawer-approve-task" type="button" class="btn btn-success btn-sm">${esc(t("drawer.btnApproveTask"))}</button>`);
-    btns.push(`<button id="btn-drawer-approve-dag" type="button" class="btn btn-primary btn-sm">${esc(t("drawer.btnApproveDag"))}</button>`);
+    btns.push(`<button id="btn-drawer-approve-dag" type="button" class="btn btn-secondary btn-sm">${esc(t("drawer.btnApproveDag"))}</button>`);
     btns.push(`<button id="btn-drawer-reject-dag" type="button" class="btn btn-secondary btn-sm">${esc(t("drawer.btnRejectDag"))}</button>`);
   }
   if (canReview) btns.push(`<button id="btn-drawer-accept" type="button" class="btn btn-success btn-sm">${esc(t(isExplore ? "explore.btnAccept" : "drawer.btnAccept"))}</button>`);
-  if (diffAttempt) btns.push(`<button id="btn-drawer-toggle-diff" type="button" class="btn btn-secondary btn-sm">${esc(diffBtnLabel)}</button>`);
   if (canReject) btns.push(`<button id="btn-drawer-reject-toggle" type="button" class="btn btn-secondary btn-sm" aria-expanded="${taskDrawerState.rejectOpen ? "true" : "false"}">${esc(t("drawer.btnReject"))}</button>`);
-  if (canRetry) btns.push(`<button id="btn-drawer-retry" type="button" class="btn btn-primary btn-sm">${esc(t("drawer.btnRetry"))}</button>`);
-  if (task._live) btns.push(`<button id="btn-drawer-continue" type="button" class="btn btn-secondary btn-sm">${esc(t("drawer.btnContinue"))}</button>`);
-  if (canDrop) btns.push(`<button id="btn-drawer-drop" type="button" class="btn btn-danger btn-sm">${esc(t("drawer.btnDrop"))}</button>`);
-  if (canArchive) btns.push(`<button id="btn-drawer-archive" type="button" class="btn btn-ghost btn-sm" data-archived="${task.archived_at ? "false" : "true"}">${esc(task.archived_at ? t("drawer.btnUnarchive") : t("drawer.btnArchive"))}</button>`);
+  if (canRetry) btns.push(`<button id="btn-drawer-retry" type="button" class="btn btn-primary btn-sm">${uiIcon("retry", 16)}${esc(t("drawer.btnRetry"))}</button>`);
+  // The rarer actions: in the row on a wide screen, behind "more" on a phone.
+  const more = [];
+  if (task._live) more.push(`<button id="btn-drawer-continue" type="button" class="btn btn-secondary btn-sm">${esc(t("drawer.btnContinue"))}</button>`);
+  if (canArchive) {
+    const label = esc(t(task.archived_at ? "drawer.btnUnarchive" : "drawer.btnArchive"));
+    const archived = task.archived_at ? "false" : "true";
+    more.push(phone
+      ? `<button id="btn-drawer-archive" type="button" class="btn btn-ghost btn-sm" data-archived="${archived}">${label}</button>`
+      : `<button id="btn-drawer-archive" type="button" class="btn btn-ghost btn-sm btn-square" data-archived="${archived}" title="${label}" aria-label="${label}">${uiIcon(task.archived_at ? "unarchive" : "archive")}</button>`);
+  }
+  if (canDrop) more.push(`<button id="btn-drawer-drop" type="button" class="btn btn-danger btn-sm">${esc(t("drawer.btnDrop"))}</button>`);
+  const actionsHtml = btns.join("") + (phone ? moreMenuHtml(more) : more.join(""));
+  const processOpen = taskDrawerState.processOpen ?? (rawStatus.startsWith("FAILED") || rawStatus === "NEEDS_DECISION");
+  const times = timeline.map((it) => it.time).filter(Boolean);
+  const [from = "", to = ""] = [times[0], times[times.length - 1]];
+  // "12-19 22:44 – 22:46": the end repeats the day only when it is another one.
+  const until = to.split(" ")[0] === from.split(" ")[0] ? to.split(" ").pop() : to;
+  const span = from === to ? from : `${from} – ${until}`;
+  const processMeta = timeline.length ? [t("drawer.processMeta", { count: timeline.length }), span].filter(Boolean).join(" · ") : "";
 
   const baseVer = detail?.task?.spec?.verification || { commands: [], require_clean_git_diff: false };
   const specCmds = Array.isArray(baseVer.commands) ? baseVer.commands : [];
@@ -282,7 +292,7 @@ function renderTaskDrawer({ force = false } = {}) {
     <div class="task-drawer-header">
       <div class="task-drawer-header-meta">
         ${executorLabel ? `<span class="task-drawer-executor">${executorIcon}${esc(executorLabel)}</span>` : ""}
-        <button id="btn-close-task-drawer" type="button" class="btn-icon" aria-label="${esc(t("drawer.closeAria"))}">✕</button>
+        <button id="btn-close-task-drawer" type="button" class="btn-icon" aria-label="${esc(t("drawer.closeAria"))}">${uiIcon("close")}</button>
       </div>
       <h2 id="task-drawer-title" class="task-drawer-title">${esc(task.title)}${explorePillHtml(task)}</h2>
     </div>
@@ -302,25 +312,22 @@ function renderTaskDrawer({ force = false } = {}) {
         ${blockers.length ? `<div class="task-drawer-blockers"><div class="task-drawer-sublabel">${esc(t("drawer.blockersTitle"))}</div><ul>${blockers.map((b) => `<li>${esc(b)}</li>`).join("")}</ul></div>` : ""}
         ${verifyWarnings.length ? `<div class="task-drawer-verify-warnings" data-verify-warnings><div class="task-drawer-sublabel">${esc(t("drawer.verifyWarningsTitle"))}</div><div class="text-xs">${esc(t("drawer.verifyWarningsHint"))}</div><ul>${verifyWarnings.map((w) => `<li><code>${esc(w)}</code></li>`).join("")}</ul></div>` : ""}
       </section>
-      <section class="task-drawer-section">
-        <h3 class="task-drawer-section-title">${esc(t("drawer.processTitle"))}</h3>
+      ${diffAttempt && typeof renderTaskDiffCardHtml === "function" ? `<section class="task-drawer-section">${renderTaskDiffCardHtml(diffProjectId, task.id, diffAttemptNo)}</section>` : ""}
+      <details id="drawer-process" class="task-drawer-section task-drawer-fold"${processOpen ? " open" : ""}>
+        <summary class="task-drawer-fold-summary">${esc(t("drawer.processTitle"))}<span class="task-drawer-fold-meta">${esc(processMeta)}</span></summary>
         ${!detail && detailFp === "loading" ? `<div class="muted text-xs">${esc(t("drawer.processLoading"))}</div>` : timeline.length === 0 ? `<div class="muted text-xs">${esc(t("drawer.processEmpty"))}</div>` : `<ol class="task-drawer-timeline">${timeline.map((it) => `<li class="task-drawer-timeline-item tone-${esc(it.tone)}"><span class="task-drawer-timeline-dot" aria-hidden="true"></span><span class="task-drawer-timeline-text">${esc(it.text)}</span>${it.time ? `<span class="task-drawer-timeline-time">${esc(it.time)}</span>` : ""}</li>`).join("")}</ol>`}
-      </section>
-      <section class="task-drawer-section">
-        <div class="task-drawer-actions">${btns.join("")}</div>
+      </details>
+      ${_drawerTechSectionHtml(task, detail, rawStatus, latestReport)}
+    </div>
+    ${actionsHtml ? `<div class="task-drawer-foot">
         ${canReject ? `<div id="drawer-reject-box" class="task-drawer-reject-box${taskDrawerState.rejectOpen ? "" : " hidden"}"><label class="form-label" for="drawer-reject-input">${esc(t("drawer.rejectReasonLabel"))}</label><textarea id="drawer-reject-input" class="textarea" rows="3" placeholder="${esc(t("drawer.rejectReasonPlaceholder"))}">${esc(taskDrawerState.rejectDraft)}</textarea><div class="task-drawer-reject-actions"><button id="btn-drawer-reject-cancel" type="button" class="btn btn-ghost btn-xs">${esc(t("modal.cancel"))}</button><button id="btn-drawer-reject-submit" type="button" class="btn btn-primary btn-xs">${esc(t("drawer.rejectConfirmBtn"))}</button></div></div>` : ""}
         ${retryOptionsHtml}
-        ${diffAttempt && typeof renderTaskDiffCardHtml === "function" ? `<div id="drawer-diff-slot" class="task-drawer-diff-slot${isDiffOpen ? "" : " hidden"}">${renderTaskDiffCardHtml(diffProjectId, task.id, diffAttemptNo)}</div>` : ""}
-      </section>
-      ${_drawerTechSectionHtml(task, detail, rawStatus, latestReport)}
-    </div>`;
+        <div class="task-drawer-actions">${actionsHtml}</div>
+      </div>` : ""}`;
 
   if (diffAttempt && typeof bindTaskDiffCard === "function") bindTaskDiffCard(diffProjectId, task.id, diffAttemptNo);
   if (taskDrawerState.pendingOpenDiff && diffAttempt && diffProjectId && typeof loadAndShowTaskDiff === "function") {
     taskDrawerState.pendingOpenDiff = false;
-    contentEl.querySelector("#drawer-diff-slot")?.classList.remove("hidden");
-    const diffBtn = contentEl.querySelector("#btn-drawer-toggle-diff");
-    if (diffBtn) diffBtn.textContent = t("drawer.diffCollapse");
     loadAndShowTaskDiff(diffProjectId, task.id, diffAttemptNo);
   }
   const verifySlot = contentEl.querySelector("#retry-verify-slot");
@@ -355,19 +362,6 @@ function renderTaskDrawer({ force = false } = {}) {
     preselectedAgentId: task.target_agent,
     baseFromTask: { id: task.id, title: task.title, scopePaths: detail?.task?.spec?.scope?.paths || [] },
   }));
-  contentEl.querySelector("#btn-drawer-toggle-diff")?.addEventListener("click", () => {
-    const slot = contentEl.querySelector("#drawer-diff-slot");
-    const btn = contentEl.querySelector("#btn-drawer-toggle-diff");
-    if (typeof taskDiffState !== "undefined" && taskDiffState.open && taskDiffState.key === diffKey) {
-      resetTaskDiffState();
-      slot?.classList.add("hidden");
-      if (btn) btn.textContent = changedFilesCount !== null ? t("drawer.diffViewCount", { count: changedFilesCount }) : t("drawer.diffView");
-    } else if (typeof loadAndShowTaskDiff === "function") {
-      slot?.classList.remove("hidden");
-      if (btn) btn.textContent = t("drawer.diffCollapse");
-      loadAndShowTaskDiff(diffProjectId, task.id, diffAttemptNo);
-    }
-  });
   contentEl.querySelector("#btn-drawer-reject-toggle")?.addEventListener("click", () => {
     taskDrawerState.rejectOpen = !taskDrawerState.rejectOpen;
     contentEl.querySelector("#drawer-reject-box")?.classList.toggle("hidden", !taskDrawerState.rejectOpen);
@@ -429,6 +423,8 @@ function renderTaskDrawer({ force = false } = {}) {
   contentEl.querySelector("#btn-drawer-continue")?.addEventListener("click", () => { if (typeof openTaskSessionModal === "function") openTaskSessionModal(run.id, task.id); });
   contentEl.querySelector("#btn-drawer-drop")?.addEventListener("click", () => runLiveTaskAction(task.id, "drop"));
   contentEl.querySelector("#btn-drawer-archive")?.addEventListener("click", (e) => archiveLiveTask(task.id, e.currentTarget.dataset.archived === "true"));
+  // On the click, not on "toggle": that one also fires for the fold's own first rendering.
+  contentEl.querySelector("#drawer-process > summary")?.addEventListener("click", (e) => { taskDrawerState.processOpen = !e.currentTarget.parentElement.open; });
   contentEl.querySelector("#task-drawer-tech")?.addEventListener("toggle", (e) => { taskDrawerState.techOpen = Boolean(e.currentTarget.open); });
   contentEl.querySelector("#drawer-retry-options")?.addEventListener("toggle", (e) => { taskDrawerState.retryOptionsOpen = Boolean(e.currentTarget.open); });
   contentEl.querySelectorAll("details[data-drawer-log-key]").forEach((d) => {

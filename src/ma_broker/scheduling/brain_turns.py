@@ -7,7 +7,8 @@ docs/12-brain.md §3.3. One session is driven by one party at a time:
 - A managed turn holds the Brain lease (`lease_holder` = the turn's diagnostic ID) from start to result. Handover
   happens only between turns. A lease past `lease_expires_at` is reclaimed and counts as a failed turn.
 - Turns are bounded (invariant 7): a per-turn timeout enforced by the Worker and by the lease, and a consecutive
-  failure count that opens the Brain's circuit breaker (`CIRCUIT_OPEN`) until the operator re-enables it.
+  failure count that opens the Brain's circuit breaker (`CIRCUIT_OPEN`) until the operator re-enables it or
+  gives its Agent another model (one more turn then).
 - F54: a turn handles one thread, the events of one operator conversation (its runs and messages) or the Brain's
   events outside conversations. Each conversation resumes its own CLI session (`conversations.session_id`); the
   Brain's session (`brains.session_id`, with the B92 fresh session per new batch) serves the other events only.
@@ -444,6 +445,21 @@ class BrainTurnsMixin:
                 "End this turn: the Broker wakes you for it with the code in place."
             )
         return head in (payload.get("review_ready") or [])
+
+    def _retry_stopped_brains_in_tx(self, conn: Connection, node_id: str, agent_id: str) -> None:
+        """The operator gave the Agent another model: a Brain stopped by its breaker (often a used-up limit of the old
+        model) gets one more turn. A failure opens the breaker again, so this stays bounded (invariant 7). The Worker
+        applies the new configuration before it starts a turn handed out with it."""
+        for brain in conn.execute(
+            "SELECT brain_id FROM brains WHERE managed = 1 AND revoked_at IS NULL AND turn_executor IS NOT NULL"
+            " AND driver_state = 'CIRCUIT_OPEN' AND managed_node_id = ?", (node_id,),
+        ).fetchall():
+            if self._brain_agent_id(brain["brain_id"]) == agent_id:
+                conn.execute(
+                    "UPDATE brains SET driver_state = 'IDLE', turn_failures = ?, driver_detail = ?, driver_detail_i18n = ?,"
+                    " driver_updated_at = ? WHERE brain_id = ?",
+                    (BRAIN_TURN_MAX_FAILURES - 1, *columns(msg("brain.retry_model")), utc_now_iso(), brain["brain_id"]),
+                )
 
     def _finish_brain_turn(
         self, conn: Connection, brain: dict[str, Any], diag_id: str, *, ok: bool, detail: str | dict[str, Any],

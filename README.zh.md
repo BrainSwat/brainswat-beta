@@ -98,6 +98,7 @@ Agent 以你的用户权限运行，没有沙箱隔离。用于正式项目前�
 | [验收](docs/zh/guides/verification.md) | 验收命令、项目依赖、交叉审查 |
 | [接入另一台机器](docs/zh/guides/add-a-machine.md) | Linux、WSL 和 Windows |
 | [连接 GitHub](docs/zh/guides/connect-github.md) | 从仓库创建项目、提交 PR |
+| [查看文件](docs/zh/guides/preview-files.md) | 在 Studio 里看图片、文档、网页和 Office 文件 |
 | [升级与备份](docs/zh/guides/upgrade-and-backup.md) | 升级、备份、后台运行 |
 | [故障排查](docs/zh/guides/troubleshooting.md) | 常见问题、诊断包 |
 | [功能全书](docs/zh/reference/features.md) · [命令和参数](docs/zh/reference/cli.md) | 全部功能与命令行参考 |

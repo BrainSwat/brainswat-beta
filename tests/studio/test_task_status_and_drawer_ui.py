@@ -307,7 +307,7 @@ for (const p of {json.dumps(files)}) vm.runInContext(fs.readFileSync(p, "utf8"),
     openTaskDrawer("r1", "t-review");
     const reviewHtml = document.getElementById("task-drawer-content").innerHTML;
     els["btn-drawer-accept"].click();
-    els["btn-drawer-toggle-diff"].click();
+    openTaskDrawer("r1", "t-review", {{ openDiff: true }});
     els["btn-drawer-reject-toggle"].click();
     els["drawer-reject-input"].value = "请补齐边界测试";
     els["btn-drawer-reject-submit"].click();
@@ -340,13 +340,13 @@ for (const p of {json.dumps(files)}) vm.runInContext(fs.readFileSync(p, "utf8"),
 """
         res = _run_node(script)
         review_html = res["reviewHtml"]
-        markers = ["task-drawer-header", "task-drawer-banner tone-signal", "它做了什么", "过程", "task-drawer-actions", 'id="task-drawer-tech"']
+        markers = ["task-drawer-header", "task-drawer-banner tone-signal", "它做了什么", 'id="tdiff-card"', 'id="drawer-process"', 'id="task-drawer-tech"', "task-drawer-foot", "task-drawer-actions"]
         positions = [review_html.find(m) for m in markers]
         for m, pos in zip(markers, positions):
             self.assertGreater(pos, -1, f"Missing section marker {m}")
         self.assertEqual(positions, sorted(positions))
 
-        for tok in ("Win AGY", "实现抽屉组件", "1 项检查全部通过，改了 2 个文件", "新增了任务详情抽屉并补齐单测", "任务已创建，派给 win-agy", "提交等你验收", "查看改动 · 2 个文件", '<details id="task-drawer-tech" class="task-drawer-tech">', "agent/t-review", "abcdef123456", "exit=0", "prompt.md"):
+        for tok in ("Win AGY", "实现抽屉组件", "1 项检查全部通过，改了 2 个文件", "新增了任务详情抽屉并补齐单测", "任务已创建，派给 win-agy", "提交等你验收", "查看改动", '<details id="task-drawer-tech" class="task-drawer-tech">', "agent/t-review", "abcdef123456", "exit=0", "prompt.md"):
             self.assertIn(tok, review_html)
         self.assertIn("task-drawer-banner tone-neutral", res["runHtml"])
         self.assertIn("还在进行中，完成后这里会写它改了什么", res["runHtml"])

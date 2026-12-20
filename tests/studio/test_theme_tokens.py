@@ -51,7 +51,7 @@ REQUIRED_TOKENS = {
     "--env",
 }
 
-DYNAMIC_CSS_VARS = {"--run-color", "--focus-color"}
+DYNAMIC_CSS_VARS = {"--run-color", "--focus-color", "--visible-height", "--visible-top"}
 
 DARK_BLOCK_RE = re.compile(r':root\s*,\s*\[data-theme="dark"\]\s*\{([^}]*)\}', re.S)
 LIGHT_BLOCK_RE = re.compile(r'\[data-theme="light"\]\s*\{([^}]*)\}', re.S)

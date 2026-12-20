@@ -96,7 +96,7 @@ function renderTaskDiffFileHtml(file) {
         <span class="tdiff-sep">·</span>
         <span class="tdiff-stat"><span class="tdiff-add">+${esc(additions)}</span>/<span class="tdiff-del">-${esc(deletions)}</span></span>
       </summary>
-      <div class="tdiff-file-body">${patchBody}</div>
+      <div class="tdiff-file-body">${fileKindOf(path) !== "other" || !file?.patch ? `<button type="button" class="btn btn-secondary btn-xs tdiff-preview" data-tdiff-preview="${esc(path)}">${esc(t(fileKindOf(path) === "other" ? "files.openBtn" : "files.previewBtn"))}</button>` : ""}${patchBody}</div>
     </details>
   `;
 }
@@ -152,7 +152,7 @@ function renderTaskDiffCardHtml(projectId, taskId, attemptNo) {
       <div class="tdiff-head">
         <div class="form-label" style="margin:0">${esc(t("diff.cardTitle"))}${attemptNo != null ? ` <span class="muted">（a${esc(attemptNo)}）</span>` : ""}</div>
         <div class="tdiff-actions">
-          ${isOpen ? `<button id="btn-refresh-tdiff" class="btn btn-ghost btn-xs" type="button" ${taskDiffState.loading ? "disabled" : ""}>${esc(t("run.refreshBtn"))}</button>` : ""}
+          ${isOpen ? `<button id="btn-refresh-tdiff" class="btn btn-ghost btn-xs btn-square" type="button" title="${esc(t("run.refreshBtn"))}" aria-label="${esc(t("run.refreshBtn"))}" ${taskDiffState.loading ? "disabled" : ""}>${uiIcon("refresh", 16)}</button>` : ""}
           <button id="btn-toggle-tdiff" class="btn btn-secondary btn-xs" type="button">${esc(isOpen ? t("drawer.diffCollapse") : t("drawer.diffView"))}</button>
         </div>
       </div>
@@ -262,6 +262,14 @@ function bindTaskDiffCard(projectId, taskId, attemptNo) {
       loadAndShowTaskDiff(projectId, taskId, attemptNo);
     });
   }
+
+  card.querySelectorAll("[data-tdiff-preview]").forEach((button) => {
+    button.addEventListener("click", () => {
+      const list = taskFileSources(projectId, taskId, attemptNo, taskDiffState.data?.files);
+      const source = list.find((item) => item.path === button.dataset.tdiffPreview);
+      if (source) openFileViewer(source, list);
+    });
+  });
 
   card.querySelectorAll("details.tdiff-file").forEach((detailsEl) => {
     detailsEl.addEventListener("toggle", () => {

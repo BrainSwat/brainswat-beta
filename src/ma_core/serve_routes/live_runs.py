@@ -42,13 +42,14 @@ from ma_core.serve_routes._support import (
 )
 from ma_core.land_jobs import LandJobBusy, LandJobs
 from ma_core.messages import localize, msg, text, tr
+from ma_core.serve_routes.live_files import with_task_commits
 from ma_core.serve_routes.live_upstream import run_with_credential, upstream_http_error
 from ma_git.upstream import RESULT_BRANCH_PREFIX, UpstreamError, normalize_upstream_url, probe_upstream
 from ma_git.integration_export import EXPORT_BRANCH, EXPORT_REF
 from ma_git.land_main import land_main
 from ma_network.tailscale_doctor import tailscale_self_status
 from ma_worker.harness import VerificationHarness
-from ma_git.task_diff import TaskDiff, TaskDiffUnavailable, read_task_diff
+from ma_git.task_diff import TaskDiff, read_task_diff
 
 from ma_studio.compiler import _find_canvas
 from ma_studio.live_helpers import _flatten_worker_executors, _resolve_live_project_id
@@ -1016,56 +1017,8 @@ def register_live_run_routes(
     def live_task_diff(
         task_id: str, project_id: str, response: Response, attempt_no: int | None = None,
     ) -> TaskDiff:
-        # FastAPI runs this synchronous handler in a thread. Fetch the report and
-        # base in one snapshot and release the storage lock before calling Git.
-        st = app.state.storage
-        row = st.query_one(
-            """
-            SELECT t.base_commit, t.attempt_no AS current_attempt_no, t.status AS task_status, t.merge_commit,
-                   p.config_json, a.report_json, a.attempt_no, l.worktree_branch, l.branch_deleted_at
-            FROM tasks t
-            JOIN projects p ON p.project_id = t.project_id
-            LEFT JOIN attempts a ON a.attempt_id = (
-                SELECT attempt_id FROM attempts
-                WHERE task_id = t.task_id AND project_id = t.project_id
-                  AND report_json IS NOT NULL AND (? IS NULL OR attempt_no = ?)
-                ORDER BY attempt_no DESC, started_at DESC LIMIT 1
-            )
-            LEFT JOIN leases l ON l.lease_id = a.lease_id
-            WHERE t.task_id = ? AND t.project_id = ?
-            """,
-            (attempt_no, attempt_no, task_id, project_id),
-        )
-        if row is None:
-            raise HTTPException(status_code=404, detail="Task not found")
-        report = st.loads(row["report_json"])
-        if not report:
-            raise HTTPException(status_code=409, detail="No submitted report found for the requested attempt")
-        git = report.get("git") or {}
-        # The task's stored base can change during a retry. Only use it for
-        # the current attempt when its report lacks a usable base commit.
-        task_base = row["base_commit"] if row["attempt_no"] == row["current_attempt_no"] else None
-        project_git = st.loads(row["config_json"])["git"]
-        try:
-            result = read_task_diff(
-                cfg.bare_repos_dir / f"{project_id}.git",
-                branch=git.get("branch") or row["worktree_branch"] or "",
-                head_commit=git.get("head_commit"),
-                base_commits=(git.get("base_commit"), task_base),
-                integration_branch=project_git.get("integration_branch", "agent/integration"),
-                # Only the accepted attempt's diff is what its merge commit shows.
-                merge_commit=row["merge_commit"] if (
-                    row["task_status"] == "ACCEPTED" and row["attempt_no"] == row["current_attempt_no"]
-                ) else None,
-            )
-        except TaskDiffUnavailable as exc:
-            if row["branch_deleted_at"]:
-                raise HTTPException(status_code=409, detail={
-                    "code": "branch_cleaned",
-                    "message": "The task branch was cleaned up after the task finished and this attempt's commits "
-                               "are no longer in the repository",
-                }) from exc
-            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        # FastAPI runs this synchronous handler in a thread.
+        result = with_task_commits(app, cfg, read_task_diff, project_id=project_id, task_id=task_id, attempt_no=attempt_no)
         response.headers["Cache-Control"] = "no-store"
         return result
 

@@ -4353,6 +4353,23 @@ class BrainTurnTests(InvariantTestCase):
         (turn,) = self.sched.schedule_brain_turns()
         self.assertEqual((self.payload(turn)["session_id"], self.brain()["turn_failures"]), ("sess-1", 0))
 
+    def test_another_model_gives_a_stopped_brain_exactly_one_more_turn(self) -> None:
+        from ma_broker.scheduling.brain_turns import BRAIN_TURN_MAX_FAILURES
+
+        agent = {"agent_id": self.sched._brain_agent_id(self.BRAIN), "executor_type": "codex", "model_hint": "old"}
+        self.sched.upsert_node_executor("node-1", agent)
+        self.sched.post_operator_message(self.BRAIN, PID, "status?")
+        now = time.time()
+        for i in range(BRAIN_TURN_MAX_FAILURES):
+            (turn,) = self.sched.schedule_brain_turns(now_ts=now + 1000 * (i + 1))
+            self.finish(turn, ok=False)
+        self.sched.upsert_node_executor("node-1", {**agent, "max_concurrency": 2})
+        self.assertEqual(self.brain()["driver_state"], "CIRCUIT_OPEN", "the model is the same")
+        self.sched.upsert_node_executor("node-1", {**agent, "model_hint": "new"})
+        (turn,) = self.sched.schedule_brain_turns(now_ts=now + 10**6)
+        self.finish(turn, ok=False)
+        self.assertEqual(self.brain()["driver_state"], "CIRCUIT_OPEN")
+
     def test_stopping_ends_scheduling_and_the_running_turn_finishes(self) -> None:
         self.request_planning()
         (turn,) = self.sched.schedule_brain_turns()

@@ -23,9 +23,9 @@ After upgrading to a version with this feature, sync the instruction files once 
 
 ## Talk with it
 
-Click "＋ New chat" in Run mode:
+In Run mode, click the new chat icon (a pen on paper) above the list:
 
-- **Send** only talks. The Brain reads code and changes nothing.
+- **Send** (the up arrow) only talks. The Brain reads code and changes nothing.
 - **Start work** takes what you typed as the goal and starts a run. You can keep sending messages while it runs, to add requirements or ask how it is going.
 
 Say what you want, when it counts as done and what must not change. The Brain's tasks get much better.

@@ -2,7 +2,7 @@
 <html lang="zh-CN">
 <head>
   <meta charset="UTF-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover, interactive-widget=resizes-content" />
   <title>BrainSwat Studio</title>
   <link rel="icon" type="image/svg+xml" href="/brand/brainswat-favicon.svg" />
   <link rel="stylesheet" href="/styles.css" />
@@ -106,8 +106,9 @@
         <div class="panel-header">
           <span data-i18n="chat.listTitle">对话</span>
           <span class="chat-list-actions">
-            <button id="btn-chat-new" class="btn btn-ghost btn-xs" type="button" data-i18n="chat.newBtn">＋ 新对话</button>
-            <button id="btn-run-refresh" class="btn btn-ghost btn-xs" type="button" title="立即从 Broker 重新读取批次与 Agent 状态" data-i18n="run.refreshBtn" data-i18n-title="run.refreshTitle">⟳ 刷新</button>
+            <button id="btn-project-files" class="btn btn-ghost btn-xs hidden btn-square" type="button" title="查看项目里的文件：图片、文档、网页、音频和视频可以直接预览" aria-label="文件" data-i18n-aria-label="files.entry" data-i18n-title="files.entryTitle" data-ui-icon="folder"></button>
+            <button id="btn-chat-new" class="btn btn-ghost btn-xs btn-square" type="button" aria-label="新对话" data-i18n-aria-label="chat.newBtn" title="新对话" data-i18n-title="chat.newBtn" data-ui-icon="compose"></button>
+            <button id="btn-run-refresh" class="btn btn-ghost btn-xs btn-square" type="button" title="立即从 Broker 重新读取批次与 Agent 状态" aria-label="刷新" data-i18n-aria-label="run.refreshBtn" data-i18n-title="run.refreshTitle" data-ui-icon="refresh"></button>
           </span>
         </div>
         <div id="run-list-body" class="run-list-scroll"></div>
@@ -132,6 +133,7 @@
           <div id="chat-runs-actions" class="chat-runs-actions hidden"></div>
           <div id="run-detail-body" class="run-detail-scroll chat-run-detail"></div>
         </div>
+        <button id="chat-jump" class="chat-jump hidden" type="button"></button>
         <div id="chat-live" class="chat-live hidden"></div>
         <div id="chat-composer" class="chat-composer">
           <div id="chat-composer-note" class="chat-composer-note hidden"></div>
@@ -149,9 +151,9 @@
               <div id="chat-agents-menu" class="chat-agents-menu hidden"></div>
             </span>
             <input id="chat-verify" class="input chat-picker chat-verify" type="text" spellcheck="false" aria-label="验收命令" data-i18n-aria-label="chat.verifyAria">
-            <button id="btn-chat-settings" class="btn btn-secondary btn-sm chat-settings-btn" type="button" aria-expanded="false" title="自主档位、可用的 Agent、验收命令" data-i18n="chat.settingsBtn" data-i18n-title="chat.settingsTitle">⚙ 选项</button>
+            <button id="btn-chat-settings" class="btn btn-secondary btn-sm chat-settings-btn btn-square" type="button" aria-expanded="false" title="自主档位、可用的 Agent、验收命令" aria-label="选项" data-i18n-aria-label="chat.settingsBtn" data-i18n-title="chat.settingsTitle" data-ui-icon="options"></button>
             <span class="chat-composer-spacer"></span>
-            <button id="btn-chat-send" class="btn btn-secondary btn-sm" type="button" title="纯聊天：Brain 只读，不改代码、不派任务" data-i18n="chat.sendBtn" data-i18n-title="chat.sendTitle">发送</button>
+            <button id="btn-chat-send" class="btn btn-secondary btn-sm btn-square" type="button" title="纯聊天：Brain 只读，不改代码、不派任务" aria-label="发送" data-i18n-aria-label="chat.sendBtn" data-i18n-title="chat.sendTitle" data-ui-icon="send"></button>
             <button id="btn-chat-start" class="btn btn-accent btn-sm" type="button" data-i18n="chat.startBtn">开工</button>
           </div>
         </div>
@@ -159,7 +161,7 @@
 
       <aside id="run-inbox-pane" class="run-inbox-pane" aria-label="需要你" data-i18n-aria-label="run.inboxTitle">
         <div class="panel-header">
-          <button id="btn-inbox-back" type="button" class="btn btn-ghost btn-xs inbox-back" data-i18n="chat.inboxBack">‹ 返回</button>
+          <button id="btn-inbox-back" type="button" class="btn btn-ghost btn-xs inbox-back btn-square" aria-label="返回" data-i18n-aria-label="chat.inboxBack" title="返回" data-i18n-title="chat.inboxBack" data-ui-icon="back"></button>
           <span class="run-inbox-header-title"><span data-i18n="run.inboxTitle">需要你</span> <span id="run-inbox-count" class="inbox-count-badge hidden">0</span></span>
         </div>
         <div id="run-inbox-body" class="run-inbox-scroll"></div>
@@ -187,7 +189,7 @@
         </div>
       </div>
 
-      <div class="phone-readonly-note" role="note" data-i18n="core.canvasReadOnlyPhone">手机上只能查看画布；要修改请用电脑</div>
+      <div class="phone-readonly-note" role="note" data-i18n="core.canvasLayoutPhone">点卡片改设置；移动卡片和连线请用电脑</div>
 
       <!-- Main 3-Column Studio Body -->
       <div class="workspace">
@@ -315,6 +317,7 @@
       <!-- Right: Dynamic Inspector Panel -->
       <aside class="sidebar-right">
         <div id="inspector-header" class="panel-header">
+          <button id="btn-inspector-back" type="button" class="btn btn-ghost btn-xs btn-square" aria-label="返回" data-i18n-aria-label="chat.inboxBack" title="返回" data-i18n-title="chat.inboxBack" data-ui-icon="back"></button>
           <span id="inspector-title" data-i18n="build.inspectorTitle">选中对象</span>
         </div>
         <div id="inspector-body" class="inspector-scroll"></div>
@@ -336,7 +339,7 @@
         <div id="task-session-title" class="task-session-modal-title" data-i18n="taskSession.title">任务对话</div>
         <div class="task-session-modal-head-right">
           <div id="task-session-controls" class="task-session-modal-controls"></div>
-          <button id="btn-close-task-session" type="button" class="btn-icon" aria-label="关闭任务对话" data-i18n-aria-label="taskSession.closeAria">✕</button>
+          <button id="btn-close-task-session" type="button" class="btn-icon" aria-label="关闭任务对话" data-i18n-aria-label="taskSession.closeAria" data-ui-icon="close"></button>
         </div>
       </div>
       <div id="task-session-body" class="task-session-modal-body"></div>
@@ -351,7 +354,7 @@
           <h2 class="modal-title" data-i18n="syncModal.title">同步 Prompt</h2>
           <p class="modal-sub" data-i18n="syncModal.sub">执行者：每个任务开始时由 Worker 写入工作区里它的 CLI 读取的说明文件，保存画布即生效。Brain：在这里发给它所在的节点，写入工作目录，下次会话开始时生效；只替换受控区块，其余内容保留。</p>
         </div>
-        <button id="btn-close-sync-modal" class="btn-icon">✕</button>
+        <button id="btn-close-sync-modal" class="btn-icon" data-ui-icon="close"></button>
       </div>
       <div class="sync-modal-body">
         <div id="sync-agent-list" class="sync-agent-list"></div>
@@ -381,7 +384,7 @@
           <h2 class="modal-title" data-i18n="nodeHub.title">节点中心</h2>
           <p class="modal-sub" data-i18n="nodeHub.sub">用一次性配对码接入节点，管理节点上的 Agent，运行诊断。</p>
         </div>
-        <button id="btn-close-node-hub" class="btn-icon">✕</button>
+        <button id="btn-close-node-hub" class="btn-icon" data-ui-icon="close"></button>
       </div>
       <div class="node-hub-tabs">
         <div class="segmented">
@@ -409,7 +412,7 @@
           <h2 id="dm-modal-title" class="modal-title" data-i18n="dm.titleDispatch">派活</h2>
           <p id="dm-modal-subtitle" class="modal-sub hidden"></p>
         </div>
-        <button id="btn-close-dispatch" type="button" class="btn-icon" aria-label="关闭派活窗口" data-i18n-aria-label="dm.closeAria">✕</button>
+        <button id="btn-close-dispatch" type="button" class="btn-icon" aria-label="关闭派活窗口" data-i18n-aria-label="dm.closeAria" data-ui-icon="close"></button>
       </div>
       <div class="node-hub-body dispatch-modal-body">
         <div id="dm-base-from" class="dm-base-from text-xs hidden"></div>
@@ -575,7 +578,7 @@
         </div>
         <div style="display:flex;align-items:center;gap:6px;flex-shrink:0">
           <button id="btn-brain-chat-refresh" type="button" class="btn btn-secondary btn-xs" title="立即刷新对话" data-i18n="brainChat.refreshBtn" data-i18n-title="brainChat.refreshTitle">⟳ 刷新</button>
-          <button id="btn-close-brain-chat" type="button" class="btn-icon">✕</button>
+          <button id="btn-close-brain-chat" type="button" class="btn-icon" data-ui-icon="close"></button>
         </div>
       </div>
       <div id="brain-chat-messages" class="brain-chat-messages"></div>
@@ -600,7 +603,7 @@
           <h2 id="canvas-settings-title" class="modal-title" data-i18n="canvasSettings.title">画布设置</h2>
           <p class="modal-sub" data-i18n="canvasSettings.sub">修改当前画布名称与描述，或导入导出、清空拓扑配置。</p>
         </div>
-        <button id="btn-close-canvas-settings" type="button" class="btn-icon" aria-label="关闭画布设置" data-i18n-aria-label="canvasSettings.closeAria">✕</button>
+        <button id="btn-close-canvas-settings" type="button" class="btn-icon" aria-label="关闭画布设置" data-i18n-aria-label="canvasSettings.closeAria" data-ui-icon="close"></button>
       </div>
       <div id="canvas-settings-body" class="canvas-settings-body"></div>
       <div class="modal-footer">
@@ -620,7 +623,7 @@
           <h2 id="prompt-editor-title" class="modal-title" data-i18n="prompts.pageTitle">说明</h2>
           <p class="modal-sub" data-i18n="prompts.pageSub">写给 Agent 的说明：选左边的卡片，在中间编辑，右边是 Agent 最终收到的内容。</p>
         </div>
-        <button id="btn-close-prompt-editor" type="button" class="btn-icon" aria-label="关闭" data-i18n-aria-label="modal.close">✕</button>
+        <button id="btn-close-prompt-editor" type="button" class="btn-icon" aria-label="关闭" data-i18n-aria-label="modal.close" data-ui-icon="close"></button>
       </div>
       <div class="prompt-editor-body">
         <nav id="prompt-editor-list" class="prompt-editor-list" aria-label="本画布的卡片" data-i18n-aria-label="prompts.listAria"></nav>
@@ -653,7 +656,7 @@
           <h2 id="mobile-login-title" class="modal-title" data-i18n="mobileLogin.title">用手机登录</h2>
           <p class="modal-sub" data-i18n="mobileLogin.sub">用手机相机扫描二维码即可登录 Studio</p>
         </div>
-        <button id="btn-close-mobile-login" type="button" class="btn-icon" aria-label="关闭手机登录窗口" data-i18n-aria-label="mobileLogin.closeAria">✕</button>
+        <button id="btn-close-mobile-login" type="button" class="btn-icon" aria-label="关闭手机登录窗口" data-i18n-aria-label="mobileLogin.closeAria" data-ui-icon="close"></button>
       </div>
       <div id="mobile-login-body" class="mobile-login-body"></div>
       <div class="modal-footer">
@@ -671,7 +674,7 @@
     <form id="sign-in-form" class="modal-card feedback-card">
       <div class="modal-header">
         <h2 id="sign-in-title" class="modal-title" data-i18n="signIn.title">需要重新登录</h2>
-        <button id="btn-close-sign-in" type="button" class="btn-icon" aria-label="关闭" data-i18n-aria-label="modal.close">✕</button>
+        <button id="btn-close-sign-in" type="button" class="btn-icon" aria-label="关闭" data-i18n-aria-label="modal.close" data-ui-icon="close"></button>
       </div>
       <div class="feedback-body">
         <p data-i18n="signIn.intro">这个浏览器的登录已失效。填入操作员令牌就能继续，当前页面上的内容不会丢。</p>
@@ -691,7 +694,7 @@
     <div class="modal-card feedback-card">
       <div class="modal-header">
         <h2 id="feedback-title" class="modal-title" data-i18n="feedback.title">反馈问题</h2>
-        <button id="btn-close-feedback" type="button" class="btn-icon" aria-label="关闭" data-i18n-aria-label="modal.close">✕</button>
+        <button id="btn-close-feedback" type="button" class="btn-icon" aria-label="关闭" data-i18n-aria-label="modal.close" data-ui-icon="close"></button>
       </div>
       <div id="feedback-body" class="feedback-body"></div>
       <div class="modal-footer">
@@ -703,6 +706,14 @@
 
   <!-- Toast Container -->
   <div id="toast-container" class="toast-container"></div>
+
+  <!-- F64: the file viewer opens above the task drawer and the project files -->
+  <div id="project-files" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="pf-title"><div class="modal-card pf-card" tabindex="-1"></div></div>
+  <div id="office-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="office-modal-title"><div class="modal-card github-modal-card">
+    <div class="modal-header"><h2 id="office-modal-title" class="modal-title"></h2><button id="btn-close-office" type="button" class="btn-icon" data-ui-icon="close"></button></div>
+    <div id="office-modal-body" class="github-modal-body"></div>
+  </div></div>
+  <div id="file-viewer" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="fv-title"><div class="modal-card fv-card" tabindex="-1"></div></div>
 
   <script src="/js/i18n.js"></script>
   <script src="/js/core.js"></script>
@@ -718,6 +729,7 @@
   <script src="/js/dag.js"></script>
   <script src="/js/topology-actions.js"></script>
   <script src="/js/inspector-infra.js"></script>
+  <script src="/js/file-viewer.js"></script>
   <script src="/js/inspector-diff.js"></script>
   <script src="/js/task-drawer.js"></script>
   <script src="/js/inspector.js"></script>
@@ -741,11 +753,13 @@
   <script src="/js/theme.js"></script>
   <script src="/js/integrations.js"></script>
   <script src="/js/github-panel.js"></script>
+  <script src="/js/office-panel.js"></script>
   <script src="/js/timer-rules.js"></script>
   <script src="/js/vendor-qrcode.js"></script>
   <script src="/js/mobile-login.js"></script>
   <script src="/js/feedback.js"></script>
   <script src="/js/sign-in.js"></script>
+  <script src="/js/phone.js"></script>
   <script src="/js/bootstrap.js"></script>
 </body>
 </html>

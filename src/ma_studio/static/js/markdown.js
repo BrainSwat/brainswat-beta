@@ -3,7 +3,10 @@
  *
  * Security model: all input is HTML-escaped FIRST before any Markdown syntax is transformed into a fixed allowlist of
  * tags. Raw HTML in untrusted model output always renders as visible text. Only http:// and https:// URLs become <a>
- * links (with target="_blank" rel="noopener noreferrer"); images never emit <img>. */
+ * links (with target="_blank" rel="noopener noreferrer"). Images never emit <img>, except in the file viewer (F64),
+ * which passes `image` to turn a path inside the project into its own address. */
+
+let _mdImage = null; // set only while renderMarkdown runs with an `image` option
 
 function _mdEscapeHtml(str) {
   return String(str ?? "")
@@ -38,6 +41,8 @@ function _mdRenderInline(escapedText) {
 
   // 2. Images: ![alt](url) -> never emit <img>; render safe http(s) as a link, otherwise plain text.
   s = s.replace(/!\[([^\]]*)\]\(((?:[^()\s]+|\([^()\s]*\))+)\)/g, (full, alt, url) => {
+    const src = _mdImage?.(url.replaceAll("&amp;", "&"));
+    if (src) return stash(`<img src="${_mdEscapeHtml(src)}" alt="${alt}" loading="lazy">`);
     if (_mdIsSafeUrl(url)) {
       const label = alt ? _mdFormatEmphasis(alt) : url;
       return stash(`<a href="${url}" target="_blank" rel="noopener noreferrer">${label}</a>`);
@@ -278,10 +283,15 @@ function _mdRenderBlocks(lines, depth = 0) {
  * Render untrusted Markdown text to safe HTML.
  * Pure function: input string -> HTML string.
  */
-function renderMarkdown(src) {
+function renderMarkdown(src, { image = null } = {}) {
   if (src == null) return "";
   const normalized = String(src).replace(/\r\n?/g, "\n").replaceAll("\x00", "");
   if (!normalized.trim()) return "";
   const escaped = _mdEscapeHtml(normalized);
-  return _mdRenderBlocks(escaped.split("\n"), 0);
+  _mdImage = image;
+  try {
+    return _mdRenderBlocks(escaped.split("\n"), 0);
+  } finally {
+    _mdImage = null;
+  }
 }

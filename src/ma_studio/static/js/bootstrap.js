@@ -5,6 +5,8 @@
 async function bootstrap() {
   if (typeof initI18n === "function") initI18n();
   if (typeof initTheme === "function") initTheme();
+  fillUiIcons();
+  initPhone();
   setupCanvasInteractions();
 
   document.querySelectorAll("[data-add-card]").forEach((btn) => {

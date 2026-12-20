@@ -293,7 +293,7 @@ function chatListHtml(list, { selectedId = null, includeArchived = false, connec
       <div class="chat-list-group">
         <div class="chat-list-group-head">
           <span>${esc(chatGroupLabel(state))} <span class="muted">${members.length}</span></span>
-          ${archivable ? `<button type="button" class="btn btn-ghost btn-xs" data-chat-archive-done="${archivable}" title="${esc(t("chat.archiveDoneTitle"))}">${esc(t("chat.archiveDoneBtn"))}</button>` : ""}
+          ${archivable ? `<button type="button" class="btn btn-ghost btn-xs" data-chat-archive-done="${archivable}" title="${esc(t("chat.archiveDoneTitle"))}" aria-label="${esc(t("chat.archiveDoneBtn"))}">${uiIcon("archive")}</button>` : ""}
         </div>
         ${members.map((conv) => chatListItemHtml(conv, conv.conversation_id === selectedId)).join("")}
       </div>`;
@@ -321,9 +321,13 @@ function chatTaskLinesHtml(tasks, runId, invMap) {
 }
 
 function chatEventShellHtml(card, title, body = "", tone = "neutral") {
+  const name = card.task?.task_id && esc(card.task.title || card.task.task_id);
+  const titleHtml = name
+    ? esc(title).replace(name, () => `<button type="button" class="chat-ref" data-chat-task="${esc(card.task.task_id)}" data-chat-run="${esc(card.run_id || "")}" title="${esc(t("chat.openTask"))}">${name}</button>`)
+    : esc(title);
   return `
     <div class="chat-event tone-${tone}" data-chat-seq="${esc(card.seq)}">
-      <div class="chat-event-head"><span class="chat-event-title">${esc(title)}</span><span class="chat-meta">${esc(chatTime(card.at))}</span></div>
+      <div class="chat-event-head"><span class="chat-event-title">${titleHtml}</span><span class="chat-meta">${esc(chatTime(card.at))}</span></div>
       ${body}
     </div>`;
 }
@@ -559,7 +563,11 @@ function chatPendingHtml(feed, { expanded = false, shownRunId = null } = {}) {
 function chatLiveHtml(feed, opts = {}) {
   if (!feed) return "";
   const status = chatBrainStatusText(feed);
-  const brainLine = status
+  const stopped = feed.conversation?.legacy || feed.conversation?.archived_at ? null : feed.state?.brain?.stopped;
+  const brainLine = stopped
+    ? `<div class="chat-brain-stopped" role="alert"><span>${esc(t(stopped.limit ? "chat.brainStoppedLimit" : "chat.brainStopped"))}${stopped.reason ? `<span class="chat-brain-stopped-why">${esc(stopped.reason)}</span>` : ""}</span>
+        <button type="button" class="btn btn-primary btn-xs" data-chat-restart-brain="${esc(feed.state.brain.brain_id)}">${esc(t("chat.restartBrainBtn"))}</button></div>`
+    : status
     ? `<div class="chat-brain-status"><span class="chat-brain-dot" aria-hidden="true"></span><span class="chat-brain-text">${esc(status)}</span></div>`
     : "";
   return `${brainLine}${chatPendingHtml(feed, opts)}`.trim();
@@ -924,6 +932,7 @@ function chatRunCardHtml(entry, ctx = {}) {
       ${endText ? `<div class="chat-event-body">${esc(endText)}</div>` : ""}
       ${chatRunProblemsHtml(summary, closingFailure, problems)}
       ${waitHtml}
+      <div data-outputs-run="${esc(summary.runId)}" data-outputs-stamp="${esc(`${summary.status}|${JSON.stringify(summary.counts || {})}`)}"></div>
       ${actions.length ? `<div class="chat-actions">${actions.join("")}</div>` : ""}
     </div>`;
 }
@@ -977,47 +986,71 @@ function renderChatList() {
       });
 }
 
+/** Back to the list (phones show one or the other). */
+function closeChatConversation() {
+  chatState.selectedId = null;
+  chatState.autoSelected = true;
+  renderChatList();
+  renderChatMain();
+}
+
+function chatBackBtnHtml() {
+  const label = esc(t("chat.backBtn"));
+  return `<button type="button" class="btn btn-ghost btn-xs btn-square chat-back" data-chat-back title="${label}" aria-label="${label}">${uiIcon("back", 22)}</button>`;
+}
+
 function renderChatHead(conv, feed) {
   const head = chatEl("chat-head");
   if (!head) return;
   if (chatState.selectedId === CHAT_NEW) {
+    head._html = null;
     head.innerHTML = `
-      <button type="button" class="btn btn-ghost btn-xs chat-back" data-chat-back>${esc(t("chat.backBtn"))}</button>
+      ${chatBackBtnHtml()}
       <div class="chat-head-title"><h1 class="run-detail-title">${esc(t("chat.newTitle"))}</h1></div>`;
     return;
   }
   if (!conv) {
+    head._html = null;
     head.innerHTML = "";
     return;
   }
   const stateLabel = conv.archived_at ? t("chat.archivedTag") : conv.legacy ? chatLegacyLabel(conv) : chatGroupLabel(conv.state);
   const brain = (appState.live.brains || []).find((item) => item.brain_id === conv.brain_id);
-  const presence = brain ? (brain.online || brain.managed ? t("chat.brainOnline") : t("chat.brainOffline")) : "";
+  const presence = brain?.managed && brain.driver_state === "CIRCUIT_OPEN" ? t("chat.brainStoppedShort") : brain ? (brain.online || brain.managed ? t("chat.brainOnline") : t("chat.brainOffline")) : "";
   const runId = conv.active_run_id;
   const readOnly = chatIsReadOnly(conv);
   const dis = readOnly ? " disabled" : "";
+  // A phone has room for one line: there the actions go behind "more", with their names.
+  const phone = isPhoneLayout();
+  const iconBtn = (attrs, icon, label) => (phone
+    ? `<button type="button" class="btn btn-ghost btn-xs" ${attrs}>${esc(label)}</button>`
+    : `<button type="button" class="btn btn-ghost btn-xs btn-square" ${attrs} title="${esc(label)}" aria-label="${esc(label)}">${uiIcon(icon)}</button>`);
   const actions = [];
   if (!conv.legacy && !conv.archived_at) {
     actions.push(`<button type="button" class="btn btn-ghost btn-xs" data-chat-reset-session title="${esc(t("chat.resetSessionTitle"))}"${dis}>${esc(t("chat.resetSessionBtn"))}</button>`);
   }
   if (runId && !conv.archived_at) {
-    actions.push(`<button type="button" class="btn btn-secondary btn-xs" data-chat-stop-run="${esc(runId)}">${esc(t("chat.stopRunBtn"))}</button>`);
+    actions.push(`<button type="button" class="btn btn-secondary btn-xs" data-chat-stop-run="${esc(runId)}">${phone ? "" : uiIcon("stop", 16)}${esc(t("chat.stopRunBtn"))}</button>`);
   }
   if (conv.archived_at) {
-    actions.push(`<button type="button" class="btn btn-ghost btn-xs" data-chat-unarchive>${esc(t("chat.unarchiveBtn"))}</button>`);
+    actions.push(iconBtn("data-chat-unarchive", "unarchive", t("chat.unarchiveBtn")));
   } else if (!runId) {
-    actions.push(`<button type="button" class="btn btn-ghost btn-xs" data-chat-archive>${esc(t("chat.archiveBtn"))}</button>`);
+    actions.push(iconBtn("data-chat-archive", "archive", t("chat.archiveBtn")));
   }
   const headBrainIcon = conv.brain_id && typeof agentIconForAgent === "function" ? agentIconForAgent(conv.brain_id) : "";
-  head.innerHTML = `
-    <button type="button" class="btn btn-ghost btn-xs chat-back" data-chat-back>${esc(t("chat.backBtn"))}</button>
+  const html = `
+    ${chatBackBtnHtml()}
     <div class="chat-head-title">
       <h1 class="run-detail-title">${esc(chatConvTitle(conv))}</h1>
       <span class="pill">${esc(stateLabel)}</span>
       ${conv.brain_id ? `<span class="muted text-xs">${headBrainIcon}${esc(t("chat.headMeta", { brain: chatBrainLabel(conv.brain_id), presence, autonomy: chatAutonomyLabel(conv.autonomy) }))}</span>` : ""}
       ${chatRuleTagHtml(conv)}
     </div>
-    <div class="chat-head-actions">${actions.join("")}</div>`;
+    <div class="chat-head-actions">${phone ? moreMenuHtml(actions) : actions.join("")}</div>`;
+  // Every refresh comes through here: an unchanged header keeps its open menu.
+  if (head._html === html) return;
+  head._html = html;
+  head.innerHTML = html;
 }
 
 /** F49: which timer rule opened the conversation, as a small label; "" for one the operator opened. */
@@ -1178,6 +1211,14 @@ function renderChatFeed(conv, feed) {
     )).join("")
     : `<div class="muted text-xs chat-feed-empty">${esc(t("chat.feedEmpty"))}</div>`;
   if (scroller) scroller.scrollTop = !sameConversation || atBottom ? scroller.scrollHeight : previousTop;
+  if (chatState.projectId && typeof fillRunOutputs === "function") {
+    linkChatMentions(feedEl); // tasks now; files once their lists are read
+    fillRunOutputs(feedEl, chatState.projectId).then(() => {
+      linkChatMentions(feedEl);
+      // The lines arrive after the feed was placed; someone reading the newest message stays there.
+      if (scroller && (!sameConversation || atBottom)) scroller.scrollTop = scroller.scrollHeight;
+    });
+  }
 }
 
 /** F63: the strip pinned between the feed and the composer, so it stays in view while the operator reads history.
@@ -1244,6 +1285,38 @@ function chatShowDraft(input) {
   input.value = (key && chatState.drafts.get(key)) || "";
 }
 
+/** A phone's input starts as one line and grows with its text; a wide screen keeps its three lines. */
+function chatFitInput() {
+  const input = chatEl("chat-input");
+  if (!input?.style) return;
+  chatEl("chat-composer")?.classList.toggle("has-text", Boolean(String(input.value || "").trim()));
+  const phone = isPhoneLayout();
+  input.rows = phone ? 1 : 3;
+  input.style.height = phone ? "auto" : "";
+  if (phone && input.scrollHeight) input.style.height = `${Math.min(input.scrollHeight, Math.round(window.innerHeight * 0.35))}px`;
+}
+
+/** The line that says what waits for the operator is out of view: a small button above the composer goes there. */
+function renderChatJump() {
+  const btn = chatEl("chat-jump");
+  const scroller = chatEl("chat-scroll");
+  if (!btn?.getBoundingClientRect || !scroller?.getBoundingClientRect) return;
+  const line = [...(chatEl("chat-feed")?.querySelectorAll?.(".chat-run-card-wait-line") || [])].pop();
+  let direction = "";
+  if (line && !scroller.classList.contains("hidden") && scroller.offsetParent) {
+    const view = scroller.getBoundingClientRect();
+    const box = line.getBoundingClientRect();
+    if (box.bottom <= view.top) direction = "up";
+    else if (box.top >= view.bottom) direction = "down";
+  }
+  btn.classList.toggle("hidden", !direction);
+  if (!direction) return;
+  const html = `<span>${esc(line.textContent.trim())}</span>${uiIcon(direction, 16)}`;
+  if (btn._html === html) return;
+  btn._html = html;
+  btn.innerHTML = html;
+}
+
 function chatComposerBlock(conv) {
   if (!appState.live.connected) return t("chat.blockOffline");
   if (!chatState.projectId) return t("run.noProjectDesc");
@@ -1299,10 +1372,11 @@ function renderChatComposer(conv, feed) {
   const agentsBtn = chatEl("btn-chat-agents");
   const verify = chatEl("chat-verify");
   const brainSelect = chatEl("chat-brain");
-  // Phones keep the pickers behind ⚙ (docs/14 §3.4); the CSS shows them always on wide screens.
+  // Phones keep the pickers behind the options button (docs/14 §3.4); the CSS shows them always on wide screens.
   composer.classList.toggle("settings-open", Boolean(chatState.settingsOpen));
   chatEl("btn-chat-settings")?.setAttribute("aria-expanded", chatState.settingsOpen ? "true" : "false");
   chatShowDraft(input);
+  chatFitInput();
   if (input) input.placeholder = t(isTouchInput() ? "chat.inputPlaceholderTouch" : "chat.inputPlaceholder");
   const disabled = Boolean(block) || chatState.sending;
   if (input) input.disabled = Boolean(block);
@@ -1372,6 +1446,8 @@ function renderChatMain() {
   renderChatLive(conv, feed, runs);
   renderChatComposer(conv, feed);
   renderChatLag(conv);
+  renderChatJump();
+  if (typeof syncPhoneHistory === "function") syncPhoneHistory();
 }
 
 async function loadChatFeed(id) {
@@ -1800,6 +1876,12 @@ function bindChatEvents() {
     chatState.includeArchived = Boolean(e.target.checked);
     syncChatData({ force: true });
   });
+  chatEl("btn-project-files")?.addEventListener("click", () => {
+    if (chatState.projectId) {
+      const project = (appState.live.projects || []).find((item) => item.project_id === chatState.projectId);
+      openProjectFiles(chatState.projectId, project?.name || chatState.projectId);
+    }
+  });
   chatEl("btn-chat-new")?.addEventListener("click", () => {
     if (typeof setStudioMode === "function" && appState.studioMode !== "run") setStudioMode("run");
     selectChatConversation(CHAT_NEW);
@@ -1812,6 +1894,8 @@ function bindChatEvents() {
     const pick = (selector) => target.closest?.(selector);
     let el;
     if ((el = pick("[data-governing-switch]"))) return switchGoverningCanvas(el.dataset.governingSwitch, el.dataset.canvasId, el);
+    if ((el = pick("[data-run-output]"))) return openRunOutput(el);
+    if ((el = pick("[data-chat-file]"))) return openChatFile(el, chatEl("chat-feed"));
     if ((el = pick("[data-chat-start-proposal]"))) return startChatProposal(el.dataset.chatStartProposal);
     if ((el = pick("[data-chat-approve]"))) {
       el.disabled = true;
@@ -1827,6 +1911,10 @@ function bindChatEvents() {
     if ((el = pick("[data-chat-resume]"))) {
       el.disabled = true;
       return chatAfter(resumeLiveCircuit(el.dataset.chatResume));
+    }
+    if ((el = pick("[data-chat-restart-brain]"))) {
+      el.disabled = true;
+      return chatAfter(setLiveBrainManaged(el.dataset.chatRestartBrain, true).finally(() => { el.disabled = false; }));
     }
     if ((el = pick("[data-chat-deliver]"))) return chatAfter(chatDeliver(el));
     if (pick("[data-chat-sync-start]")) return chatSyncThenStart(true);
@@ -1850,12 +1938,7 @@ function bindChatEvents() {
       if (targetRun) chatState.selectedRunId = targetRun;
       return renderChatMain();
     }
-    if (pick("[data-chat-back]")) {
-      chatState.selectedId = null;
-      chatState.autoSelected = true;
-      renderChatList();
-      return renderChatMain();
-    }
+    if (pick("[data-chat-back]")) return closeChatConversation();
     if (!conv) return;
     if (pick("[data-chat-archive]")) return chatArchive(conv, true);
     if (pick("[data-chat-unarchive]")) return chatArchive(conv, false);
@@ -1874,7 +1957,15 @@ function bindChatEvents() {
   });
   chatEl("btn-chat-send")?.addEventListener("click", () => submitChatComposer(false));
   chatEl("btn-chat-start")?.addEventListener("click", () => submitChatComposer(true));
-  chatEl("chat-input")?.addEventListener("input", (e) => chatSaveDraft(e.target.value));
+  chatEl("chat-input")?.addEventListener("input", (e) => {
+    chatSaveDraft(e.target.value);
+    chatFitInput();
+  });
+  chatEl("chat-scroll")?.addEventListener("scroll", renderChatJump, { passive: true });
+  chatEl("chat-jump")?.addEventListener("click", () => {
+    const calm = window.matchMedia?.("(prefers-reduced-motion: reduce)").matches;
+    [...chatEl("chat-feed").querySelectorAll(".chat-run-card-wait-line")].pop()?.scrollIntoView({ block: "center", behavior: calm ? "auto" : "smooth" });
+  });
   chatEl("chat-input")?.addEventListener("keydown", (e) => {
     if (chatEnterSends(e)) {
       e.preventDefault();
@@ -1940,6 +2031,7 @@ function renderChatCenter() {
   const projectId = appState.live.connected && appState.live.projectRegistered ? appState.live.projectId || null : null;
   // F61 ⑥: the conversations of the selected canvas; another canvas of the same project has its own list.
   const canvasId = projectId ? getActiveCanvas()?.id || null : null;
+  chatEl("btn-project-files")?.classList.toggle("hidden", !projectId);
   if (projectId !== chatState.projectId || canvasId !== chatState.canvasId) {
     chatState.projectId = projectId;
     chatState.canvasId = canvasId;

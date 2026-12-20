@@ -21,11 +21,18 @@ class TaskDiffUnavailable(ValueError):
 
 class FileDiff(TypedDict):
     path: str
+    old_path: str  # where it was before a rename or copy; the same path otherwise
     status: str
     additions: int
     deletions: int
     patch: str
     truncated: bool
+
+
+class TaskCommits(TypedDict):
+    base: str
+    head: str
+    source: str  # as in TaskDiff
 
 
 class TaskDiff(TypedDict):
@@ -64,11 +71,11 @@ def _read_patch(command: list[str], limit: int) -> tuple[str, int, bool]:
     return patch, size, False
 
 
-def read_task_diff(
+def resolve_task_commits(
     bare_repo: Path, *, branch: str, head_commit: str | None, base_commits: tuple[str | None, ...],
     integration_branch: str, merge_commit: str | None = None,
-) -> TaskDiff:
-    """The attempt's diff from its task branch.
+) -> TaskCommits:
+    """The two commits an attempt's diff is read between; the file preview (F64) shows the same two.
 
     B107 ③: once the branch is cleaned up, the reported head commit is used while Git still has it (a normal merge
     keeps it on the integration branch); failing that, the task's own merge commit against its first parent, which is
@@ -124,6 +131,24 @@ def read_task_diff(
             raise TaskDiffUnavailable("No merge base exists between the task and integration branches")
         base = result.stdout.decode("ascii").strip()
 
+    return {"base": base, "head": head, "source": source}
+
+
+def read_task_diff(
+    bare_repo: Path, *, branch: str, head_commit: str | None, base_commits: tuple[str | None, ...],
+    integration_branch: str, merge_commit: str | None = None,
+) -> TaskDiff:
+    """The attempt's diff, between the commits `resolve_task_commits` finds."""
+    commits = resolve_task_commits(
+        bare_repo, branch=branch, head_commit=head_commit, base_commits=base_commits,
+        integration_branch=integration_branch, merge_commit=merge_commit,
+    )
+    base, head, source = commits["base"], commits["head"], commits["source"]
+    git = ["git", "--no-replace-objects", "--git-dir", str(bare_repo)]
+
+    def run(*args: str) -> subprocess.CompletedProcess[bytes]:
+        return subprocess.run([*git, *args], capture_output=True, check=False, timeout=30)
+
     diff = [
         "diff", "--no-ext-diff", "--no-textconv", "--no-color", "--find-renames",
         "--ignore-submodules=none", "--submodule=short",
@@ -162,6 +187,7 @@ def read_task_diff(
             remaining -= size
         files.append({
             "path": paths[-1].decode("utf-8", errors="replace"),
+            "old_path": paths[0].decode("utf-8", errors="replace"),
             "status": status,
             "additions": 0 if binary else int(additions),
             "deletions": 0 if binary else int(deletions),

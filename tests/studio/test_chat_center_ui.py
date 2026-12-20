@@ -95,7 +95,7 @@ class ChatCenterRenderTests(unittest.TestCase):
         card = {"kind": "scope_override", "seq": 7, "run_id": "r1", "task": {"task_id": "ui", "title": "登录页"},
                 "files": ["docs/notes.md"]}
         html = run_chat("chatCardHtml(__data.card, { feed: { cards: [], state: {} } })", card=card)
-        self.assertIn("「登录页」改了范围外的 1 个文件，你同意了", html)
+        self.assertRegex(html, "「<button[^>]*>登录页</button>」改了范围外的 1 个文件，你同意了")
         self.assertIn("docs/notes.md", html)
         self.assertNotIn("转给你处理", html)
 
@@ -151,6 +151,26 @@ class ChatCenterRenderTests(unittest.TestCase):
         )
         self.assertEqual(live, "Brain 正在：🔧 `git log` → 🔧 MCP `ma-broker.get_project_snapshot` → 🔧 `" + "x" * 56 + "…")
         self.assertEqual(waiting, "Brain 正在思考…")
+
+    def test_a_stopped_brain_says_so_with_its_reason_and_a_button(self) -> None:
+        def feed(**conversation) -> dict:
+            brain = {"brain_id": "b1", "managed": True, "driver_state": "CIRCUIT_OPEN",
+                     "stopped": {"reason": "<limit> resets 6pm", "limit": True}}
+            return {"conversation": {"conversation_id": "c1", **conversation}, "state": {"brain": brain},
+                    "cards": [{"kind": "operator_message"}]}
+
+        html, archived = run_chat("[chatLiveHtml(__data.open), chatLiveHtml(__data.archived)]",
+                                  open=feed(), archived=feed(archived_at="x"))
+        self.assertIn("额度用完", html)
+        self.assertIn("&lt;limit&gt; resets 6pm", html)
+        self.assertIn('data-chat-restart-brain="b1"', html)
+        self.assertNotIn("等它回复", html)
+        self.assertNotIn("data-chat-restart-brain", archived)
+
+    def test_the_task_named_in_a_card_title_opens_it(self) -> None:
+        card = {"kind": "sent_back", "seq": 1, "run_id": "r1", "feedback": "x", "task": {"task_id": "t-1", "title": "A <b> $& 页"}}
+        html = run_chat("chatCardHtml(__data.card, { feed: { cards: [], state: {} } })", card=card)
+        self.assertRegex(html, r'data-chat-task="t-1" data-chat-run="r1"[^>]*>A &lt;b&gt; \$&amp; 页</button>')
 
     def test_reviews_wait_for_the_operator_only_in_the_suggest_level(self) -> None:
         def feed(autonomy: str, escalated: bool = False) -> dict:

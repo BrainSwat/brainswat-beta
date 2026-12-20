@@ -2,8 +2,57 @@
 
 /* ---------------- Canvas Interactions ---------------- */
 
+/** The canvas after fingers moved from `from` to `to` (one or two {x, y} each, inside the viewport): what was under
+ * them stays under them. Pure. */
+function touchCanvasView(view, from, to) {
+  const middle = (points) => ({ x: (points[0].x + points[points.length - 1].x) / 2, y: (points[0].y + points[points.length - 1].y) / 2 });
+  const spread = (points) => Math.hypot(points[0].x - points[points.length - 1].x, points[0].y - points[points.length - 1].y);
+  const [a, b] = [middle(from), middle(to)];
+  const ratio = from.length > 1 && spread(from) > 0 ? spread(to) / spread(from) : 1;
+  const zoom = Math.min(1.6, Math.max(Math.min(0.2, view.zoom), view.zoom * ratio));
+  const scale = zoom / view.zoom;
+  return { zoom, pan: { x: b.x - (a.x - view.pan.x) * scale, y: b.y - (a.y - view.pan.y) * scale } };
+}
+
+/** One finger moves the canvas, two zoom it. On a phone a tap on a card opens its settings: read from the finger
+ * itself, because right after a swipe browsers leave out the mouse events they make from a tap. */
+function setupCanvasTouch(viewport) {
+  const fingers = new Map();
+  let tap = null;
+  const at = (e) => {
+    const rect = viewport.getBoundingClientRect();
+    return { x: e.clientX - rect.left, y: e.clientY - rect.top };
+  };
+  viewport.addEventListener("pointerdown", (e) => {
+    if (e.pointerType !== "touch" || fingers.size > 1) return;
+    fingers.set(e.pointerId, at(e));
+    const card = e.target.closest?.("[data-chip-task], .agent-account-trigger") ? null : e.target.closest?.(".graph-node[data-entity-id]");
+    tap = fingers.size === 1 && card && isCanvasLayoutLocked() ? { x: e.clientX, y: e.clientY, id: card.dataset.entityId } : null;
+  });
+  window.addEventListener("pointermove", (e) => {
+    if (!fingers.has(e.pointerId)) return;
+    if (tap && Math.hypot(e.clientX - tap.x, e.clientY - tap.y) < 8) return;
+    tap = null;
+    const from = [...fingers.values()];
+    fingers.set(e.pointerId, at(e));
+    const view = touchCanvasView(appState, from, [...fingers.values()]);
+    appState.zoom = view.zoom;
+    Object.assign(appState.pan, view.pan);
+    applyStageTransform();
+  });
+  for (const end of ["pointerup", "pointercancel"]) window.addEventListener(end, (e) => fingers.delete(e.pointerId));
+  viewport.addEventListener("pointercancel", () => { tap = null; });
+  viewport.addEventListener("touchend", (e) => {
+    if (!tap) return;
+    e.preventDefault(); // no mouse events on top: they would reach the panel that opens
+    openPhoneInspector(tap.id);
+    tap = null;
+  }, { passive: false });
+}
+
 function setupCanvasInteractions() {
   const viewport = document.getElementById("canvas-viewport");
+  setupCanvasTouch(viewport);
 
   viewport.addEventListener("mousedown", (e) => {
     if (e.target === viewport || e.target.id === "canvas-stage" || e.target.id === "edge-svg") {

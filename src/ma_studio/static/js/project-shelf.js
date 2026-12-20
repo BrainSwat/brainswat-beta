@@ -56,7 +56,7 @@ function projectShelfHtml(entries) {
 function renderProjectShelf() {
   const el = document.getElementById("project-shelf");
   if (!el) return;
-  const html = isCanvasReadOnly() ? "" : projectShelfHtml(shelfProjects());
+  const html = isCanvasLayoutLocked() ? "" : projectShelfHtml(shelfProjects());
   if (el.dataset.html !== html) {
     el.dataset.html = html;
     el.innerHTML = html;

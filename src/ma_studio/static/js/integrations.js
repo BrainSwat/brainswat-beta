@@ -30,8 +30,14 @@ function integrationReasonText(item) {
   const st = item.status || {};
   if (!st.reason) return "";
   const key = `${item.id}.reason.${st.reason}`;
-  const own = t(key);
+  const own = t(key, { detail: String(st.message || "") });
   return own !== key ? own : String(st.message || st.reason);
+}
+
+/** An integration that is not a login names its states and its button itself (`integration.<id>.…`). */
+function integrationOwnText(id, name, fallback) {
+  const own = t(`integration.${id}.${name}`);
+  return own !== `integration.${id}.${name}` ? own : t(fallback);
 }
 
 function integrationCardHtml(item, busy = "") {
@@ -39,7 +45,7 @@ function integrationCardHtml(item, busy = "") {
   const on = item.enabled !== false;
   const hasLogin = Boolean(st.account) && (st.state === "connected" || st.state === "needs_reconnect");
   const tone = { connected: "pill-synced", needs_reconnect: "pill-stale", error: "pill-stale" }[st.state] || "";
-  const stateText = t(INTEGRATION_STATE_KEYS[st.state] || "integrations.state.unknown");
+  const stateText = integrationOwnText(item.id, `state.${st.state}`, INTEGRATION_STATE_KEYS[st.state] || "integrations.state.unknown");
   const pill = on
     ? `<span class="pill ${tone}">${esc(stateText)}</span>${st.state === "connected" && st.account ? `<span class="integration-account">${esc(st.account)}</span>` : ""}`
     : `<span class="pill">${esc(t("integrations.off"))}</span>`;
@@ -59,7 +65,7 @@ function integrationCardHtml(item, busy = "") {
         <span>${esc(t("integrations.enabledLabel"))}</span>
       </label>
       ${integrationPanels[item.id] ? `<button type="button" class="btn btn-secondary btn-sm" data-integration-open="${esc(item.id)}">${esc(
-        on && st.state === "not_connected" ? t("integrations.connectBtn") : t("integrations.openBtn"))}</button>` : ""}
+        on && st.state === "not_connected" ? integrationOwnText(item.id, "connectBtn", "integrations.connectBtn") : t("integrations.openBtn"))}</button>` : ""}
     </div>
   </section>`;
 }

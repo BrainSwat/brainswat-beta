@@ -572,6 +572,12 @@ async def test_a_failing_conversation_keeps_its_session_until_the_operator_reset
         _finish(scheduler, turn, ok=False)
     brain = _brain_row(scheduler)
     assert (brain["driver_state"], brain["session_id"], brain["turn_conversation_id"]) == ("CIRCUIT_OPEN", "sess-1", None)
+    stopped = scheduler.conversation_feed(conversation)["state"]["brain"]["stopped"]
+    assert stopped["reason"] and stopped["limit"] is False  # the conversation says why nobody answers
+    limit = {"key": "brain.turn_circuit", "params": {"failures": 3, "detail": "claude_code exited with code 1: You've hit your X limit"}}
+    with scheduler.storage.transaction() as conn:
+        conn.execute("UPDATE brains SET driver_detail_i18n = ? WHERE brain_id = ?", (json.dumps(limit), BRAIN))
+    assert scheduler.conversation_feed(conversation)["state"]["brain"]["stopped"] == {"reason": "You've hit your X limit", "limit": True}
     # A provider limit fails like a dead session, so the breaker keeps the conversation's context.
     assert _conversation_session(scheduler, conversation) == "conv-x"
 

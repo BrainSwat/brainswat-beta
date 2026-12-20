@@ -44,6 +44,7 @@ from ma_core.serve_routes._support import (  # noqa: F401  (also re-exported)
 )
 from ma_core.serve_routes.live_conversations import register_live_conversation_routes
 from ma_core.serve_routes.live_env import register_live_env_routes
+from ma_core.serve_routes.live_files import register_live_file_routes
 from ma_core.serve_routes.live_integrations import register_live_integration_routes
 from ma_core.serve_routes.live_nodes import register_live_node_routes
 from ma_core.serve_routes.live_runs import register_live_run_routes
@@ -165,6 +166,7 @@ def create_unified_app(
     register_live_sync_routes(app, cfg=cfg, store=store, sched=sched, get_embedded_node_id=get_embedded_node_id)
     register_live_conversation_routes(app, store=store, sched=sched)
     register_live_timer_rule_routes(app, store=store, sched=sched)  # F49
+    register_live_file_routes(app, cfg=cfg)  # F64: file previews
     register_live_integration_routes(app, cfg=cfg)  # F67: also registers each integration's own routes
 
     @app.get("/api/live/about")
@@ -202,7 +204,11 @@ def create_unified_app(
     @app.get("/")
     @app.get("/index.html", include_in_schema=False)
     async def studio_index(request: Request) -> Response:
-        return await studio_asset(request, "index.html")
+        response = await studio_asset(request, "index.html")
+        # F64: the only frames are file previews. A page in one cannot leave for another address (its own policy
+        # cannot forbid that, the page around it can), so "no network" holds.
+        response.headers["Content-Security-Policy"] = "frame-src 'self'; frame-ancestors 'self'"
+        return response
 
     @app.get("/styles.css")
     async def studio_css(request: Request) -> Response:

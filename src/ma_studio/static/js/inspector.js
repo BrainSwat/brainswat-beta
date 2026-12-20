@@ -200,6 +200,7 @@ function renderInspector() {
   if (!sameSelection && appState.live) appState.live.upstreamView = null; // F67: opening a project asks its upstream anew
 
   _renderInspectorBody(titleEl, bodyEl);
+  if (appState.selection?.type !== "card" && typeof closePhoneInspector === "function") closePhoneInspector();
 
   const finalSelectionKey = _getInspectorSelectionKey();
   if (bodyEl.dataset) bodyEl.dataset.inspectorSelectionKey = finalSelectionKey;

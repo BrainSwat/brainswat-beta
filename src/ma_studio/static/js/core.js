@@ -428,14 +428,48 @@ function isPhoneLayout() {
     && window.matchMedia("(max-width: 760px)").matches;
 }
 
+/** The Studio's own line icons (24px grid, drawn with the text colour). Only actions everyone recognises and can
+ * undo go without words, and such a button always has a title and an aria-label. */
+const UI_ICONS = {
+  compose: '<path d="M12 3H5a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-7"/><path d="M18.4 2.6a2.1 2.1 0 0 1 3 3L12.5 14.5 8 16l1.5-4.5Z"/>',
+  folder: '<path d="M3 6a2 2 0 0 1 2-2h4l2 3h8a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Z"/>',
+  refresh: '<path d="M21 12a9 9 0 1 1-2.7-6.4L21 8"/><path d="M21 3v5h-5"/>',
+  retry: '<path d="M3 12a9 9 0 1 0 2.7-6.4L3 8"/><path d="M3 3v5h5"/>',
+  archive: '<rect x="2" y="3" width="20" height="5" rx="1"/><path d="M4 8v11a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8M10 12h4"/>',
+  unarchive: '<rect x="2" y="3" width="20" height="5" rx="1"/><path d="M4 8v11a2 2 0 0 0 2 2h2M20 8v11a2 2 0 0 1-2 2h-2M9 15l3-3 3 3M12 12v9"/>',
+  options: '<path d="M4 7h10M18 7h2M4 17h2M10 17h10"/><circle cx="16" cy="7" r="2"/><circle cx="8" cy="17" r="2"/>',
+  send: '<path d="M12 19V5M5 12l7-7 7 7"/>',
+  back: '<path d="m15 18-6-6 6-6"/>',
+  more: '<circle cx="5" cy="12" r="1"/><circle cx="12" cy="12" r="1"/><circle cx="19" cy="12" r="1"/>',
+  stop: '<rect x="6" y="6" width="12" height="12" rx="2"/>',
+  close: '<path d="M18 6 6 18M6 6l12 12"/>',
+  up: '<path d="m6 15 6-6 6 6"/>',
+  down: '<path d="m6 9 6 6 6-6"/>',
+};
+
+function uiIcon(name, size = 18) {
+  return `<svg class="ui-icon" width="${size}" height="${size}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${UI_ICONS[name] || ""}</svg>`;
+}
+
+/** Put the icon into every static element marked `data-ui-icon` (index.html). */
+function fillUiIcons(root = document) {
+  root.querySelectorAll?.("[data-ui-icon]").forEach((el) => { el.innerHTML = uiIcon(el.dataset.uiIcon); });
+}
+
+/** Buttons behind a "more" menu: the phone form of a row that has no room for them. `buttons` is ready HTML. */
+function moreMenuHtml(buttons) {
+  if (!buttons.length) return "";
+  return `<details class="more-menu"><summary class="btn btn-ghost btn-square" title="${esc(t("phone.more"))}" aria-label="${esc(t("phone.more"))}">${uiIcon("more", 20)}</summary><div class="more-menu-list">${buttons.join("")}</div></details>`;
+}
+
 /** A touch screen without a precise pointer: its soft keyboard has no Shift+Enter. */
 function isTouchInput() {
   return typeof window !== "undefined" && typeof window.matchMedia === "function"
     && window.matchMedia("(pointer: coarse)").matches;
 }
 
-/** Build mode is read-only on a phone (docs/14 §3.4): its canvas can be looked at, not changed or saved. */
-function isCanvasReadOnly() {
+/** On a phone the canvas keeps its layout (docs/14 §3.4): cards are neither moved nor connected, only their settings change. */
+function isCanvasLayoutLocked() {
   return typeof appState !== "undefined" && appState.studioMode === "build" && isPhoneLayout();
 }
 
@@ -577,7 +611,7 @@ async function refreshCanvasIfIdle(revision) {
 }
 
 function scheduleSave({ redrawCanvas = true } = {}) {
-  if (canvasConflict || isCanvasReadOnly()) return;
+  if (canvasConflict) return;
   clearSaveTimer();
   canvasDirty = true;
   const mySeq = ++saveSeq;
@@ -612,7 +646,6 @@ function scheduleSave({ redrawCanvas = true } = {}) {
 
 async function saveNow(state) {
   if (canvasConflict) throw canvasConflict;
-  if (isCanvasReadOnly()) throw new Error(t("core.canvasReadOnlyPhone"));
   if (state !== undefined && (state === null || typeof state !== "object" || Array.isArray(state))) {
     throw new TypeError(t("core.invalidCanvas"));
   }
@@ -623,7 +656,7 @@ async function saveNow(state) {
 
 /** Send unsaved canvas edits now, or wait for a save already on its way. */
 async function flushCanvasSave() {
-  if (canvasDirty && !isCanvasReadOnly()) return saveNow();
+  if (canvasDirty) return saveNow();
   if (saveRequest) await saveRequest;
 }
 

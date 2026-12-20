@@ -53,7 +53,7 @@ function promptSummaryHtml(entity, placed) {
     <div class="inspector-prompt" id="inspector-prompt">
       <div class="inspector-prompt-head">
         <span class="form-label">${esc(t("prompts.title"))} <span class="prompt-status" id="prompt-status">${esc(promptStatusText(entity))}</span></span>
-        <button type="button" id="btn-open-prompt-editor" class="btn btn-secondary btn-xs">${esc(t(isCanvasReadOnly() ? "prompts.view" : "prompts.open"))}</button>
+        <button type="button" id="btn-open-prompt-editor" class="btn btn-secondary btn-xs">${esc(t("prompts.open"))}</button>
       </div>
       ${base ? excerpt(base) : `<div class="muted text-xs">${esc(t("prompts.emptyHint"))}</div>`}
       ${canvasText ? `<div class="prompt-excerpt-label">${esc(t("prompts.canvasOnly"))}</div>${excerpt(canvasText)}` : ""}
@@ -145,13 +145,12 @@ function promptEditorListHtml() {
 }
 
 function promptEditorFieldsHtml(entity, placed) {
-  const readOnly = isCanvasReadOnly() ? "readonly" : "";
   const isAgent = entity.kind === "agent";
   return `
     <section class="prompt-field is-base">
       <div class="prompt-field-head">
         <label class="prompt-field-title" for="inp-base-prompt">${esc(t("prompts.general"))}</label>
-        ${isAgent && !readOnly ? `<select id="sel-prompt-preset" class="select" aria-label="${esc(t("inspAgent.presetTitle"))}" title="${esc(t("inspAgent.presetTitle"))}">
+        ${isAgent ? `<select id="sel-prompt-preset" class="select" aria-label="${esc(t("inspAgent.presetTitle"))}" title="${esc(t("inspAgent.presetTitle"))}">
           <option value="">${esc(t("inspAgent.presetPlaceholder"))}</option>
           <option value="brain">Brain</option>
           <option value="executor">${esc(t("inspAgent.presetExecutor"))}</option>
@@ -160,12 +159,12 @@ function promptEditorFieldsHtml(entity, placed) {
         <button type="button" id="btn-prompt-default" class="btn btn-secondary btn-xs">${esc(t("prompts.restoreDefault"))}</button>` : ""}
       </div>
       <div class="muted text-xs">${esc(t(`prompts.generalHint.${entity.kind}`))}</div>
-      <textarea id="inp-base-prompt" class="textarea" spellcheck="false" ${readOnly} placeholder="${esc(t(isAgent ? "inspAgent.basePromptPlaceholder" : entity.kind === "project" ? "inspCard.projectPromptPlaceholder" : "inspCard.envPromptPlaceholder"))}">${esc(promptEditorText(entity, placed, "base"))}</textarea>
+      <textarea id="inp-base-prompt" class="textarea" spellcheck="false" placeholder="${esc(t(isAgent ? "inspAgent.basePromptPlaceholder" : entity.kind === "project" ? "inspCard.projectPromptPlaceholder" : "inspCard.envPromptPlaceholder"))}">${esc(promptEditorText(entity, placed, "base"))}</textarea>
     </section>
     <section class="prompt-field is-canvas">
       <div class="prompt-field-head"><label class="prompt-field-title" for="inp-override-prompt">${esc(t("prompts.canvasOnly"))}</label></div>
       <div class="muted text-xs">${esc(t(placed ? "prompts.canvasHint" : "prompts.notPlaced", { canvas: getActiveCanvas()?.name || "" }))}</div>
-      <textarea id="inp-override-prompt" class="textarea" spellcheck="false" ${placed ? readOnly : "disabled"} placeholder="${esc(t("inspAgent.overridePromptPlaceholder"))}">${esc(promptEditorText(entity, placed, "canvas"))}</textarea>
+      <textarea id="inp-override-prompt" class="textarea" spellcheck="false" ${placed ? "" : "disabled"} placeholder="${esc(t("inspAgent.overridePromptPlaceholder"))}">${esc(promptEditorText(entity, placed, "canvas"))}</textarea>
     </section>`;
 }
 
@@ -205,18 +204,16 @@ function renderPromptEditor() {
 function renderPromptEditorState() {
   const entity = getAllInventoryMap().get(promptEditorState.cardId);
   if (!promptEditorState.open || !entity) return;
-  const readOnly = isCanvasReadOnly();
   document.getElementById("prompt-editor-list").innerHTML = promptEditorListHtml();
   const dirtyCards = new Set([...promptEditorState.drafts.keys()].map((key) => key.slice(0, key.lastIndexOf("|"))));
   const overwritten = promptEditorOverwrites();
   const note = document.getElementById("prompt-editor-note");
   note.className = `text-xs prompt-editor-note${promptEditorState.error ? " is-error" : dirtyCards.size ? " is-dirty" : ""}`;
   note.textContent = promptEditorState.error
-    || (readOnly ? t("core.canvasReadOnlyPhone")
-      : overwritten.length ? t("prompts.changedElsewhere", { names: overwritten.join(t("common.listSep")) })
+    || (overwritten.length ? t("prompts.changedElsewhere", { names: overwritten.join(t("common.listSep")) })
       : dirtyCards.size ? t("prompts.unsavedCount", { count: dirtyCards.size }) : t("prompts.allSaved"));
   const save = document.getElementById("btn-save-prompts");
-  save.disabled = readOnly || promptEditorState.saving || !dirtyCards.size;
+  save.disabled = promptEditorState.saving || !dirtyCards.size;
   save.textContent = t(promptEditorState.saving ? "prompts.saving" : "prompts.save");
   const discard = document.getElementById("btn-discard-prompt");
   discard.disabled = promptEditorState.saving;
@@ -258,7 +255,7 @@ function stateWithPromptDrafts() {
 }
 
 async function savePromptEditor() {
-  if (promptEditorState.saving || !promptEditorState.drafts.size || isCanvasReadOnly()) return;
+  if (promptEditorState.saving || !promptEditorState.drafts.size) return;
   const sent = new Map(promptEditorState.drafts);
   Object.assign(promptEditorState, { saving: true, error: "" });
   renderPromptEditorState();

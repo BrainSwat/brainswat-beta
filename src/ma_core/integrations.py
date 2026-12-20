@@ -8,6 +8,7 @@ no interface promise to third parties. Core code never names an integration; it 
     git_login(config, "github.com")                              # whose login that is and its state; no token
     repositories(config)                                         # [{full_name, clone_url, ...}], [] when unavailable
     pull_request_api(config, "github.com")                       # the API address for pull requests, or None
+    document_preview(config, data, "docx")                       # an office document as a PDF file, or None
 
 A host is written as it appears in a git address and as `ma_git.upstream.normalize_upstream_url` returns it:
 lower case, with the port when the address names one.
@@ -29,6 +30,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 
+from ma_core import office_preview
 from ma_git import github_auth
 
 # The whole set. Core code asks for these by name; an integration provides zero or more.
@@ -36,7 +38,8 @@ from ma_git import github_auth
 #   repositories     the repositories the operator can create projects from
 #   pull_requests    opening a pull request for a finished run on a host: the API address to open it at (the
 #                    pull-request code reads the token through git_credentials)
-CAPABILITIES = ("git_credentials", "repositories", "pull_requests")
+#   document_preview an office document as PDF, made on this machine, for the file viewer
+CAPABILITIES = ("git_credentials", "repositories", "pull_requests", "document_preview")
 STATES = ("not_connected", "connecting", "connected", "needs_reconnect", "error")
 SETTINGS_FILENAME = "integrations.json"
 
@@ -55,6 +58,7 @@ class Integration:
     git_credentials: Callable[[Any, str], tuple[str, str] | None] | None = None
     repositories: Callable[[Any], list[dict[str, Any]]] | None = None
     pull_requests: Callable[[Any, str], str] | None = None  # the API address pull requests on a host are opened at
+    document_preview: Callable[[Any, bytes, str], Path] | None = None  # (document, file suffix) -> the PDF
     # The page where the operator lets the login reach more repositories; shown when it cannot reach one.
     access_url: Callable[[Any], str] | None = None
     on_disabled: Callable[[Any], None] | None = None  # stop what is under way; never deletes a saved login
@@ -106,7 +110,18 @@ GITHUB = Integration(
     on_disabled=lambda config: github_auth.connection_for(config).cancel_login() and None,
 )
 
-INTEGRATIONS: list[Integration] = [GITHUB]
+LIBREOFFICE = Integration(
+    id="libreoffice",
+    name="LibreOffice",
+    name_key="integration.libreoffice.name",
+    description_key="integration.libreoffice.description",
+    capabilities=frozenset({"document_preview"}),
+    status=office_preview.status,
+    document_preview=office_preview.convert,
+    on_disabled=office_preview.cancel_install,
+)
+
+INTEGRATIONS: list[Integration] = [GITHUB, LIBREOFFICE]
 
 
 def integration(integration_id: str) -> Integration | None:
@@ -221,6 +236,13 @@ def pull_request_api(config: Any, host: str | None) -> str | None:
     them there; else None."""
     provider = provider_for(config, "pull_requests", host) if host else None
     return provider.pull_requests(config, host) if provider and provider.pull_requests else None
+
+
+def document_preview(config: Any, document: bytes, suffix: str) -> Path | None:
+    """An office document as a PDF file, or None when no switched-on integration can make one now. Takes seconds the
+    first time; raises `office_preview.OfficeError` when the document cannot be converted."""
+    provider = provider_for(config, "document_preview")
+    return provider.document_preview(config, document, suffix) if provider and provider.document_preview else None
 
 
 def repositories(config: Any) -> list[dict[str, Any]]:

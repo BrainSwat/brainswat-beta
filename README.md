@@ -98,6 +98,7 @@ Agents run with your user permissions and are not sandboxed. Read [Security](SEC
 | [Verification](docs/en/guides/verification.md) | Checks, project dependencies, cross-review |
 | [Add another machine](docs/en/guides/add-a-machine.md) | Linux, WSL and Windows |
 | [Connect GitHub](docs/en/guides/connect-github.md) | Create projects from repositories, deliver pull requests |
+| [Look at files](docs/en/guides/preview-files.md) | Open pictures, documents, web pages and Office files in Studio |
 | [Upgrades and backups](docs/en/guides/upgrade-and-backup.md) | Upgrading, backups, background service |
 | [Troubleshooting](docs/en/guides/troubleshooting.md) | Common problems, the diagnostics file |
 | [Feature book](docs/en/reference/features.md) · [Commands and options](docs/en/reference/cli.md) | Full feature list and CLI reference |

@@ -12,7 +12,7 @@ import ma_studio
 from tests.studio.test_theme_tokens import NODE_BIN
 
 JS_DIR = Path(ma_studio.__file__).resolve().parent / "static" / "js"
-FILES = [str(JS_DIR / name) for name in ("i18n.js", "core.js", "inspector-diff.js")]
+FILES = [str(JS_DIR / name) for name in ("i18n.js", "core.js", "file-viewer.js", "inspector-diff.js")]
 CJK = re.compile(r"[一-鿿]")
 FILE = {"path": "a.txt", "status": "M", "additions": 1, "deletions": 0, "patch": "+x\n", "truncated": False}
 

@@ -433,6 +433,9 @@ class NodesMixin:
                         f"Executor '{agent_id}' does not report model '{model_hint}'. Available models: {examples}"
                     )
             self._adopt_registered_executors_in_tx(conn, node_id, skip_agent_id=agent_id, now_iso=now_iso)
+            before = conn.execute(
+                "SELECT config_json FROM node_executor_configs WHERE node_id = ? AND agent_id = ?", (node_id, agent_id),
+            ).fetchone()
             saved = conn.execute(
                 """
                 INSERT INTO node_executor_configs (node_id, agent_id, config_json, enabled, updated_at, account_label)
@@ -450,6 +453,10 @@ class NodesMixin:
             if saved["account_label"]:
                 normalized["account_label"] = saved["account_label"]
             self._mark_node_admin_in_tx(conn, node_id, managed=True)
+            if before and normalized["enabled"] and (
+                self.storage.loads(before["config_json"], {}).get("model_hint") or ""
+            ) != model_hint:
+                self._retry_stopped_brains_in_tx(conn, node_id, agent_id)
             stranded = [] if normalized["enabled"] else self._stranded_task_ids_in_tx(conn, agent_id)
             events.append(
                 self._emit_event(

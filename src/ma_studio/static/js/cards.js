@@ -1017,8 +1017,8 @@ function bindCardEvents() {
       appState.selection = { type: "card", id: entityId };
       const placed = canvas.cards.find((card) => card.entity_id === entityId);
       if (!placed) return;
-      if (isCanvasReadOnly()) {  // a phone looks at the canvas: select, never drag
-        renderCanvas();
+      if (isCanvasLayoutLocked()) {  // a phone opens the card's settings, it never drags
+        openPhoneInspector(entityId);
         return;
       }
       appState.draggingCard = {
@@ -1037,7 +1037,7 @@ function bindCardEvents() {
   document.querySelectorAll(".port").forEach((portEl) => {
     portEl.addEventListener("mousedown", (e) => {
       e.stopPropagation();
-      if (isCanvasReadOnly()) return;  // no new connections on a phone
+      if (isCanvasLayoutLocked()) return;  // no new connections on a phone
       const sourceId = portEl.dataset.portEntity;
       const side = portEl.dataset.portSide;
       const geom = getCardGeometryMap().get(sourceId);
@@ -1063,7 +1063,7 @@ function bindCardEvents() {
 }
 
 function finishConnection(targetId) {
-  if (isCanvasReadOnly()) {
+  if (isCanvasLayoutLocked()) {
     appState.connecting = null;
     return;
   }

@@ -20,7 +20,7 @@ class IntegrationTests(test_github_auth.GitHubCase):
     def test_the_list_shows_each_integrations_real_state_as_it_changes(self) -> None:
         with TestClient(self.app()) as client:
             def github() -> dict:
-                (item,) = client.get("/api/live/integrations").json()["integrations"]
+                item, _ = client.get("/api/live/integrations").json()["integrations"]
                 return item
 
             first = github()
@@ -120,7 +120,7 @@ class IntegrationTests(test_github_auth.GitHubCase):
         self.assertIsNone(pull_request_api(self.data_dir, "127.0.0.1:8080"))
 
     def test_every_integration_declares_only_known_capabilities_and_can_fill_them(self) -> None:
-        self.assertEqual(CAPABILITIES, ("git_credentials", "repositories", "pull_requests"))
+        self.assertEqual(CAPABILITIES, ("git_credentials", "repositories", "pull_requests", "document_preview"))
         self.assertEqual(len({item.id for item in INTEGRATIONS}), len(INTEGRATIONS))
         for item in INTEGRATIONS:
             self.assertLessEqual(item.capabilities, set(CAPABILITIES), item.id)
@@ -128,6 +128,7 @@ class IntegrationTests(test_github_auth.GitHubCase):
             self.assertEqual("git_credentials" in item.capabilities, item.git_credentials is not None, item.id)
             self.assertEqual("repositories" in item.capabilities, item.repositories is not None, item.id)
             self.assertEqual("pull_requests" in item.capabilities, item.pull_requests is not None, item.id)
+            self.assertEqual("document_preview" in item.capabilities, item.document_preview is not None, item.id)
             self.assertIn(item.status(self.data_dir)["state"], STATES)
         with self.assertRaises(ValueError):
             provider_for(self.data_dir, "notifications")

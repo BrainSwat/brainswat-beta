@@ -448,6 +448,7 @@ function navigateToInbox() {
   // Phones have one column: the inbox takes it until its back button or an opened conversation (F51).
   if (typeof isPhoneLayout === "function" && isPhoneLayout()) {
     document.getElementById("run-workspace")?.classList.add("inbox-open");
+    if (typeof syncPhoneHistory === "function") syncPhoneHistory();
   }
   const pane = typeof document !== "undefined" ? document.getElementById("run-inbox-pane") : null;
   if (pane) {
@@ -459,6 +460,7 @@ function navigateToInbox() {
 
 function closeInboxView() {
   if (typeof document !== "undefined") document.getElementById("run-workspace")?.classList.remove("inbox-open");
+  if (typeof syncPhoneHistory === "function") syncPhoneHistory();
 }
 
 function renderInboxPane() {

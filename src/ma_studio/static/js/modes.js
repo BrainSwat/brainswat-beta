@@ -60,6 +60,7 @@ function applyStudioModeDom(mode) {
 
 function setStudioMode(mode, { updateHash = true, replaceHash = false, render = true } = {}) {
   const next = normalizeStudioMode(mode);
+  if (typeof closePhoneInspector === "function") closePhoneInspector();
   if (typeof appState !== "undefined") {
     appState.studioMode = next;
     if (appState.runMode) appState.runMode.moreMenuOpen = false;

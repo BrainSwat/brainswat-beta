@@ -11,12 +11,14 @@ state (the Brain's turn, the open run, and the tasks running or waiting for the 
 
 from __future__ import annotations
 
+import json
+import re
 import uuid
 from sqlite3 import Connection
 from typing import Any
 
 from ma_core.config import utc_now_iso
-from ma_core.messages import stored
+from ma_core.messages import stored, text as message_text
 from ma_core.schemas import validate_payload
 
 from ma_broker.scheduling.explore import is_explore
@@ -69,6 +71,22 @@ def _derived_state(run_statuses: list[str]) -> str:
     if any(status in OPEN_RUN_STATUSES for status in run_statuses):
         return "active"
     return "done" if run_statuses else "chat"
+
+
+_LIMIT_USED_UP = re.compile(r"hit your .{0,40}limit|usage limit|rate.?limit|quota|RESOURCE_EXHAUSTED|credit balance", re.I)
+
+
+def _stopped_reason(brain: dict[str, Any]) -> dict[str, Any] | None:
+    """Why a Brain whose breaker is open stopped: the CLI's own words of the last failure, and whether they name a
+    used-up limit. None while it is not stopped."""
+    if not brain["managed"] or brain["driver_state"] != "CIRCUIT_OPEN":
+        return None
+    try:
+        last = json.loads(brain["driver_detail_i18n"])["params"]["detail"]
+    except (TypeError, ValueError, KeyError):
+        last = brain["driver_detail"] or ""
+    reason = re.sub(r"^\w+ exited with code -?\d+: ", "", message_text(last))
+    return {"reason": reason, "limit": bool(_LIMIT_USED_UP.search(reason))}
 
 
 class ConversationsMixin:
@@ -935,6 +953,7 @@ class ConversationsMixin:
             "brain": {
                 "brain_id": brain["brain_id"], "managed": bool(brain["managed"]), "driver_state": brain["driver_state"],
                 "driver_detail": stored(brain["driver_detail"], brain["driver_detail_i18n"]), "turn_here": turn_here,
+                "stopped": _stopped_reason(brain),
                 # F55: that turn's latest steps as its Worker reports them (none from a Worker older than F55).
                 "steps": self.storage.loads(brain["turn_steps_json"], None) if turn_here else None,
             } if brain else None,
