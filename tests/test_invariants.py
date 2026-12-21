@@ -3987,9 +3987,11 @@ class RunClosingCheckTests(InvariantTestCase):
         """(7) Without a result the run still ends; landing re-runs the full verification anyway."""
         started = time.time()
         self.merge("t1")
+        merged = time.time()
         (check,) = self.checks()
-        # Grace 300 + the landing command's 1500.
-        self.assertAlmostEqual(check["deadline_ts"] - started, 1800, delta=5)
+        # Grace 300 + the landing command's 1500, counted from some moment of the merge, however long that took.
+        self.assertGreaterEqual(check["deadline_ts"], started + 1800 - 1)
+        self.assertLessEqual(check["deadline_ts"], merged + 1800 + 1)
         self.sched.reap_run_checks(now_ts=check["deadline_ts"] - 1)
         self.assertEqual(self.run_status(), "VERIFYING")
         self.sched.reap_run_checks(now_ts=check["deadline_ts"] + 1)
