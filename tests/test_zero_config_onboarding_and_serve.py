@@ -751,46 +751,24 @@ class UnifiedServeZeroConfigOnboardingTests(unittest.TestCase):
                 self.assertNotIn("--trust", built_cmd)  # persists trust in ~/.codex/config.toml; see codex_adapter
                 self.assertIn("--add-dir", built_cmd)
 
-                # 9. U5: executors get the topology with every task; a Brain's block is written by its node
+                # 9. U5: executors get the topology with every task, a Brain with its session
                 canvas_id = _http_json(f"{base_url}/api/state")["canvases"][0]["id"]
                 previews = {
                     p["agent_id"]: p
                     for p in _http_json(f"{base_url}/api/prompts/preview", method="POST", payload={"canvas_id": canvas_id})["previews"]
                 }
                 self.assertEqual(previews["worker-codex"]["delivery"]["kind"], "task_worktree")
-                self.assertEqual(previews["brain-agy"]["delivery"]["filename"], "GEMINI.md")
-                not_sent = _http_json(
-                    f"{base_url}/api/prompts/sync", method="POST", payload={"canvas_id": canvas_id, "agent_ids": ["brain-agy"]},
-                )
-                self.assertEqual(not_sent["results"][0]["outcome"], "NOT_SENT")
-                self.assertEqual(not_sent["results"][0]["reason"], "Brain working directory not set")
-
-                brain_dir = root / "brain-home"
-                brain_dir.mkdir()
-                with_dir = _http_json(f"{base_url}/api/state")
-                next(a for a in with_dir["inventory"]["agents"] if a["id"] == "brain-agy")["brain_dir"] = str(brain_dir)
-                _http_json(f"{base_url}/api/state", method="PUT", payload=with_dir)
-                sent = _http_json(
-                    f"{base_url}/api/prompts/sync", method="POST", payload={"canvas_id": canvas_id, "agent_ids": ["brain-agy"]},
-                )["results"][0]
-                self.assertEqual((sent["outcome"], sent["node_id"]), ("SENT", "wsl-box"))
-                diag = _http_json(f"{base_url}/api/live/diagnostics/{sent['diag_id']}")
-                self.assertEqual(diag["kind"], "write_instructions")
-                self.assertEqual(diag["payload"]["directory"], str(brain_dir))
-                self.assertEqual(diag["payload"]["filename"], "GEMINI.md")
-                self.assertIn("BRAIN_CUSTOM_RULE", diag["payload"]["markdown"])
-                recorded = next(a for a in _http_json(f"{base_url}/api/state")["inventory"]["agents"] if a["id"] == "brain-agy")
-                self.assertEqual(recorded["sync_state"]["last_sent"]["diag_id"], sent["diag_id"])
-                self.assertFalse(
-                    _http_json(f"{base_url}/api/prompts/preview", method="POST",
-                               payload={"canvas_id": canvas_id, "agent_ids": ["brain-agy"]})["previews"][0]["has_changes"]
-                )
-                # Callers cannot pick the directory or file themselves through the generic diagnostics route.
+                self.assertEqual(previews["brain-agy"]["delivery"]["kind"], "brain_session")
+                self.assertIn("BRAIN_CUSTOM_RULE", previews["brain-agy"]["compiled_markdown"])
+                self.assertIsNone(previews["brain-agy"]["old_file"])
+                nothing = _http_json(f"{base_url}/api/prompts/cleanup", method="POST", payload={})
+                self.assertEqual(nothing["results"], [], "no file is recorded, so none is removed")
+                # Callers cannot pick the file themselves through the generic diagnostics route.
                 with self.assertRaises(HTTPError) as blocked:
                     _http_json(
                         f"{base_url}/api/live/nodes/wsl-box/diagnostics",
                         method="POST",
-                        payload={"kind": "write_instructions", "payload": {"directory": "/", "filename": "AGENTS.md", "markdown": "x"}},
+                        payload={"kind": "remove_instructions", "payload": {"path": "/etc/AGENTS.md"}},
                     )
                 self.assertEqual(blocked.exception.code, 400)
 

@@ -48,7 +48,7 @@ def _iso(ts: float) -> str:
     return datetime.fromtimestamp(ts, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
-def _read_only(spec: dict[str, Any]) -> bool:
+def read_only_spec(spec: dict[str, Any]) -> bool:
     return spec.get("sandbox_mode") == "read-only" or spec.get("task_type") in READ_ONLY_TASK_TYPES
 
 
@@ -164,7 +164,7 @@ class BranchCleanupMixin:
                 # An exploration merges nothing, so there is nothing to find on the integration branch.
                 row["writes"] = (
                     row["status"] == "ACCEPTED" and not row["explore"]
-                    and not _read_only(self.storage.loads(row["spec_json"], {}))
+                    and not read_only_spec(self.storage.loads(row["spec_json"], {}))
                 )
                 candidates.append(row)
         if not candidates:

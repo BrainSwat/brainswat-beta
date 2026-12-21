@@ -193,6 +193,13 @@ class ProjectsMixin:
             project_id, "cross_review", {"paths": cleaned} if cleaned else None, clear=not cleaned,
         )
 
+    def set_run_duration_limit(self, project_id: str, seconds: int) -> dict[str, Any]:
+        """How long a run of this project may take before it pauses (invariant 7). Applies to open runs at once."""
+        result = self._set_project_config_field(
+            project_id, "guardrails", {"max_run_duration_sec": int(seconds)}, clear=False,
+        )
+        return {"project_id": project_id, "max_run_duration_sec": result["guardrails"]["max_run_duration_sec"]}
+
     def _set_project_config_field(
         self, project_id: str, field: str, value: Any, *, clear: bool,
     ) -> dict[str, Any]:
@@ -206,6 +213,8 @@ class ProjectsMixin:
                 # The settings form never receives the reference. Preserve it on unrelated edits.
                 if ref := cfg.get(field, {}).get("token_ref"):
                     value = {**value, "token_ref": ref}
+            if field == "guardrails":
+                value = {**cfg.get(field, {}), **value}
             if value is not None or not clear:
                 cfg[field] = value
             validate_payload("project.schema.json", cfg)

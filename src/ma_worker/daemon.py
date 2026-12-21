@@ -144,6 +144,23 @@ TEMPLATES_DIR = Path(__file__).resolve().parent / "templates"
 # The executor guide each product gets in front of every task; other executors get the Codex one (F40).
 ROLE_GUIDE_BY_EXECUTOR = {"agy": "AGY-WORKER-SKILL.md", "claude_code": "CLAUDE.md", "codex": "AGENTS.md"}
 READ_ONLY_TASK_TYPES = frozenset({"REVIEW", "VERIFY", "RESEARCH"})
+MAX_REPORT_DETAILS = 20_000
+
+
+def _report_details(summary_file: Path, summary: str) -> str:
+    """A read-only task's full report: its result is text, which the summary's limit cuts off. Empty when the
+    executor wrote none and its summary fits."""
+    try:
+        raw = json.loads(summary_file.read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError):
+        return ""
+    if not isinstance(raw, dict):
+        return ""
+    for text in (raw.get("details"), raw.get("summary")):
+        if isinstance(text, str) and text.strip() and text.strip() != summary.strip():
+            return text.strip()[:MAX_REPORT_DETAILS]
+    return ""
+
 
 # B79: summary prefix of the report a Worker sends when processing a claim raised. The Broker parses the
 # bracketed signature (`ma_broker.scheduling.recovery.worker_exception_signature`) to stop re-dispatching a task
@@ -371,6 +388,7 @@ class WorkerDaemon(WorkerDiagnostics):
         self._last_executor_config_hash: str | None = None
         self._last_env_policy_hash: str | None = None
         self._last_env_mcp_sig: str | None = None
+        self._env_mcp_registered: set[str] = set()  # B62: the CLIs whose global `ma-env` registration succeeded
         self._last_register_ts: float = 0.0
         # Digest of the verification_programs snapshot the Broker last received in full (B82). Until it changes,
         # heartbeats carry only the digest; None (process start, or the Broker asked) sends the full list.
@@ -763,6 +781,7 @@ class WorkerDaemon(WorkerDiagnostics):
             "verify_merge": self._diag_verify_merge,
             "cleanup_worktree": self._diag_cleanup_worktree,
             "write_instructions": self._diag_write_instructions,
+            "remove_instructions": self._diag_remove_instructions,
             "install_cli": self._diag_cli_install,
             "update_cli": self._diag_cli_install,
             "upgrade_worker": self._diag_upgrade_worker,
@@ -1079,6 +1098,7 @@ class WorkerDaemon(WorkerDiagnostics):
         output_summary_path: Path,
         topology_block: str | None = None,
         language_note: str = "",
+        env_tools: bool = True,
     ) -> Path:
         role_guide = executor_role_guide(executor_type, task_spec.get("task_type"))
 
@@ -1149,20 +1169,29 @@ class WorkerDaemon(WorkerDiagnostics):
             try:
                 ep = json.loads(self.env_policy_path.read_text(encoding="utf-8"))
                 my_envs = (ep.get("agent_envs") or {}).get(task_spec.get("target_agent"), [])
-                if my_envs:
-                    lines.extend(
-                        [
-                            "",
-                            "## Authorized Remote Environments (`ma-env` MCP)",
-                            "You have the Worker-local `ma-env` MCP server configured (`list_authorized_envs`, `probe_env`, `exec_on_env`).",
-                            "Use `ma-env` MCP tools to inspect/execute on these connected Env nodes directly from this Worker's network (works even inside a network-restricted command sandbox):",
-                            *[
-                                f"- `{e.get('id')}` (**{e.get('name')}**, `{e.get('env_type')}`, host=`{e.get('host') or 'local'}`, permission=`{e.get('permission')}`)"
-                                for e in my_envs
-                            ],
-                            "For performance measurements (benchmarks, timings), call `exec_on_env` with `exclusive=true` so nothing else runs on that Env meanwhile.",
-                        ]
-                    )
+                names = [
+                    f"- `{e.get('id')}` (**{e.get('name')}**, `{e.get('env_type')}`, host=`{e.get('host') or 'local'}`, permission=`{e.get('permission')}`)"
+                    for e in my_envs
+                ]
+                if my_envs and not env_tools:
+                    lines.extend([
+                        "",
+                        "## Authorized Remote Environments (tools not connected)",
+                        "These Env nodes are authorized for you, but the `ma-env` tools that reach them are not connected in "
+                        "this run. Do not try to reach the machines another way. If the task needs them, say in `blockers` "
+                        "that the `ma-env` tools were not connected:",
+                        *names,
+                    ])
+                elif my_envs:
+                    lines.extend([
+                        "",
+                        "## Authorized Remote Environments (`ma-env` MCP)",
+                        "These Env nodes are authorized for you through the `ma-env` MCP tools (`list_authorized_envs`, "
+                        "`probe_env`, `exec_on_env`), which run from this Worker's network, also inside a "
+                        "network-restricted command sandbox:",
+                        *names,
+                        "For performance measurements (benchmarks, timings), call `exec_on_env` with `exclusive=true` so nothing else runs on that Env meanwhile.",
+                    ])
                     if any(e.get("permission") == "exec" and e.get("work_dir") for e in my_envs):
                         lines.append(
                             "Move files with `upload_to_env`, `sync_dir_to_env` and `download_from_env` (under the Env's work "
@@ -1514,6 +1543,7 @@ class WorkerDaemon(WorkerDiagnostics):
             output_summary_path=output_summary_path,
             topology_block=topology,
             language_note=language_note,
+            env_tools=self._env_tools_attached(adapter, spec["sandbox_mode"]),
         )
 
         limits = spec.get("execution_limits", {})
@@ -1555,6 +1585,7 @@ class WorkerDaemon(WorkerDiagnostics):
             env_lock_context=env_lock_context,
             project_env=project.env.env() if project is not None else {},
             project_python=(project.env.python() or "") if project is not None else "",
+            reasoning_effort=str((claim_item.get("model_choice") or {}).get("reasoning_effort") or ""),
         )
         if worktree.merge_commit:
             merge_feedback = []
@@ -1841,6 +1872,9 @@ class WorkerDaemon(WorkerDiagnostics):
             "blockers": normalize_report_blockers(worker_blockers + summary_obj.blockers),
             "artifacts": uploaded_artifacts,
         }
+        if claim_item.get("report_details") and spec.get("task_type") in READ_ONLY_TASK_TYPES:
+            if details := _report_details(art_dir / "executor-summary.json", report["summary"]):
+                report["details"] = details
         if "scope" in spec:
             report["scope_check"] = self.workspace.scope_check(spec["scope"]["paths"], hygiene)
         if final_status == "FAILED_ENVIRONMENT":
@@ -1901,7 +1935,10 @@ class WorkerDaemon(WorkerDiagnostics):
             return None
         if ref.get("retry_not_before"):
             return str(ref["retry_not_before"])
-        # The provider named no time: fall back to the account probe's exhausted windows.
+        return self._exhausted_window_reset(adapter)
+
+    def _exhausted_window_reset(self, adapter: ExecutorAdapter) -> str | None:
+        """When the provider named no time: the earliest reset of the account probe's exhausted windows."""
         account = self._accounts.get(adapter) or {}
         resets = [
             str(window["resets_at"])

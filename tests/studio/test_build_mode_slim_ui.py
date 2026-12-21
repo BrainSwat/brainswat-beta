@@ -224,12 +224,13 @@ return { nodeHtml, edgeHtml, disconnectedNodeHtml: document.getElementById("node
 appState.data = {
   active_canvas_id: "c1",
   _computed: { active_canvas_compiled: { b1: { prompt_hash: "hash-new" } } },
-  inventory: { agents: [{ id: "b1", kind: "agent", name: "Brain 1", role: "brain", sync_state: { last_sent: { prompt_hash: "hash-new" } } }], projects: [], envs: [] },
+  inventory: { agents: [{ id: "b1", kind: "agent", name: "Brain 1", role: "brain", sync_state: {} }], projects: [], envs: [] },
   canvases: [{ id: "c1", name: "主工作画布", description: "描述", cards: [{ entity_id: "b1", kind: "agent", x: 0, y: 0 }], edges: [] }],
 };
 renderBuildToolbar();
 const syncedHidden = document.getElementById("sync-prompt-banner").classList.contains("hidden");
-appState.data.inventory.agents[0].sync_state.last_sent.prompt_hash = "hash-old";
+// A version before session delivery wrote this Brain's block into a file and recorded where.
+appState.data.inventory.agents[0].sync_state.last_sent = { prompt_hash: "hash-old", path: "/srv/brain/CLAUDE.local.md" };
 appState.canvasDropdownOpen = true;
 renderBuildToolbar();
 const staleHidden = document.getElementById("sync-prompt-banner").classList.contains("hidden");
@@ -241,7 +242,7 @@ return { syncedHidden, staleHidden, staleText, dropdownHtml, settingsHtml: docum
         )
         self.assertTrue(res["syncedHidden"])
         self.assertFalse(res["staleHidden"])
-        self.assertEqual(res["staleText"], "1 个 Agent 的说明文件待更新")
+        self.assertEqual(res["staleText"], "1 个旧的说明文件可以清除")
         # F61 ⑦: canvases are chosen in the top bar; this menu holds the canvas actions only.
         self.assertNotIn("data-canvas-id", res["dropdownHtml"])
         for tok in ('id="btn-tab-infra"', 'id="btn-new-canvas"', 'id="btn-canvas-settings"', "画布设置"):

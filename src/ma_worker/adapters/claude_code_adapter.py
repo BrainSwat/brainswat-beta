@@ -381,8 +381,8 @@ class ClaudeCodeCliAdapter(ExecutorAdapter):
         ]
         if self.model_hint:
             cmd.extend(["--model", self.model_hint])
-        if self.reasoning_effort:
-            cmd.extend(["--effort", self.reasoning_effort])
+        if effort := self.effort_for(invocation):
+            cmd.extend(["--effort", effort])
         if invocation.resume_session_id:
             cmd.extend(["--resume", invocation.resume_session_id])
         if invocation.sandbox_mode == "read-only":
@@ -614,7 +614,7 @@ class ClaudeCodeCliAdapter(ExecutorAdapter):
         state = handle.backend_ref
         metadata = {
             "session_id": state["session_id"], "model": state.get("model", ""),
-            "reasoning_effort": self.reasoning_effort,
+            "reasoning_effort": self.effort_for(handle.invocation),
         }
         if handle.cancelled:
             return ExecutorOutputSummary(executor_status="CANCELLED", summary="Cancelled", **metadata)

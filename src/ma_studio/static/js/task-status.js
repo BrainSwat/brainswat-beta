@@ -106,7 +106,7 @@ function taskStatusLine(task, ctx = {}) {
     const mc = ctx?.mergeCheck || tk.merge_check || null;
     const nodeId = typeof mc?.node_id === "string" && mc.node_id.trim() ? mc.node_id.trim() : "";
     const mins = _elapsedMins(mc?.started_at, nowMs);
-    const meta = [nodeId, mins !== null ? t("ts.elapsedMins", { mins }) : ""].filter(Boolean);
+    const meta = [nodeId, mins === null ? "" : t(mins ? "ts.elapsedMins" : "ts.elapsedUnderMin", { mins })].filter(Boolean);
     return { phase: t("ts.phase.merge"), text: meta.length ? t("ts.mergeVerifyingMeta", { meta: meta.join(commaSep) }) : t("ts.mergeVerifying"), tone: "neutral" };
   }
   if (rawStatus === "ACCEPTED") {
@@ -276,10 +276,17 @@ function translateTaskEventsToTimeline(events, ctx = {}) {
       else if (summary.startsWith("Local fast-fix")) text = t("timeline.fastFix");
       else if (summary.startsWith("Pushing branch")) text = t("timeline.pushingBranch");
       else continue;
-    } else if (et === "task.submitted") { text = t("timeline.submitted"); tone = "signal"; }
+    } else if (et === "task.submitted") {
+      // B162: checks passed, but files outside the task's scope came with it.
+      const outside = scopeOutsideText(p.digest?.scope_outside_count, p.digest?.scope_outside_files);
+      text = outside ? t("timeline.submittedOutside", { outside }) : t("timeline.submitted");
+      tone = "signal";
+    }
     else if (et === "task.needs_decision") { text = summary ? t("timeline.needsDecisionWithSummary", { summary }) : t("timeline.needsDecision"); tone = "signal"; }
     else if (et === "task.escalated") { text = summary ? t("timeline.escalatedWithSummary", { summary }) : t("timeline.escalated"); tone = "signal"; }
     else if (et === "task.failed_retryable") { text = att ? t("timeline.failedRetryableAttempt", { n: att }) : t("timeline.failedRetryable"); tone = "danger"; }
+    else if (et === "task.quota_rerouted") { text = t("timeline.quotaRerouted", { from: p.from_agent || "?", to: p.target_agent || "?" }); }
+    else if (et === "task.quota_stuck") { text = t("timeline.quotaStuck", { from: p.agent_id || "?", to: p.suggested_agent || "?" }); tone = "signal"; }
     else if (et === "task.environment_retry") { text = t("timeline.envRetry"); tone = "danger"; }
     else if (et === "task.failed_exhausted") { text = t("timeline.failedExhausted"); tone = "danger"; }
     else if (et === "task.merge_verifying") text = t("timeline.mergeVerifying");

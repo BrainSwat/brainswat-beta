@@ -41,7 +41,7 @@
 | 中文 | 英文 | 代码名 | 定义 |
 | --- | --- | --- | --- |
 | 画布 | Canvas | `canvases` | 一张拓扑图，也是一套完整的配置：项目、团队、环境和它们之间的连线；可以复制（顺手把项目卡片换成另一个项目）和删除 |
-| 生效画布 | Governing canvas | `project_canvas`（项目 ID → 画布 ID） | 一个项目同一时刻只由一张画布管：权限、Brain 的项目范围和说明文件都只按这张画布编译，其他画布上对该项目的连线不产生权限。项目只在一张画布上时就是它；复制画布后原来那张继续生效；生效画布被删除或不再包含该项目时，只剩一张就自动改为它，否则撤销权限，等操作员选择。与 `active_canvas_id`（Studio 正在显示的画布，由顶栏的「画布」选择器决定）无关：在非生效画布上，Studio 写明项目现在由哪张画布管，并给出「改用这张画布」；对话和批次记录创建时的画布，运行模式只列出所选画布的对话，对话所在画布不是生效画布时只读 |
+| 生效画布 | Governing canvas | `project_canvas`（项目 ID → 画布 ID） | 一个项目同一时刻只由一张画布管：权限、Brain 的项目范围和说明都只按这张画布编译，其他画布上对该项目的连线不产生权限。项目只在一张画布上时就是它；复制画布后原来那张继续生效；生效画布被删除或不再包含该项目时，只剩一张就自动改为它，否则撤销权限，等操作员选择。与 `active_canvas_id`（Studio 正在显示的画布，由顶栏的「画布」选择器决定）无关：在非生效画布上，Studio 写明项目现在由哪张画布管，并给出「改用这张画布」；对话和批次记录创建时的画布，运行模式只列出所选画布的对话，对话所在画布不是生效画布时只读 |
 | 卡片 | Card | `cards`、`entity_id` | 画布上的元素，分 Agent 卡片、项目卡片、环境卡片；每张卡片对应 Broker 中真实存在的实体 |
 | 连线 / 权限 | Edge / Permission | `edges`、`permission` | `delegate`、`worktree-rw`、`read-only`、`exec` 等。项目卡片和环境卡片之间不连线；`hosted-on` 只剩 Agent—环境（等同 `inspect-only`）和环境—环境两种用法 |
 | 拓扑策略 | Topology policy | `topology_policies` | 画布编译后下发给 Broker 的策略，派发与领取时都检查 |
@@ -76,6 +76,7 @@
 | 报告 | Task report | TaskReport | 尝试结束后上报：摘要、SHA、产物路径 |
 | 审查 / 合并 | Review / Accept & merge | `accept_and_merge_task` | Brain 或操作员接受后合入集成分支 |
 | 收尾验收 | Closing check | `VERIFYING`、`run_checks` | 批次任务都结束后，在集成分支上跑一次项目的合入前验收命令；没通过就在同一批里接着修 |
+| 探索任务 | Exploration | `explore`、`base_from_task` | 照常执行和验收、接受后不合入的任务，用来同时试几种做法；选定的那个由后续任务从它的提交继续，再一起合入 |
 
 ### 2.6 控制与观测
 
@@ -85,7 +86,12 @@
 | 上限 | Guardrails | `guardrails` | 重试次数、超时、连续失败、每批次总尝试数 |
 | 熔断 | Circuit breaker | `PAUSED_CIRCUIT_OPEN` | 触到上限即暂停批次 |
 | 幂等键 | Idempotency key | `idempotency_keys` | `task_id + attempt_no + key` |
-| 里程碑报告 | Milestone report | `write_milestone_report` | 写进仓库的阶段总结 |
+| 里程碑报告 | Milestone report | `write_milestone_report`、`milestone_reports` | Brain 在批次结束时写的总结，存在 Broker 里，显示在对话和批次上，不写进仓库 |
+| 记忆 | Memory | `memory_notes` | 跨会话保留的短笔记，分两层，Brain 每次取项目快照都读到；执行者不读 |
+| 偏好 | Preference | `scope = 'service'` | 记忆的服务级一层：操作员希望 Brain 怎么干活，对所有项目生效，只有操作员能写 |
+| 项目笔记 | Project note | `scope = 'project'` | 记忆的项目级一层：一个项目的规则和教训，操作员和该项目的 Brain 都能写 |
+| 定时规则 | Timer rule | `timer_rules` | 操作员给项目写的一条规则：到点自动新开对话和批次，把写好的目标交给 Brain；只有操作员能建和改 |
+| 环境锁 | Env lock | `env_locks` | 每个环境一把读写锁：命令默认共用，要求独占的命令等别的都结束才开始；随任务租约收回 |
 
 ## 3. 层级与关联
 

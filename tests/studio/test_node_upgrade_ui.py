@@ -15,7 +15,7 @@ from ma_core import release
 from tests.studio.test_theme_tokens import NODE_BIN
 
 JS_DIR = Path(ma_studio.__file__).resolve().parent / "static" / "js"
-FILES = [str(JS_DIR / name) for name in ("i18n.js", "core.js", "node-hub.js")]
+FILES = [str(JS_DIR / name) for name in ("i18n.js", "core.js", "node-hub.js", "task-status.js", "chat.js")]
 UPGRADE_KEYS = (
     "nh.upgrade.button", "nh.upgrade.inProgress", "nh.upgrade.passed", "nh.upgrade.failed", "nh.upgrade.confirm",
     "nh.upgrade.requestedToast", "nh.upgrade.refusedToast", "nh.upgrade.authRequired",
@@ -96,6 +96,11 @@ class NodeUpgradeCardTests(unittest.TestCase):
     builtIn: { ...base, is_embedded: true, upgrade_available: false },
     running: { ...base, upgrade_available: false, upgrade_unavailable_reason: "Worker upgrade is in progress",
       latest_upgrade: { state: "in_progress", to_version: "0.4.1", to_build: "1111222233334444", finished_at: null } },
+    waiting: { ...base, upgrade_available: false,
+      latest_upgrade: { state: "in_progress", waiting_idle: true, to_version: "0.4.1", to_build: "1111222233334444", finished_at: null } },
+    neverStarted: { ...base, upgrade_available: true,
+      latest_upgrade: { state: "failed", to_version: "0.4.1", to_build: "1111222233334444",
+        finished_at: "2026-12-12T09:30:00Z", detail: "Worker stayed busy for 10 min; the upgrade did not start" } },
     passed: { ...base, version_status: "current", upgrade_available: false,
       latest_upgrade: { state: "passed", to_version: "0.4.1", to_build: "1111222233334444", finished_at: "2026-12-12T09:00:00Z" } },
     passedLongAgo: { ...base, version_status: "current", upgrade_available: false,
@@ -129,6 +134,8 @@ class NodeUpgradeCardTests(unittest.TestCase):
 
         self.assertIn("升级中：正在升级到 0.4.1 · 111122223333", zh["running"])
         self.assertNotIn("data-upgrade-node", zh["running"])
+        self.assertIn("等这台机器做完手上的任务", zh["waiting"])  # B131 ①
+        self.assertIn("等了 10 分钟任务还没做完", zh["neverStarted"])
         self.assertIn("已升级到 0.4.1 · 111122223333", zh["passed"])
         self.assertIn("var(--ok-bg)", zh["passed"])
         self.assertNotIn("data-upgrade-node", zh["passed"])
@@ -191,6 +198,38 @@ class NodeUpgradeCardTests(unittest.TestCase):
         self.assertIn("没有登录", toasts[2][0])
         self.assertEqual(toasts[3][1], "info")
         self.assertIsNone(CJK.search(toasts[3][0]))
+
+
+@unittest.skipUnless(NODE_BIN, "node binary required to execute Studio frontend scripts")
+class PlainStatusTextTests(unittest.TestCase):
+    def test_pairing_command_hides_its_token_until_asked(self) -> None:
+        res = _run_node("""
+  const pr = { pairing_token: "s3cret", commands: { bash: "bswat-worker join --token s3cret --url http://b" } };
+  const hidden = pairingCommandHtml(pr, "bash");
+  appState.nodeHub.pairingRevealed = true;
+  return { hidden, shown: pairingCommandHtml(pr, "bash") };
+""")
+        self.assertNotIn("s3cret", res["hidden"])
+        self.assertIn("--url http://b", res["hidden"])
+        self.assertIn("--token s3cret", res["shown"])
+
+    def test_skipped_check_quota_moves_and_short_waits_are_said_in_words(self) -> None:
+        res = _run_node("""
+  setLang("zh", { persist: false });
+  return {
+    end: chatRunEndText({ kind: "run_completed", counts: { accepted: 1 }, check_skipped: true }),
+    merging: taskStatusLine({ status: "MERGE_VERIFYING", merge_check: { started_at: 1000 } }, { now: 31000 }).text,
+    moved: translateTaskEventsToTimeline([
+      { event_type: "task.quota_rerouted", payload: { from_agent: "a1", target_agent: "a2" } },
+      { event_type: "task.quota_stuck", payload: { agent_id: "a1", suggested_agent: "a3" } },
+    ]).map((item) => item.text),
+  };
+""")
+        self.assertIn("没有跑收尾检查", res["end"])
+        self.assertIn("不到 1 分钟", res["merging"])
+        self.assertEqual(res["moved"], [
+            "a1 的额度用完了，改由 a2 来做", "a1 的额度用完了，任务在等重置；已建议 Brain 改派给 a3",
+        ])
 
 
 if __name__ == "__main__":

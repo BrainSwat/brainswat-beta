@@ -23,7 +23,7 @@ STATIC_DIR = STUDIO_DIR / "static"
 from ma_studio.compiler import GATEWAY_HINT_KEY, compile_agent_prompt  # noqa: E402
 from ma_studio.models import StudioStore, canvases_by_project, resolve_project_canvases  # noqa: E402
 from ma_studio.policy_compiler import canvas_project_cards, compile_project_policies  # noqa: E402
-from ma_studio.sync_engine import is_brain_agent  # noqa: E402
+from ma_studio.sync_engine import compile_brain_instructions, is_brain_agent  # noqa: E402
 
 
 def _brain_gateway_url(config: BrokerConfig) -> str | None:
@@ -45,14 +45,18 @@ def _brain_repo_hints(state: dict[str, Any], config: BrokerConfig) -> dict[str, 
     return hints
 
 
-def _record_brain_instructions(store: StudioStore, sent: dict[str, dict[str, Any]]) -> None:
-    def record(state: dict[str, Any]) -> None:
-        for agent in state.get("inventory", {}).get("agents", []):
-            if agent.get("id") in sent:
-                agent.setdefault("sync_state", {})["last_sent"] = sent[agent["id"]]
-
-    if sent:
-        store.mutate(record)
+def _publish_brain_instructions(state: dict[str, Any], sched: BrokerScheduler) -> None:
+    """Give the Broker each Agent's current Brain instructions (None: a Brain on no canvas), which it hands to that
+    Brain's sessions. An Agent whose canvas does not compile keeps what the Broker has, like its policies."""
+    hints = _brain_repo_hints(state, sched.config)
+    compiled: dict[str, dict[str, str] | None] = {}
+    for agent in state.get("inventory", {}).get("agents", []):
+        try:
+            found = compile_brain_instructions(state, agent["id"], brain_repo_hint=hints)
+        except (ValueError, KeyError, TypeError, AttributeError):
+            continue
+        compiled[agent["id"]] = {"markdown": found.markdown, "prompt_hash": found.prompt_hash} if found else None
+    sched.set_brain_instructions(compiled)
 
 
 def _agents_on_other_canvases(state: dict[str, Any], project_id: str, governing_canvas_id: str) -> set[str]:
@@ -125,6 +129,8 @@ def _publish_canvas_policies(
     project (F61 ⑥); `create_unified_app` publishes at start, before anything new is created.
     """
     sched.backfill_canvas_ids(resolve_project_canvases(state))
+    # Every publish: a Brain's instructions depend on all its canvases, not on the one project published here.
+    _publish_brain_instructions(state, sched)
     policies = _governing_policies(state, sched)
     if policies is None:
         return None

@@ -53,6 +53,39 @@ def _parse_utc_ts(value: str | None) -> float | None:
         return None
     return parsed.timestamp() if parsed.tzinfo else None
 
+def retry_start(
+    spec: dict[str, Any], retry: dict[str, Any] | None, base_commit: str | None, *, on_integration: bool = False,
+) -> dict[str, Any]:
+    """B163: where a re-queued task's next attempt starts, as planned when it was queued.
+
+    `session`: `continue` (the executor's earlier session, when the same executor on the same machine takes it) or
+    `new`. `code`: `branch` (the earlier attempt's pushed branch, with its head and how many files it changed),
+    `worktree` (unpushed work left on that machine), `merge` (the earlier branch merged onto the new base),
+    `base` (a clean worktree at the task's base commit) or `integration` (a clean worktree at the integration head
+    of the moment it is claimed: a redo after a merge conflict, `on_integration`).
+    """
+    retry = retry or {}
+    ctx = spec.get("context_pack") or {}
+    session = "continue" if ctx.get("resume_session_id") else "new"
+    merge = retry.get("merge_base_update")
+    if merge:
+        return {"session": session, "code": "merge", "branch": merge.get("from_branch")}
+    branch = ctx.get("resume_from_branch")
+    if branch:
+        start: dict[str, Any] = {"session": session, "code": "branch", "branch": branch}
+        if (retry.get("previous_attempt") or {}).get("branch") == branch:
+            if retry.get("previous_head"):
+                start["commit"] = str(retry["previous_head"])[:12]
+            if isinstance(retry.get("previous_files"), int):
+                start["files"] = retry["previous_files"]
+        return start
+    if retry.get("reuse_worktree"):
+        return {"session": session, "code": "worktree"}
+    if on_integration:
+        return {"session": session, "code": "integration"}
+    return {"session": session, "code": "base", **({"commit": str(base_commit)[:12]} if base_commit else {})}
+
+
 class RecoveryMixin:
     @staticmethod
     def _attempt_is_unclaimed_in_tx(conn: Connection, task: Row) -> bool:
@@ -75,7 +108,7 @@ class RecoveryMixin:
     def _retry_context_in_tx(
         self, conn: Connection, task: Row, *, feedback: str = "", fresh: bool = False,
         resume_from_attempt: int | None = None, failure_status: str | None = None,
-        merge_conflict: bool = False,
+        merge_conflict: bool = False, from_base: bool = False,
     ) -> dict[str, Any]:
         previous = conn.execute(
             """
@@ -105,6 +138,12 @@ class RecoveryMixin:
 
         git = report.get("git", {})
         branch = previous["worktree_branch"]
+        # B163: the task was sent back to its base at attempt `restart` (a redo from the base, or a fresh reject).
+        # Attempts before it are given up: nothing continues their branch or session unless one is named.
+        restart = int((task["restart_attempt"] if "restart_attempt" in task.keys() else None) or 0)
+        if resume_from_attempt is None and previous["attempt_no"] < restart:
+            from_base = True
+        fresh = fresh or from_base
         # B107 ③: a cleaned-up branch is gone from the bare repository; start from the base instead.
         branch_gone = bool(previous["branch_deleted_at"])
         if branch_gone:
@@ -116,20 +155,21 @@ class RecoveryMixin:
         # Without its branch the old session's work is gone too: resend the full task instead of resuming it.
         resumable = not fresh and not branch_gone and report.get("agent_id") == previous["agent_id"]
         session_id = report.get("session_id", "") if resumable else ""
-        pushed_branch = branch if pushed else None
-        if not pushed and not branch_gone:
-            # A conflict redo may have moved the integration base since the prior push.
+        pushed_branch = branch if pushed and not from_base else None
+        if not pushed and not branch_gone and not from_base:
+            # A conflict redo may have moved the integration base since the prior push. Never back past a restart.
             fallback = conn.execute(
                 """
                 SELECT l.worktree_branch FROM attempts a JOIN leases l ON l.lease_id = a.lease_id
-                WHERE a.task_id = ? AND a.attempt_no < ?
+                WHERE a.task_id = ? AND a.attempt_no < ? AND a.attempt_no >= ?
                   AND json_extract(a.report_json, '$.git.pushed') = 1
                   AND json_extract(a.report_json, '$.git.branch') = l.worktree_branch
                   AND l.branch_deleted_at IS NULL
                   AND json_extract(a.report_json, '$.git.base_commit') = ?
                 ORDER BY a.attempt_no DESC LIMIT 1
                 """,
-                (task["task_id"], previous["attempt_no"], task["base_commit"]),
+                (task["task_id"], previous["attempt_no"], 0 if resume_from_attempt is not None else restart,
+                 task["base_commit"]),
             ).fetchone()
             if fallback:
                 pushed_branch = fallback["worktree_branch"]
@@ -138,11 +178,14 @@ class RecoveryMixin:
                 "attempt_no": previous["attempt_no"], "node_id": previous["node_id"],
                 "agent": previous["agent_id"], "pushed": pushed, "branch": branch,
             },
-            previous_summary=report.get("summary", ""),
+            previous_summary="" if from_base else report.get("summary", ""),
             previous_base_commit=git.get("base_commit"),
             session_id=session_id,
             reuse_worktree=not fresh and not pushed and not branch_gone,
             pushed_branch=pushed_branch,
+            # For `retry_start`: what the continued branch holds. Never sent to a Worker.
+            previous_head=str(git.get("head_commit") or "")[:40],
+            previous_files=(git.get("diff_stats") or {}).get("files_changed"),
         )
         if merge_conflict and pushed and git.get("head_commit"):
             context["merge_base_update"] = {"from_branch": branch, "from_commit": git["head_commit"]}
@@ -510,7 +553,7 @@ class RecoveryMixin:
     def _record_failure_in_tx(
         self, conn: Connection, task: Row, guardrails: dict, now_iso: str,
         events: list[dict[str, Any]], *, failure_status: str, actor_kind: str, actor_id: str,
-        gate_failures: list[str] | None = None, digest: dict[str, Any] | None = None,
+        gate_failures: list[str] | None = None, digest: dict[str, Any] | None = None, may_retry: bool = True,
     ) -> tuple[str, int]:
         run_id = task["run_id"]
         project_id = task["project_id"]
@@ -520,7 +563,7 @@ class RecoveryMixin:
         conn.execute("UPDATE projects SET consecutive_failures = ? WHERE project_id = ?", (failures, project_id))
 
         attempt_no = task["attempt_no"]
-        retry = _budgeted_attempt_no(conn, task["task_id"], attempt_no) < task["max_retries"]
+        retry = may_retry and _budgeted_attempt_no(conn, task["task_id"], attempt_no) < task["max_retries"]
         new_status = "QUEUED" if retry else "FAILED_EXHAUSTED"
         next_attempt = attempt_no + int(retry)
         retry_context = self._retry_context_in_tx(conn, task, failure_status=failure_status) if retry else None
@@ -584,6 +627,13 @@ class RecoveryMixin:
             )
         )
 
+    @staticmethod
+    def run_deadline(run: Any, project_config: dict[str, Any]) -> float | None:
+        """When an open run reaches its duration limit; the clock starts at its start or its last resume."""
+        limit = int((project_config.get("guardrails") or {}).get("max_run_duration_sec") or DEFAULT_MAX_RUN_DURATION_SEC)
+        start = _parse_utc_ts(run["budget_started_at"] or run["started_at"])
+        return None if start is None else start + limit
+
     def reap_overdue_runs(self, *, now_ts: float | None = None) -> list[str]:
         """Pause open runs that outlived their project's max_run_duration_sec (B58, invariant 7).
 
@@ -597,18 +647,17 @@ class RecoveryMixin:
             conn.execute("BEGIN IMMEDIATE")
             rows = conn.execute(
                 """
-                SELECT r.run_id, r.project_id, COALESCE(r.budget_started_at, r.started_at) AS clock_start,
-                       p.config_json
+                SELECT r.run_id, r.project_id, r.budget_started_at, r.started_at, p.config_json
                 FROM runs r JOIN projects p ON p.project_id = r.project_id
                 WHERE r.status IN ('ACTIVE', 'PLANNING')
                 """
             ).fetchall()
             for row in rows:
-                guardrails = (self.storage.loads(row["config_json"], {}) or {}).get("guardrails") or {}
-                limit = int(guardrails.get("max_run_duration_sec") or DEFAULT_MAX_RUN_DURATION_SEC)
-                start = _parse_utc_ts(row["clock_start"])
-                if start is None or now - start <= limit:
+                config = self.storage.loads(row["config_json"], {}) or {}
+                deadline = self.run_deadline(row, config)
+                if deadline is None or now <= deadline:
                     continue
+                limit = int((config.get("guardrails") or {}).get("max_run_duration_sec") or DEFAULT_MAX_RUN_DURATION_SEC)
                 hours = limit / 3600
                 self._trip_circuit_in_tx(
                     conn, row["project_id"], row["run_id"],
@@ -715,10 +764,21 @@ class RecoveryMixin:
         spec_patch: dict[str, Any] | None = None,
         actor_id: str = "studio",
         brain_id: str | None = None,
+        from_base: bool = False,
     ) -> dict[str, Any]:
-        """Re-queue a stopped task or amend an unclaimed task in place."""
+        """Re-queue a stopped task or amend an unclaimed task in place.
+
+        Where the next attempt starts (B163): by default it continues the last attempt's pushed branch and, on the
+        same machine, its session. `fresh` drops the session and keeps the code. `from_base` drops both: a new
+        worktree at the task's base commit (after a merge conflict: at the integration head), the earlier branch
+        left in place. The result's `start` says which.
+        """
         if not isinstance(fresh, bool):
             raise ValueError("fresh must be a boolean")
+        if not isinstance(from_base, bool):
+            raise ValueError("from_base must be a boolean")
+        if from_base and resume_from_attempt is not None:
+            raise ValueError("from_base=true redoes the task from its base; it cannot also continue resume_from_attempt")
         message = feedback if feedback is not None else note
         if not isinstance(message, str):
             raise ValueError("feedback must be text")
@@ -743,8 +803,11 @@ class RecoveryMixin:
             if in_place:
                 if task["current_lease_id"] is not None or not self._attempt_is_unclaimed_in_tx(conn, task):
                     raise StateConflictError(f"Task '{task_id}' current attempt has already been claimed")
-                if resume_from_attempt is not None or fresh:
-                    raise ValueError("In-place revision of an unclaimed task does not support resume_from_attempt or fresh=true")
+                if resume_from_attempt is not None or fresh or from_base:
+                    raise ValueError(
+                        "In-place revision of an unclaimed task does not support resume_from_attempt, fresh=true "
+                        "or from_base=true"
+                    )
                 if (
                     spec_patch is None
                     and (not next_target_agent or next_target_agent == task["target_agent"])
@@ -771,6 +834,8 @@ class RecoveryMixin:
             target_changed = spec["target_agent"] != task["target_agent"]
             feedback_changed = feedback is not None or bool(message)
             update_conflict_base = conflict and (resume_from_attempt is None or fresh)
+            restart_attempt = task["restart_attempt"]
+            start: dict[str, Any] | None = None
             if in_place:
                 retry_context = self.storage.loads(task["retry_context_json"]) or {}
                 if not retry_context and (feedback_changed or spec_patch is not None):
@@ -780,13 +845,19 @@ class RecoveryMixin:
                 if target_changed:
                     spec.get("context_pack", {}).pop("resume_session_id", None)
             else:
+                spec.pop("reasoning_effort", None)  # F72: a retry runs with the card's own effort
                 retry_context = (
-                    self._merge_conflict_retry_context_in_tx(conn, task, feedback=message, fresh=fresh)
+                    self._merge_conflict_retry_context_in_tx(conn, task, feedback=message, fresh=fresh or from_base)
                     if update_conflict_base
                     else self._retry_context_in_tx(
                         conn, task, feedback=message, fresh=fresh or conflict, resume_from_attempt=resume_from_attempt,
+                        from_base=from_base,
                     )
                 )
+                if from_base or (update_conflict_base and fresh):  # both give up the earlier attempts' code
+                    restart_attempt = next_attempt
+                elif resume_from_attempt is not None and restart_attempt and resume_from_attempt < restart_attempt:
+                    restart_attempt = resume_from_attempt  # a given-up attempt named on purpose is taken up again
                 if conflict and not update_conflict_base and not retry_context["previous_attempt"]["pushed"]:
                     raise StateConflictError(f"Task '{task_id}' attempt #{resume_from_attempt} has no pushed branch")
                 previous_node = (retry_context.get("previous_attempt") or {}).get("node_id", "")
@@ -876,14 +947,15 @@ class RecoveryMixin:
                     UPDATE tasks
                     SET status = 'QUEUED', attempt_no = ?, max_retries = ?, target_agent = ?, dispatcher = ?,
                         current_lease_id = NULL, spec_json = ?, updated_at = ?, retry_context_json = ?, not_before = NULL,
-                        base_commit = CASE WHEN ? THEN NULL ELSE base_commit END
+                        base_commit = CASE WHEN ? THEN NULL ELSE base_commit END, restart_attempt = ?
                     WHERE task_id = ?
                     """,
                     (
                         next_attempt, new_max_retries, spec["target_agent"], brain_id or "operator", self.storage.dumps(spec), now,
-                        self.storage.dumps(retry_context), update_conflict_base, task_id,
+                        self.storage.dumps(retry_context), update_conflict_base, restart_attempt, task_id,
                     ),
                 )
+                start = retry_start(spec, retry_context, task["base_commit"], on_integration=update_conflict_base)
                 conn.execute(
                     "UPDATE projects SET circuit_state = 'CLOSED', consecutive_failures = 0, updated_at = ? WHERE project_id = ?",
                     (now, project_id),
@@ -913,6 +985,7 @@ class RecoveryMixin:
                             "note": note[:300] if isinstance(note, str) else "",
                             "feedback": retry_context["feedback"],
                             "fresh": fresh,
+                            "start": start,
                         },
                     )
                 )
@@ -926,6 +999,7 @@ class RecoveryMixin:
             "status": status if in_place else "QUEUED",
             "target_agent": spec["target_agent"],
             **({"in_place": True, "attempt_no": next_attempt} if in_place else {}),
+            **({"start": start} if start else {}),
         }
 
     @staticmethod

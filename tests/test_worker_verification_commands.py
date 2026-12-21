@@ -19,6 +19,7 @@ import httpx
 import pytest
 
 from ma_core.config import WorkerConfig
+from ma_core.schemas import validate_payload
 from ma_git.worktree_manager import HygieneResult
 from ma_worker import discovery, win_job
 from ma_worker.adapters.base import ExecutorOutputSummary
@@ -682,3 +683,35 @@ def test_worker_verification_fix_rounds_respect_sandbox_mode(tmp_path, monkeypat
     assert verification["exit_code"] == 7
     assert report["summary"] == summary.summary
     assert report["review_findings"] == summary.review_findings
+
+
+def test_a_read_only_tasks_full_report_goes_along_only_to_a_broker_that_takes_it(tmp_path, monkeypatch):
+    worker = make_worker(tmp_path, lambda request: httpx.Response(200, json={}))
+    prepare_worker_for_claim(worker, tmp_path, monkeypatch)
+    monkeypatch.setattr(worker, "_upload_artifacts_typed", AsyncMock(return_value=[]))
+    adapter = worker.adapters["mock-1"]
+    written = {"summary": "Short.", "details": "# Findings\n" + "x" * 30_000}
+
+    async def collect(handle):
+        handle.invocation.output_summary_path.write_text(json.dumps(written), encoding="utf-8")
+        return ExecutorOutputSummary("SUCCESS", written["summary"])
+
+    monkeypatch.setattr(adapter, "collect_summary", collect)
+
+    def run(attempt, task_type="RESEARCH", **claim):
+        return asyncio.run(worker.process_claimed_task({
+            "lease_id": f"lease-{attempt}", "attempt_no": attempt, "branch": "task-branch",
+            "task_spec": {
+                "project_id": "p1", "task_id": "t1", "run_id": "r1", "target_agent": "mock-1", "task_type": task_type,
+                "title": "Look", "objective": {"summary": "Look around"}, "base_commit": "a" * 40,
+                "sandbox_mode": "read-only", "verification": {"commands": []},
+            },
+            **claim,
+        }))["report"]
+
+    report = run(1, report_details=True)
+    assert report["summary"] == "Short."
+    assert len(report["details"]) == 20_000
+    validate_payload("task-report.schema.json", report)
+    assert "details" not in run(2)
+    assert "details" not in run(3, task_type="IMPLEMENT", report_details=True)

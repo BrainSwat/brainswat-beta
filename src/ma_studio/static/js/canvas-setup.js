@@ -325,19 +325,13 @@ function governingSwitchErrorText(err, projectId, canvasId) {
   return t("gov.switchFailed", { message: err?.message || "" });
 }
 
-/** What a switch did, from the Broker's answer: the canvas that governs now and each Brain instruction file that was
- *  sent, could not be sent, or still needs the operator's Sync. `warn` when something is left to do. */
+/** What a switch did, from the Broker's answer: the canvas that governs now and the Brains whose instructions
+ *  changed with it. Nothing is left for the operator to do: each gets them with its next turn. */
 function governingSwitchedResult(res) {
-  const files = res.brain_files || [];
-  const names = (outcome) => files.filter((file) => file.outcome === outcome)
-    .map((file) => file.agent_name || file.agent_id).join(t("chat.listSep"));
-  const [sent, notSent, needsUpdate] = [names("SENT"), names("NOT_SENT"), names("NEEDS_UPDATE")];
+  const names = (res.brains_updated || []).map((brain) => brain.agent_name || brain.agent_id).join(t("chat.listSep"));
   const parts = [t("gov.switched", { project: res.project_id, canvas: canvasDisplayName(res.canvas_id) })];
-  if (!files.length) parts.push(t("gov.filesUnchanged"));
-  if (sent) parts.push(t("gov.filesSent", { names: sent }));
-  if (notSent) parts.push(t("gov.filesNotSent", { names: notSent }));
-  if (needsUpdate) parts.push(t("gov.filesNeedUpdate", { names: needsUpdate }));
-  return { text: parts.join(""), warn: Boolean(notSent || needsUpdate) };
+  parts.push(names ? t("gov.brainsUpdated", { names }) : t("gov.brainsUnchanged"));
+  return { text: parts.join(""), warn: false };
 }
 
 /** "Use this canvas": make `canvasId` the canvas that governs the project. The Broker decides; its answer carries

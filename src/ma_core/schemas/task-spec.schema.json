@@ -65,6 +65,11 @@
       "minLength": 1,
       "description": "由远端 Claude 显式指定的目标执行器 agent_id（如 local-codex-1 或 local-agy-1）。"
     },
+    "reasoning_effort": {
+      "type": "string",
+      "enum": ["low", "medium", "high", "xhigh", "max", "ultra"],
+      "description": "F72：这个任务用的强度，只能比执行者卡片上的低，不低于卡片的值不起作用；省略就用卡片的。Brain 要在操作员允许后才能设。Broker 在认领时换算，不随 spec 发给 Worker。"
+    },
     "routing_rationale": {
       "type": "string",
       "maxLength": 400,

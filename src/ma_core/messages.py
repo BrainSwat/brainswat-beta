@@ -290,10 +290,14 @@ MESSAGES: dict[str, tuple[str, str]] = {
     ),
     "run.no_title": ("缺少批次标题", "Missing run title"),
     "run.no_project": ("请为这个批次选择项目（需要 project_id）", "Select a project for this run (project_id is required)"),
-    "brain.no_canvas": ("没有哪张画布把 Agent '{agent_id}' 当作 Brain", "No canvas has Agent '{agent_id}' as its Brain"),
     # --- Managed Brain status, stored in brains.driver_detail(_i18n) (scheduling/brain_turns.py, brain_stall.py,
     # ma_worker/brain_supervisor.py) ---
     "brain.idle": ("空闲：等待下一个需决策事件", "Idle: waiting for the next event that needs a decision"),
+    "brain.holding": (
+        "有任务等审查；同批还有任务在跑，等它完成后一起审（最多等 {minutes} 分钟）",
+        "A task waits for review; another task of its run is still being worked on, so both are reviewed together "
+        "(waiting {minutes} minutes at most)",
+    ),
     "brain.waiting_first_turn": ("按事件逐轮唤醒：等待首轮", "Woken turn by turn on events: waiting for the first turn"),
     "brain.interactive": (
         "交互进程心跳有效，不发起托管轮次", "The interactive session is alive, so no managed turn is started",
@@ -315,6 +319,30 @@ MESSAGES: dict[str, tuple[str, str]] = {
     "brain.turn_failed": (
         "第 {failures} 次失败（{limit} 次熔断）：{detail}", "Failure {failures} (the breaker opens at {limit}): {detail}",
     ),
+    # --- Phone notifications (ma_broker/scheduling/operator_notify.py) ---
+    "notify.title": ("BrainSwat：{count} 条新消息", "BrainSwat: {count} new"),
+    "notify.more": ("还有 {count} 条，打开 Studio 查看", "{count} more in Studio"),
+    "notify.test_title": ("BrainSwat：测试消息", "BrainSwat: test message"),
+    "notify.test_line": ("收到这条就说明通知已接通", "If you can read this, notifications work"),
+    "notify.awaiting_approval": ("计划等你批准：{subject}", "A plan waits for your approval: {subject}"),
+    "notify.review": ("等你验收：{subject}", "Waits for your review: {subject}"),
+    "notify.needs_decision": ("等你决定：{subject}", "Needs your decision: {subject}"),
+    "notify.merge_conflict": ("合并冲突：{subject}", "Merge conflict: {subject}"),
+    "notify.failed_exhausted": ("任务失败，不再重试：{subject}", "Task failed, no retries left: {subject}"),
+    "notify.run_paused": ("批次已暂停：{subject}", "Run paused: {subject}"),
+    "notify.brain_message": ("Brain 给你发了消息：{subject}", "The Brain wrote to you: {subject}"),
+    "notify.brain_stalled": ("Brain 停住了，要你唤醒：{subject}", "The Brain stopped and needs waking: {subject}"),
+    "notify.executor_paused": ("执行者已暂停：{subject}", "Agent paused: {subject}"),
+    "notify.pr_failed": ("PR 没有开成：{subject}", "The pull request failed: {subject}"),
+    "notify.timer_rule_disabled": ("定时规则连续失败，已停用：{subject}", "Timer rule switched off after failures: {subject}"),
+    "notify.timer_rule_blocked": ("定时规则没能开始工作：{subject}", "Timer rule could not start its work: {subject}"),
+    "notify.run_completed": ("批次完成：{subject}", "Run finished: {subject}"),
+    "notify.brain_quota": ("Brain 额度用完，恢复后自动继续：{subject}", "Brain out of quota, continues by itself: {subject}"),
+    "notify.brain_stopped": ("Brain 连续失败，已停下：{subject}", "Brain stopped after repeated failures: {subject}"),
+    "brain.turn_quota": (
+        "额度用完了，{at}（UTC）后自动继续。CLI 的原话：{detail}",
+        "Its quota is used up; it continues by itself after {at} UTC. The CLI said: {detail}",
+    ),
     "brain.waking_auto": (
         "正在自动叫醒 Brain：停止后台会话，再续接同一会话",
         "Waking the Brain automatically: stopping the background session, then resuming the same session",
@@ -335,6 +363,13 @@ MESSAGES: dict[str, tuple[str, str]] = {
         "在 {workdir} 运行一次 claude 并接受信任", "Run claude once in {workdir} and accept the trust prompt",
     ),
     # --- Syncing a project from its source (serve_routes/live_sync.py) ---
+    "memory.empty": ("笔记不能为空。", "A note cannot be empty."),
+    "memory.too_long": ("一条笔记最多 {limit} 个字，这条有 {count} 个。", "A note has at most {limit} characters; this one has {count}."),
+    "memory.not_found": ("这条笔记已经不在了。", "This note is gone."),
+    "memory.full": ("这一层已经有 {limit} 条，到上限了：先删一条。", "This layer holds {limit} notes, which is its limit: delete one first."),
+    "memory.duplicate": ("这一层已经有一条内容相同的笔记。", "Another note in this layer already says this."),
+    "memory.same_layer": ("这条笔记已经在那一层了。", "The note is in that layer already."),
+    "memory.no_suggestion": ("这条笔记没有待处理的建议。", "This note has no open suggestion."),
     "sync.no_source": ("项目没有可同步的来源。", "The project has no source to sync from."),
     "sync.no_code": ("项目 '{project_id}' 还没有代码", "Project '{project_id}' has no code yet"),
     "sync.busy": ("项目 '{project_id}' 正在同步", "Project '{project_id}' is already syncing"),
@@ -347,10 +382,10 @@ MESSAGES: dict[str, tuple[str, str]] = {
         "own file of that name)",
     ),
     "sync.exec_prompt": ("经任务说明（该 CLI 没有已知的说明文件）", "Via the task prompt (this CLI has no known instruction file)"),
-    "sync.no_file": ("该 CLI 没有已知的说明文件，无法写入", "This CLI has no known instruction file; nothing can be written"),
-    "sync.no_dir": ("未设置 Brain 工作目录", "Brain working directory not set"),
-    "sync.cannot_write": ("无法写入", "Cannot be written"),
-    "brain.no_node": ("Broker 中没有这个 Agent 所在的节点", "The Broker knows no node for this Agent"),
+    "sync.brain_session": (
+        "随 Brain 的会话下发：新会话的第一条消息带上，画布改了以后下一回合再发",
+        "With the Brain's session: in a new session's first message, and again with the next turn after the canvas changes",
+    ),
     "upstream.busy": (
         "项目 '{project_id}' 与上游仓库之间已有一个操作在进行。",
         "Another upstream operation for project '{project_id}' is still running.",

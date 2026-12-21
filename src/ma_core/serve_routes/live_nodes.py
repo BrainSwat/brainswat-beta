@@ -172,9 +172,9 @@ def register_live_node_routes(
 
     @app.post("/api/live/nodes/{node_id}/diagnostics")
     async def live_trigger_diagnostic(node_id: str, body: dict[str, Any]) -> dict[str, Any]:
-        if body.get("kind") == "write_instructions":
-            # Directory, file and content must come from Studio's own state (POST /api/prompts/sync), not a request.
-            raise HTTPException(status_code=400, detail="write_instructions is started from POST /api/prompts/sync")
+        if body.get("kind") == "remove_instructions":
+            # The file's place must come from what Studio recorded when it was written, not from a request.
+            raise HTTPException(status_code=400, detail="remove_instructions is started from POST /api/prompts/cleanup")
         if body.get("kind") == "refresh_account":
             raise HTTPException(status_code=400, detail="Use POST /api/live/agents/{agent_id}/refresh-account")
         if body.get("kind") == "upgrade_worker":

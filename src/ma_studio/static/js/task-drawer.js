@@ -7,8 +7,10 @@ const taskDrawerState = {
   rejectOpen: false,
   rejectDraft: "",
   techOpen: false,
+  reportOpen: false,
   processOpen: null, // null: open only when the task failed or waits for a decision
   retryOptionsOpen: false,
+  retryFromBase: false,
   pendingOpenDiff: false,
   openLogKeys: new Set(),
   _escBound: false,
@@ -30,7 +32,9 @@ function openTaskDrawer(runId, taskId, { openDiff = false } = {}) {
     taskDrawerState.rejectDraft = "";
     taskDrawerState.techOpen = false;
     taskDrawerState.processOpen = null;
+    taskDrawerState.reportOpen = false;
     taskDrawerState.retryOptionsOpen = false;
+    taskDrawerState.retryFromBase = false;
     taskDrawerState.openLogKeys.clear();
     if (typeof resetTaskDiffState === "function") resetTaskDiffState();
   }
@@ -88,6 +92,12 @@ function _drawerTechSectionHtml(task, detail, rawStatus, latestReport) {
   const model = String(latestReport?.model ?? "").trim();
   const effort = String(latestReport?.reasoning_effort ?? "").trim();
   if (model) rows.push([t("drawer.tech.model"), `<code>${esc(model)}</code>${effort ? ` · <code>${esc(effort)}</code>` : ""}`]);
+  const choice = detail?.attempts?.[0]?.model_choice;
+  const asked = choice?.requested || (detail?.attempts?.length ? "" : detail?.task?.spec?.reasoning_effort) || "";
+  if (asked) {
+    const note = choice?.not_applied ? t(`taskEffort.notApplied.${choice.not_applied}`) : "";
+    rows.push([t("taskEffort.label"), `<code>${esc(asked)}</code>${note ? `<span class="muted text-xs"> ${esc(note)}</span>` : ""}`]);
+  }
   const timeout = typeof formatTaskTimeoutLabel === "function" ? formatTaskTimeoutLabel(detail?.task?.spec?.execution_limits?.timeout_sec) : "";
   if (timeout) rows.push([t("drawer.tech.timeout"), `<code>${esc(timeout)}</code>`]);
   const usageText = typeof usageSummaryText === "function" ? usageSummaryText(task.usage) : "";
@@ -213,6 +223,8 @@ function renderTaskDrawer({ force = false } = {}) {
   const blockers = Array.isArray(latestReport?.blockers) ? latestReport.blockers.filter(Boolean) : [];
   // B87 ⑥: advisory, from the Broker: far more tests skipped than in the last accepted task.
   const verifyWarnings = Array.isArray(diffAttempt?.verification_warnings) ? diffAttempt.verification_warnings.filter(Boolean) : [];
+  // B162: files outside the task's scope, from the Broker by the accept gate's own rule.
+  const scopeOutside = Array.isArray(diffAttempt?.scope_outside) ? diffAttempt.scope_outside.filter(Boolean) : [];
   const timeline = detail && typeof translateTaskEventsToTimeline === "function" ? translateTaskEventsToTimeline(detail.events || []) : [];
 
   const canApprove = task._live && rawStatus === "AWAITING_APPROVAL";
@@ -276,6 +288,10 @@ function renderTaskDrawer({ force = false } = {}) {
             <label class="form-label" for="sel-live-retry-agent">${esc(t("drawer.retryAgentLabel"))}</label>
             <select id="sel-live-retry-agent" class="select">${(appState.live.workers || []).map((w) => `<option value="${esc(w.agent_id)}" ${w.agent_id === task.target_agent ? "selected" : ""}>${esc(w.agent_id)} (${esc(w.executor_type)} · ${esc(healthText(w.health))})</option>`).join("") || `<option value="${esc(task.target_agent || "")}">${esc(task.target_agent || "")}</option>`}</select>
           </div>
+          <label class="form-check" style="display:flex;gap:6px;align-items:flex-start;margin-bottom:8px">
+            <input id="chk-live-retry-from-base" type="checkbox"${taskDrawerState.retryFromBase ? " checked" : ""} />
+            <span class="text-xs">${esc(t("drawer.retryFromBase"))}</span>
+          </label>
           <div id="retry-verify-slot"><details id="retry-verify-box" class="verify-patch-details" data-task-id="${esc(task.id)}">
             <summary class="text-xs muted" style="cursor:pointer">${esc(t("drawer.retryVerifySummary", { count: specCmds.length }))}</summary>
             <div class="verify-patch-body">
@@ -294,7 +310,7 @@ function renderTaskDrawer({ force = false } = {}) {
         ${executorLabel ? `<span class="task-drawer-executor">${executorIcon}${esc(executorLabel)}</span>` : ""}
         <button id="btn-close-task-drawer" type="button" class="btn-icon" aria-label="${esc(t("drawer.closeAria"))}">${uiIcon("close")}</button>
       </div>
-      <h2 id="task-drawer-title" class="task-drawer-title">${esc(task.title)}${explorePillHtml(task)}</h2>
+      <h2 id="task-drawer-title" class="task-drawer-title">${esc(task.title)}${explorePillHtml(task)}${taskEffortPillHtml(task)}</h2>
     </div>
     <div class="task-drawer-scroll">
       <div class="task-drawer-banner tone-${esc(statusInfo.tone)}" role="status">
@@ -309,7 +325,9 @@ function renderTaskDrawer({ force = false } = {}) {
       <section class="task-drawer-section">
         <h3 class="task-drawer-section-title">${esc(t("drawer.whatItDidTitle"))}</h3>
         ${reportSummary ? `<div class="task-drawer-summary-text md-body">${typeof renderMarkdown === "function" ? renderMarkdown(reportSummary) : esc(reportSummary)}</div>` : `<div class="muted text-xs">${esc(rawStatus === "CANCELLED" || rawStatus === "DROPPED" ? t("drawer.noSummaryClosed") : t("drawer.noSummaryOpen"))}</div>`}
+        ${latestReport?.details ? `<details class="task-drawer-fold" id="drawer-report-details"${taskDrawerState.reportOpen ? " open" : ""}><summary class="task-drawer-fold-summary">${esc(t("drawer.fullReport"))}</summary><div class="task-drawer-summary-text md-body">${renderMarkdown(String(latestReport.details))}</div></details>` : ""}
         ${blockers.length ? `<div class="task-drawer-blockers"><div class="task-drawer-sublabel">${esc(t("drawer.blockersTitle"))}</div><ul>${blockers.map((b) => `<li>${esc(b)}</li>`).join("")}</ul></div>` : ""}
+        ${scopeOutside.length ? `<div class="task-drawer-verify-warnings" data-scope-outside><div class="task-drawer-sublabel">${esc(t("drawer.scopeOutsideTitle", { count: scopeOutside.length }))}</div><div class="text-xs">${esc(t("drawer.scopeOutsideHint"))}</div><ul>${scopeOutside.map((f) => `<li><code>${esc(f)}</code></li>`).join("")}</ul></div>` : ""}
         ${verifyWarnings.length ? `<div class="task-drawer-verify-warnings" data-verify-warnings><div class="task-drawer-sublabel">${esc(t("drawer.verifyWarningsTitle"))}</div><div class="text-xs">${esc(t("drawer.verifyWarningsHint"))}</div><ul>${verifyWarnings.map((w) => `<li><code>${esc(w)}</code></li>`).join("")}</ul></div>` : ""}
       </section>
       ${diffAttempt && typeof renderTaskDiffCardHtml === "function" ? `<section class="task-drawer-section">${renderTaskDiffCardHtml(diffProjectId, task.id, diffAttemptNo)}</section>` : ""}
@@ -381,11 +399,15 @@ function renderTaskDrawer({ force = false } = {}) {
     taskDrawerState.rejectDraft = "";
     await runLiveTaskAction(task.id, "reject", { review_feedback: feedback, skipPrompt: true });
   });
+  contentEl.querySelector("#chk-live-retry-from-base")?.addEventListener("change", (ev) => {
+    taskDrawerState.retryFromBase = Boolean(ev.target.checked);
+  });
   contentEl.querySelector("#btn-drawer-retry")?.addEventListener("click", async () => {
     const selAgent = contentEl.querySelector("#sel-live-retry-agent")?.value;
     const verifyBox = contentEl.querySelector("#retry-verify-box");
     const extra = {};
     if (selAgent) extra.next_target_agent = selAgent;
+    if (contentEl.querySelector("#chk-live-retry-from-base")?.checked) extra.from_base = true;
     if (verifyBox && verifyBox.dataset.dirty === "true") {
       const res = buildVerificationSpecPatch(verifyBox.querySelector("[data-verify-cmd-list]"), baseVer);
       const errEl = verifyBox.querySelector(".verify-patch-error");
@@ -424,6 +446,7 @@ function renderTaskDrawer({ force = false } = {}) {
   contentEl.querySelector("#btn-drawer-drop")?.addEventListener("click", () => runLiveTaskAction(task.id, "drop"));
   contentEl.querySelector("#btn-drawer-archive")?.addEventListener("click", (e) => archiveLiveTask(task.id, e.currentTarget.dataset.archived === "true"));
   // On the click, not on "toggle": that one also fires for the fold's own first rendering.
+  contentEl.querySelector("#drawer-report-details > summary")?.addEventListener("click", (e) => { taskDrawerState.reportOpen = !e.currentTarget.parentElement.open; });
   contentEl.querySelector("#drawer-process > summary")?.addEventListener("click", (e) => { taskDrawerState.processOpen = !e.currentTarget.parentElement.open; });
   contentEl.querySelector("#task-drawer-tech")?.addEventListener("toggle", (e) => { taskDrawerState.techOpen = Boolean(e.currentTarget.open); });
   contentEl.querySelector("#drawer-retry-options")?.addEventListener("toggle", (e) => { taskDrawerState.retryOptionsOpen = Boolean(e.currentTarget.open); });

@@ -764,8 +764,8 @@ def register_transfer_tools(
     @mcp.tool(
         description=(
             "Copy a file or directory under an authorized Env's work directory into a directory of your task worktree "
-            "(needs the exec permission). Downloaded files become part of your change and are committed unless you "
-            "delete them or they are git-ignored, so fetch only what the task needs."
+            "(needs the exec permission). Downloaded files become part of your change and are committed unless "
+            "they are git-ignored, so download what is not part of the change into .ma-tmp/, which is never committed."
         ),
         annotations=annotations,
     )

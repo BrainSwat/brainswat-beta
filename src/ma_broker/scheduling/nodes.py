@@ -263,7 +263,7 @@ class NodesMixin:
                         INSERT INTO node_executor_configs (node_id, agent_id, config_json, enabled, updated_at)
                         VALUES (?, ?, ?, ?, ?)
                         """,
-                        (chosen_id, entry["agent_id"], self.storage.dumps(entry), 1, now_iso),
+                        (chosen_id, entry["agent_id"], self.storage.dumps(entry), int(bool(entry["enabled"])), now_iso),
                     )
                 seeded_executors = defaults
 
@@ -856,7 +856,12 @@ class NodesMixin:
             )
             if brain is None:
                 return {"note": "Brain is no longer active."}
-        targets = self._quota_targets(brain)
+        agents = self._agent_availability(self._quota_targets(brain))
+        return {"agents": list(agents.values()), **({"note": note} if note else {})}
+
+    def _agent_availability(self, targets: set[str] | None) -> dict[str, dict[str, Any]]:
+        """Each registered executor (of `targets`, or all) with why a task for it would not start now (`reason`), by
+        the rules a claim uses: paused, offline, out of quota, no free slot."""
         now_ts = time.time()
         agents: dict[str, dict[str, Any]] = {}
         with self.storage.transaction() as conn:
@@ -879,6 +884,8 @@ class NodesMixin:
                     entry = {"agent_id": aid, "node_id": node, "type": ex["executor_type"], "account": account}
                     if (node, aid) in labels:
                         entry["account_label"] = labels[node, aid]
+                    if ex.get("shares_account_with"):
+                        entry["shares_account_with"] = ex["shares_account_with"]
                     reset = account_exhausted_reset_at(account.get("windows", []), now_ts)
                     if (node, aid) in pauses:
                         entry["reason"] = f"paused: {pauses[node, aid]}"
@@ -893,7 +900,19 @@ class NodesMixin:
                     # A previous node can still have a registration after an agent moves.
                     if aid not in agents or entry["claimable"] or agents[aid].get("reason") == "agent_offline":
                         agents[aid] = entry
-        return {"agents": list(agents.values()), **({"note": note} if note else {})}
+        return agents
+
+    def dispatch_target_states(self, targets: list[str]) -> dict[str, str]:
+        """For the Brain's snapshot: what each executor it may dispatch to is doing now, in one word. `free` means a
+        task dispatched to it now would start."""
+        found = self._agent_availability(set(targets)) if targets else {}
+        states = {}
+        for agent_id in targets:
+            reason = found[agent_id].get("reason", "") if agent_id in found else "agent_offline"
+            states[agent_id] = "paused" if reason.startswith("paused") else {
+                "": "free", "agent_busy": "busy", "agent_offline": "offline", "quota": "quota",
+            }[reason]
+        return states
 
     def _queue_brain_quota_refreshes(
         self, conn: Connection, brain: dict[str, Any] | None, now_ts: float, *, stale_only: bool,
@@ -1032,7 +1051,12 @@ class NodesMixin:
         if state == "in_progress" and node_status not in (None, "ONLINE") and away_sec >= UPGRADE_LOST_AFTER_SEC:
             state = "lost"
             detail = f"No word from the Worker {int(away_sec // 60)} min after the upgrade request"
+        # B126: a Worker asked while it has work finishes that first; tell waiting from installing (B131 ①).
+        waiting = state == "in_progress" and self.storage.query_one(
+            "SELECT 1 FROM leases WHERE node_id = ? AND status = 'ACTIVE'", (node_id,),
+        ) is not None
         return {
+            **({"waiting_idle": True} if waiting else {}),
             "diag_id": row["diag_id"],
             "state": state,
             "to_version": payload.get("version"),
@@ -1125,14 +1149,14 @@ class NodesMixin:
             "exec_env",
             "provision_env_mcp",
             "cleanup_worktree",
-            "write_instructions",
+            "remove_instructions",
             "refresh_account",
             "refresh_models",
             "upgrade_worker",
         ):
             raise ValueError(
                 "Diagnostic kind must be 'ping', 'probe', 'smoke_test', 'provision_brain', 'probe_env', 'probe_node_env', "
-                "'exec_env', 'provision_env_mcp', 'cleanup_worktree', 'write_instructions', 'refresh_account', "
+                "'exec_env', 'provision_env_mcp', 'cleanup_worktree', 'remove_instructions', 'refresh_account', "
                 "'refresh_models', 'install_cli', 'update_cli', or 'upgrade_worker'"
             )
         now_iso = utc_now_iso()
@@ -1481,7 +1505,8 @@ class NodesMixin:
             nodes_by_id[nid]["paired_at"] = row["issued_at"]
 
         for row in self.storage.query_all(
-            "SELECT node_id, config_json, enabled, account_label FROM node_executor_configs ORDER BY agent_id ASC"
+            "SELECT node_id, config_json, enabled, account_label"
+            " FROM node_executor_configs ORDER BY agent_id ASC"
         ):
             nid = row["node_id"]
             if nid in nodes_by_id:

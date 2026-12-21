@@ -21,6 +21,7 @@ import httpx
 from ma_network.tailscale_doctor import check_tailscale_health
 from ma_worker.adapters.agy_adapter import AGY_ENV_MCP_GLOBAL_NOTE, AgyCliOrSdkAdapter
 from ma_worker.adapters.base import ENV_MCP_NAME, EnvMcpServer, ExecutionInvocation, env_mcp_server
+from ma_worker.adapters.claude_code_adapter import ClaudeCodeCliAdapter
 from ma_worker.adapters.codex_adapter import CodexCliAdapter
 from ma_worker.adapters.custom_cli_adapter import CustomCliAdapter
 from ma_worker.brain_provision import provision_brain
@@ -31,7 +32,7 @@ from ma_worker.env_lock import write_env_lock_context
 from ma_worker.env_mcp import probe_env_from_worker
 from ma_worker.env_probe import codex_sandbox_reads_commits
 from ma_worker.harness import _missing_verification_programs
-from ma_worker.workspace_git import write_instruction_file
+from ma_worker.workspace_git import remove_instruction_block, write_instruction_file
 
 
 # F55: how often a running Brain turn's latest steps go to the Broker (Studio refreshes every few seconds too).
@@ -130,17 +131,26 @@ class WorkerDiagnostics:
 
     def _global_env_mcp_clis(self) -> set[str]:
         """Local CLIs that cannot take `ma-env` per task, so the Worker still registers it in their global config."""
-        cli_types: set[str] = set()
-        for adp in self.adapters.values():
-            if getattr(adp, "per_task_env_mcp", False):
-                continue
-            if isinstance(adp, AgyCliOrSdkAdapter):
-                cli_types.add("agy")
-            elif isinstance(adp, CustomCliAdapter):
-                low = (adp.probe_binary or adp.command_template or "").lower()
-                if "cursor" in low or low.startswith("agent "):
-                    cli_types.add("cursor")
-        return cli_types
+        return {kind for adp in self.adapters.values() if (kind := self._global_env_mcp_cli(adp))}
+
+    @staticmethod
+    def _global_env_mcp_cli(adapter: Any) -> str | None:
+        if getattr(adapter, "per_task_env_mcp", False):
+            return None
+        if isinstance(adapter, AgyCliOrSdkAdapter):
+            return "agy"
+        if isinstance(adapter, CustomCliAdapter):
+            low = (adapter.probe_binary or adapter.command_template or "").lower()
+            if "cursor" in low or low.startswith("agent "):
+                return "cursor"
+        return None
+
+    def _env_tools_attached(self, adapter: Any, sandbox_mode: str) -> bool:
+        """B62: whether this run's CLI really gets the `ma-env` tools, so the prompt promises nothing else."""
+        if getattr(adapter, "per_task_env_mcp", False):
+            # A read-only Claude Code run starts without any MCP server (`ClaudeCodeCliAdapter.build_command`).
+            return not (isinstance(adapter, ClaudeCodeCliAdapter) and sandbox_mode == "read-only")
+        return self._global_env_mcp_cli(adapter) in self._env_mcp_registered
 
     def _env_mcp_sig(self) -> str:
         return f"v4|{sorted(self._global_env_mcp_clis())}|{env_mcp_server(self.env_policy_path.resolve())}"
@@ -167,6 +177,7 @@ class WorkerDiagnostics:
         if not force and self._last_env_mcp_sig == sig:
             return checks, logs
 
+        self._env_mcp_registered = set()
         for cli_kind in sorted(cli_types):
             try:
                 if cli_kind == "agy":
@@ -193,6 +204,7 @@ class WorkerDiagnostics:
                 checks.append({"name": f"{cli_kind}_ma_env", "passed": False, "detail": str(exc)})
                 logs.append(f"[ma-env] {cli_kind} error: {exc}")
 
+        self._env_mcp_registered = {c["name"].removesuffix("_ma_env") for c in checks if c["passed"]}
         self._last_env_mcp_sig = sig
         return checks, logs
 
@@ -258,6 +270,7 @@ class WorkerDiagnostics:
 
         # Do not re-register AGY on the next poll; that happens again only when the Envs or executors change or an
         # operator runs `provision_env_mcp` itself.
+        self._env_mcp_registered = set()
         self._last_env_mcp_sig = self._env_mcp_sig()
         return checks, logs
 
@@ -340,9 +353,11 @@ class WorkerDiagnostics:
         checks.append({"name": "network_baseline", "passed": net.public_route_preserved, "detail": f"mode={self.config.network_mode}, link={net.link_mode}"})
         logs.append(f"[network] mode={self.config.network_mode}, link={net.link_mode}, public_route_preserved={net.public_route_preserved}")
 
-        env = probe_host_environment(self.config.local_root)
+        env = probe_host_environment(self.config.local_root, self.config.worktrees_dir)
         checks.append({"name": "local_root_writable", "passed": env["local_root_writable"], "detail": f"{env['local_root']} (free {env['disk_free_mb']} MB)"})
+        checks.append({"name": "worktree_rewrite", "passed": env["worktree_rewrite"], "detail": env["worktree_rewrite_detail"]})
         logs.append(f"[storage] root={env['local_root']} writable={env['local_root_writable']} free={env['disk_free_mb']}MB")
+        logs.append(f"[storage] rewrite an existing file in the worktree directory: {env['worktree_rewrite_detail']}")
         passed = all(c["passed"] for c in checks)
         return passed
 
@@ -350,9 +365,10 @@ class WorkerDiagnostics:
         target_agent = diag.get("agent_id")
         checks = result.checks
         logs = result.logs
-        env = probe_host_environment(self.config.local_root)
+        env = probe_host_environment(self.config.local_root, self.config.worktrees_dir)
         checks.append({"name": "git_available", "passed": env["git_available"], "detail": env["git_version"] or "git missing"})
         checks.append({"name": "local_root_writable", "passed": env["local_root_writable"], "detail": env["local_root"]})
+        checks.append({"name": "worktree_rewrite", "passed": env["worktree_rewrite"], "detail": env["worktree_rewrite_detail"]})
         logs.append(f"[env] os={env['host_os']} python={env['python']} git={env['git_version']}")
 
         discovered = await asyncio.to_thread(discover_host_tools)
@@ -473,6 +489,9 @@ class WorkerDiagnostics:
             finally:
                 reporter.cancel()
                 await asyncio.gather(reporter, return_exceptions=True)
+            quota = state.get("quota")
+            if quota and not quota["resets_at"]:
+                quota["resets_at"] = self._exhausted_window_reset(adapter)
             # The turn used quota (and a Claude turn reported it): send the Broker a fresh account (B97).
             self._queue_account_probe(adapter, after_task=True)
         result.extra.update(state)
@@ -628,8 +647,20 @@ class WorkerDiagnostics:
         logs.append(f"[exec_env] node={self.config.node_id} env={exec_res.get('env_id')} ok={passed} exit={exec_res.get('exit_code')}")
         return passed
 
+    async def _diag_remove_instructions(self, diag: dict[str, Any], result: DiagnosticResult) -> bool:
+        """Remove the topology block an older version wrote into an instruction file (the operator asked for it)."""
+        path = str((diag.get("payload") or {}).get("path") or "")
+        try:
+            done, detail = await asyncio.to_thread(remove_instruction_block, path)
+        except OSError as exc:
+            done, detail = False, f"{path}: {exc}"
+        result.checks.append({"name": "remove_instructions", "passed": done, "detail": detail})
+        result.logs.append(f"[remove_instructions] {detail}")
+        return done
+
     async def _diag_write_instructions(self, diag: dict[str, Any], result: DiagnosticResult) -> bool:
-        """Write the canvas topology into a Brain's instruction file in its working directory (U5).
+        """Write the canvas topology into a Brain's instruction file in its working directory (U5). Only a Broker
+        older than session delivery asks for this.
 
         The Broker side fills directory, file name and content from its own state; the Worker still re-checks them
         (absolute existing directory, plain .md name, never a checked-in file).

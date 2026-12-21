@@ -11,7 +11,7 @@
 set -euo pipefail
 
 REPO="BrainSwat/brainswat-beta"
-VERSION="${BSWAT_VERSION:-0.5.0b3}"
+VERSION="${BSWAT_VERSION:-0.5.0b4}"
 
 say() { printf '%s\n' "$*"; }
 fail() { printf 'BrainSwat install: %s\n' "$*" >&2; exit 1; }

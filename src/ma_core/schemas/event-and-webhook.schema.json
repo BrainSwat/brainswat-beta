@@ -105,6 +105,7 @@
         "brain.wakeup_failed",
         "brain.turn_started",
         "brain.turn_failed",
+        "brain.quota_waiting",
         "brain.turns_circuit_open",
         "brain.session_changed",
         "conversation.created",

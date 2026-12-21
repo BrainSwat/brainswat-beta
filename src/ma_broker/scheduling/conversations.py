@@ -898,6 +898,8 @@ class ConversationsMixin:
                             "status": check.get("status"), "finished_by": check.get("finished_by"),
                             "reason": str(check.get("reason") or check.get("summary") or "")[:300],
                         }
+                    if payload.get("closing_check_skipped"):
+                        card["check_skipped"] = True  # B127: no task merged a commit, so there was nothing to verify
                     if event_type == "run.aborted":
                         card["by"] = (event.get("actor") or {}).get("id")
                         card["reason"] = str((runs.get(event["run_id"]) or {}).get("paused_reason") or "")[:300]

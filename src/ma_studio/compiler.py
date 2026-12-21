@@ -117,10 +117,13 @@ def _prompt_kind_label(kind: str) -> str:
 def _entity_prompt_with_override(
     entity: dict[str, Any],
     canvas_card_map: dict[str, dict[str, Any]],
+    base_in: str | None = None,
 ) -> str:
     base = entity.get("base_prompt") or ""
     if entity["kind"] != "agent":
         base = base.strip()
+    if base_in and base:
+        base = f"(Your role text is in the section of canvas `{base_in}` above.)"
     override = (canvas_card_map.get(entity["id"], {}).get("canvas_prompt_override") or "").strip()
     if base and override:
         return f"{base}\n\n[Canvas-specific instructions]\n{override}"
@@ -146,8 +149,14 @@ def compile_agent_prompt(
     canvas_id: str | None = None,
     *,
     brain_repo_hint: dict[str, str] | None = None,
+    duties_in: str | None = None,
 ) -> CompiledAgentPrompt:
-    """Compile the topology-aware system prompt for one Agent on the specified Canvas."""
+    """Compile the topology-aware system prompt for one Agent on the specified Canvas.
+
+    `duties_in` names the canvas of an earlier section of the same text (a Brain on several canvases reads one text):
+    the role text and the Brain duties, which do not depend on the canvas, are then pointed to instead of repeated.
+    The canvas's own instructions, teammates, projects and rules are always written out.
+    """
     canvas = _find_canvas(state, canvas_id)
     inv_map = _index_inventory(state, canvas)
     canvas_card_map = {card["entity_id"]: card for card in canvas.get("cards", [])}
@@ -191,7 +200,7 @@ def compile_agent_prompt(
         f"- **Node**: {agent['name']} (`{agent['id']}`)",
         f"- **Provider / Connector**: `{agent['provider']['type']}` via `{agent['connector']['type']}`",
         "",
-        _entity_prompt_with_override(agent, canvas_card_map),
+        _entity_prompt_with_override(agent, canvas_card_map, base_in=duties_in),
         "",
     ]
 
@@ -199,12 +208,17 @@ def compile_agent_prompt(
         gateway = (brain_repo_hint or {}).get(GATEWAY_HINT_KEY)
         lines.extend([
             "#### Brain Duties",
+            f"- The Brain duties in the section of canvas `{duties_in}` above apply here unchanged; \"section 2\" in "
+            "them is this section's.",
+            "- Broker registration of the directly connected projects:",
+        ] if duties_in else [
+            "#### Brain Duties",
             "- You own the batch. Break the goal down within this canvas, dispatch only to the direct teammates in "
             "section 2 that you hold `delegate` permission on, then review, accept, or send work back with feedback.",
             "- Do not edit code in the user's working directory or any checked-out repository, and never touch "
             "`main` / `master`. This section overrides any generic worktree read/write wording above.",
             "- On wake-up, call `get_project_snapshot` on `ma-broker` with the Broker project ID listed below, handle "
-            "the batches you own that still need planning, then wait with `await_events`.",
+            "the batches you own that still need planning.",
             "- When a `brain.message` (an operator message from Studio) arrives, answer with `reply_to_operator` and "
             "put the message ID in `in_reply_to`.",
             "- Review the code itself. When a managed turn's prompt gives a `git --git-dir` command for a task, the "
@@ -244,15 +258,6 @@ def compile_agent_prompt(
             "merged), compare their reports, then carry the chosen one forward with a new task that sets "
             "`base_from_task` to its ID; that task merges normally. Accepting an exploration merges nothing, so "
             "never treat it as merged work.",
-            "- In task specs, `scope.paths` must use specific globs (for example `src/pkg/**` or "
-            "`tests/test_example.py`, with directories written as `dir/**`; avoid `**/*`).",
-            "- In `verification.commands`, put one portable executable command per entry (no prose or newlines; "
-            "put separate commands in separate entries), such as `python -m pytest tests/test_example.py` and "
-            "`git diff --check`. Write `python` instead of host-specific paths; the Harness runs `python` via the "
-            "Worker virtualenv. Commands run directly without a shell by default; check `list_workers` for the "
-            "target node's `host_os` and `shell`, and set `shell: true` only when shell syntax is genuinely needed. "
-            "Acceptance counts only the exit codes the Harness actually observes. "
-            "List cheap checks first because the Harness stops at the first failed required command.",
             "- Broker registration of the directly connected projects:",
         ])
         projects = {project["id"]: project for project, _, _ in direct_projects}
@@ -313,16 +318,24 @@ def compile_agent_prompt(
             protected = ", ".join(project.get("protected_branches", ["main"]))
             wt_str = "isolated worktree" if project.get("worktree_mode") else "direct working directory"
             note_part = f" | Note: {_default_in_english(edge['note'])}" if edge.get("note") else ""
+            # A project imported from a node has no path on the Broker's machine (B131 ③).
+            path = str(project.get("path") or "").strip()
+            path_part = f" | Path: `{path}`" if path else ""
             lines.append(
-                f"- **{project['name']}** (`{project['id']}`) | Path: `{project['path']}` | "
+                f"- **{project['name']}** (`{project['id']}`){path_part} | "
                 f"Permission: `{_perm_label(edge['permission'])}` | Integration branch: `{project.get('integration_branch', 'agent/integration')}` | "
                 f"Protected (read-only) branches: `{protected}` | Isolation: {wt_str}{note_part}"
             )
             language = TASK_LANGUAGES.get(project.get("task_language", ""))
+            # F55: a Brain turn's last words reach the operator's chat too, so the language holds for them as well.
+            replies = (
+                "replies to the operator and the last words of your turn" if agent.get("role") == "brain"
+                else "and replies to the operator"
+            )
             if language:
                 lines.append(
                     f"  For this project, write task descriptions, review comments, reports, plan summaries, run and "
-                    f"milestone reports, and replies to the operator in {language}, and leave commands, paths, code, "
+                    f"milestone reports, {replies} in {language}, and leave commands, paths, code, "
                     "identifiers, raw logs and quoted output unchanged."
                 )
             lines.append(_indent_block(_entity_prompt_with_override(project, canvas_card_map), "  "))

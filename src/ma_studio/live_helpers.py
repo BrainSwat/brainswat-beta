@@ -8,7 +8,7 @@ from ma_studio.agent_prompts import default_agent_prompts
 from ma_studio.compiler import _find_canvas, compile_canvas_prompts
 from ma_studio.models import StudioStore, canvases_by_project, resolve_project_canvases
 from ma_studio.policy_compiler import canvas_project_cards
-from ma_studio.sync_engine import compile_brain_file
+from ma_studio.sync_engine import compile_brain_instructions
 
 
 def _attach_compiled_meta(
@@ -23,7 +23,7 @@ def _attach_compiled_meta(
     compiled_by_agent: dict[str, dict[str, Any]] = {}
     try:
         for item in compile_canvas_prompts(state, active_canvas_id, brain_repo_hint=brain_repo_hint):
-            brain_file = compile_brain_file(state, item.agent_id, brain_repo_hint=brain_repo_hint)
+            brain_file = compile_brain_instructions(state, item.agent_id, brain_repo_hint=brain_repo_hint)
             compiled_by_agent[item.agent_id] = {
                 "prompt_hash": brain_file.prompt_hash if brain_file else item.prompt_hash,
                 "direct_count": len(item.direct_neighbor_ids),

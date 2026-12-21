@@ -259,6 +259,19 @@ function getBrainDriverInfo(brain, fallback = null, ctx = {}) {
         title: detail ? t("live.brainCircuitOpenTitleDetail", { detail }) : t("live.brainCircuitOpenTitle"),
       };
     }
+    if (ds === "FAILED" && brain.quota_resume_at) {
+      // The Broker starts the next turn by itself at this time.
+      const line = t("live.brainQuotaWaitLine", { time: formatWaitingLocalTime(brain.quota_resume_at) });
+      return {
+        state: "QUOTA_WAIT",
+        label: t("live.brainQuotaWait"),
+        pillClass: "pill-brain-warn",
+        detail: line,
+        showDetail: true,
+        isDisconnected: false,
+        title: detail || line,
+      };
+    }
     if (ds === "FAILED" && brain.driver_mode === "turns") {
       return {
         state: "FAILED",
@@ -489,6 +502,7 @@ function normalizeBrokerRuns(snapshot) {
         worktree_branch: t.worktree_branch || null,
         head_commit: t.head_commit || null,
         explore: t.explore === true,
+        reasoning_effort: t.reasoning_effort || "",
         branch_deleted: t.branch_deleted === true,
         base_from_task: t.base_from_task || null,
         attempt_no: t.attempt_no || 1,
@@ -523,7 +537,9 @@ function normalizeBrokerRuns(snapshot) {
       total_attempts: run.total_attempts || 0,
       attempt_budget_used: run.attempt_budget_used ?? run.total_attempts ?? 0,
       usage: run.usage || {},
+      brain_usage: run.brain_usage || {},
       started_at: run.started_at || null,
+      deadline_at: run.deadline_at || null,
       finished_at: run.finished_at || null,
       archived_at: run.archived_at || null,
       owner_brain_id: run.owner_brain_id || null,
@@ -798,9 +814,7 @@ async function setLiveBrainManaged(brainId, enabled, workdir = null) {
       enabled ? t("live.brainManagedStartReq", { id: brainId }) : t("live.brainManagedStopReq", { id: brainId }),
       "info"
     );
-    if (res?.instructions?.outcome === "NOT_SENT") {
-      showToast(t("live.brainInstructionsNotSent", { reason: res.instructions.reason }), "warn");
-    }
+    if (res?.instructions_published === false) showToast(t("live.brainNoInstructions"), "warn");
     await refreshLiveSnapshot({ silent: true });
     renderInspector();
 
@@ -1169,6 +1183,8 @@ function connectLiveSse() {
       handleLiveBrainMessageEvent(e.data);
     }
     scheduleRefresh("brain.reply");
+    // F76: a Brain records a note during a turn and says so in its reply; no event carries the note itself.
+    if (typeof refreshOpenMemory === "function") refreshOpenMemory();
   });
   es.addEventListener("brain.message", (e) => {
     if (typeof handleLiveBrainMessageEvent === "function") {
@@ -1256,7 +1272,7 @@ async function runLiveTaskAction(taskId, action, extra = {}) {
     if (feedback === null) return;
     payload.review_feedback = feedback.trim() || "Changes requested in Studio";
   } else if (action === "retry" && !skipPrompt) {
-    const note = prompt(t("live.retryTaskPrompt"), "");
+    const note = prompt(t(payload.from_base ? "live.retryBasePrompt" : "live.retryTaskPrompt"), "");
     if (note === null) return;
     if (note.trim()) payload.note = note.trim();
   } else if (action === "drop" && !skipPrompt) {
@@ -1318,8 +1334,16 @@ async function runLiveTaskAction(taskId, action, extra = {}) {
           ? t("live.taskNotMergedToast", { id: taskId, detail: res.error || (res.conflict_files || []).join(", ") || t("taskStatus.MERGE_CONFLICT") })
           : t("live.taskAcceptedToast", { id: taskId });
     }
-    else if (action === "retry") msg = t("live.taskRetriedToast", { id: taskId });
-    else if (action === "reject") msg = t("live.taskRejectedToast", { id: taskId });
+    else if (action === "retry") {
+      // B163: say where the next attempt starts, as the Broker planned it.
+      const start = taskStartText(res?.start);
+      msg = start ? t("live.taskRetriedStartToast", { id: taskId, start }) : t("live.taskRetriedToast", { id: taskId });
+    } else if (action === "reject") {
+      const start = taskStartText(res?.start);
+      msg = res?.status === "FAILED_EXHAUSTED"
+        ? t("live.taskRejectedExhaustedToast", { id: taskId })  // nothing was queued: do not say it was
+        : start ? t("live.taskRejectedStartToast", { id: taskId, start }) : t("live.taskRejectedToast", { id: taskId });
+    }
     else if (action === "drop") {
       const depWarn = res?.blocked_dependents?.length ? t("live.taskDropDepsNote", { deps: res.blocked_dependents.join(", ") }) : "";
       msg = t("live.taskDroppedToast", { id: taskId, deps: depWarn });
@@ -1426,7 +1450,7 @@ function brainIdentityHtml(brain, agent = null) {
   return `
     <div class="text-xs" style="margin-bottom:7px;line-height:1.6">
       ${t("live.brainIdentitySummary", { id: esc(brain.brain_id), presence: esc(brainPresenceLabel(brain)), projects: esc((brain.project_ids || []).join(", ")) })}
-      <div style="display:flex;gap:12px;margin-top:4px">
+      <div style="display:flex;flex-wrap:wrap;gap:4px 12px;margin-top:4px">
         <label class="checkbox-label" title="${esc(t("live.allowSelfEditTitle"))}">
           <input type="checkbox" data-brain-flag="allow_self_edit" data-brain-id="${esc(brain.brain_id)}" ${brain.allow_self_edit ? "checked" : ""} ${disabled} />
           <span>${esc(t("live.allowSelfEditLabel"))}</span>
@@ -1434,6 +1458,10 @@ function brainIdentityHtml(brain, agent = null) {
         <label class="checkbox-label" title="${esc(t("live.allowSelfApproveTitle"))}">
           <input type="checkbox" data-brain-flag="allow_self_approve" data-brain-id="${esc(brain.brain_id)}" ${brain.allow_self_approve ? "checked" : ""} ${disabled} />
           <span>${esc(t("live.allowSelfApproveLabel"))}</span>
+        </label>
+        <label class="checkbox-label" title="${esc(t("live.allowEffortChoiceTitle"))}">
+          <input type="checkbox" data-brain-flag="allow_effort_choice" data-brain-id="${esc(brain.brain_id)}" ${brain.allow_effort_choice ? "checked" : ""} ${disabled} />
+          <span>${esc(t("live.allowEffortChoiceLabel"))}</span>
         </label>
       </div>
     </div>

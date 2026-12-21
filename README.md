@@ -83,7 +83,7 @@ Each task shows its timeline, check results and full diff.
 | Claude Code | Yes | Yes (untested on Windows) |
 | Codex | Yes | Yes |
 | Antigravity (AGY) | Planning only; you review the code | Yes |
-| [ACP](https://agentclientprotocol.com) agents such as OpenCode | No | Yes |
+| [ACP](https://agentclientprotocol.com) agents such as OpenCode | No | Yes ([how to connect](docs/en/guides/acp-agents.md)) |
 
 BrainSwat calls each vendor's official CLI with your own account. It stores no vendor credentials and collects no telemetry.
 
@@ -97,8 +97,12 @@ Agents run with your user permissions and are not sandboxed. Read [Security](SEC
 | [The Brain and its autonomy levels](docs/en/guides/brain-and-autonomy.md) | Activation, autonomy levels, vendor terms |
 | [Verification](docs/en/guides/verification.md) | Checks, project dependencies, cross-review |
 | [Add another machine](docs/en/guides/add-a-machine.md) | Linux, WSL and Windows |
+| [Connect an ACP agent](docs/en/guides/acp-agents.md) | OpenCode, Cursor, Grok Build, WorkBuddy, DeepSeek Harness and others; switching from a custom command |
 | [Connect GitHub](docs/en/guides/connect-github.md) | Create projects from repositories, deliver pull requests |
 | [Look at files](docs/en/guides/preview-files.md) | Open pictures, documents, web pages and Office files in Studio |
+| [Timer rules](docs/en/guides/scheduled-runs.md) | Start a run on a schedule, with the goal you wrote |
+| [Explorations](docs/en/guides/explorations.md) | Try several approaches at once, merge only the one you pick |
+| [Environments](docs/en/guides/environments.md) | Servers and containers: commands, file transfer, running alone |
 | [Upgrades and backups](docs/en/guides/upgrade-and-backup.md) | Upgrading, backups, background service |
 | [Troubleshooting](docs/en/guides/troubleshooting.md) | Common problems, the diagnostics file |
 | [Feature book](docs/en/reference/features.md) · [Commands and options](docs/en/reference/cli.md) | Full feature list and CLI reference |

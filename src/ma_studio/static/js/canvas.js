@@ -305,17 +305,17 @@ function renderBuildToolbar() {
   }
 
   const placedAgentIds = new Set(active.cards.filter((card) => card.kind === "agent").map((card) => card.entity_id));
-  let staleCount = 0;
+  let oldFileCount = 0;
   for (const ag of appState.data.inventory.agents || []) {
-    if (placedAgentIds.has(ag.id) && isAgentStale(ag)) staleCount += 1;
+    if (placedAgentIds.has(ag.id) && agentHasOldInstructionFile(ag)) oldFileCount += 1;
   }
   const syncBanner = document.getElementById("sync-prompt-banner");
   const syncBannerText = document.getElementById("sync-prompt-banner-text");
   if (syncBanner) {
-    syncBanner.classList.toggle("hidden", staleCount === 0);
+    syncBanner.classList.toggle("hidden", oldFileCount === 0);
   }
-  if (syncBannerText && staleCount > 0) {
-    syncBannerText.textContent = t("canvas.syncBannerCount", { count: staleCount });
+  if (syncBannerText && oldFileCount > 0) {
+    syncBannerText.textContent = t("canvas.oldFilesBannerCount", { count: oldFileCount });
   }
 }
 
@@ -459,7 +459,7 @@ function renderTopbar() {
     if (showCircuit) {
       document.getElementById("circuit-project-label").textContent = `${appState.live.projectId || ""} / ${pausedRun?.code || ""}`;
       document.getElementById("circuit-reason").textContent =
-        pausedRun?.paused_reason || t("canvas.consecutiveFailures", { count: snap?.consecutive_failures ?? "-" });
+        runPauseReasonText(pausedRun?.paused_reason) || t("canvas.consecutiveFailures", { count: snap?.consecutive_failures ?? "-" });
     }
   }
 }

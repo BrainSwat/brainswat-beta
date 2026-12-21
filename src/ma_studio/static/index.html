@@ -182,8 +182,8 @@
         </div>
         <div class="build-toolbar-actions">
           <div id="sync-prompt-banner" class="sync-prompt-banner hidden" role="status">
-            <span id="sync-prompt-banner-text" data-i18n="build.syncBannerZero">0 个 Agent 的说明文件待更新</span>
-            <button id="btn-sync-prompt-banner" class="btn btn-signal btn-sm" type="button" data-i18n="build.syncBtn">同步</button>
+            <span id="sync-prompt-banner-text" data-i18n="build.syncBannerZero">0 个旧的说明文件可以清除</span>
+            <button id="btn-sync-prompt-banner" class="btn btn-signal btn-sm" type="button" data-i18n="build.syncBtn">查看</button>
           </div>
           <input id="import-file-input" type="file" accept=".json" class="hidden" />
         </div>
@@ -346,13 +346,13 @@
     </div>
   </div>
 
-  <!-- Update Prompt Diff & Sync Modal -->
+  <!-- What each Agent receives, and the removal of old instruction files -->
   <div id="sync-modal" class="modal-backdrop hidden">
     <div class="modal-card modal-lg">
       <div class="modal-header">
         <div>
-          <h2 class="modal-title" data-i18n="syncModal.title">同步 Prompt</h2>
-          <p class="modal-sub" data-i18n="syncModal.sub">执行者：每个任务开始时由 Worker 写入工作区里它的 CLI 读取的说明文件，保存画布即生效。Brain：在这里发给它所在的节点，写入工作目录，下次会话开始时生效；只替换受控区块，其余内容保留。</p>
+          <h2 class="modal-title" data-i18n="syncModal.title">各 Agent 收到的说明</h2>
+          <p class="modal-sub" data-i18n="syncModal.sub">保存画布即生效，这里不用再做什么。执行者：每个任务开始时由 Worker 写入工作区里它的 CLI 读取的说明文件。Brain：随它的会话下发，新会话的第一条消息带上，画布改了以后下一回合再发，不再写进它的工作目录。</p>
         </div>
         <button id="btn-close-sync-modal" class="btn-icon" data-ui-icon="close"></button>
       </div>
@@ -370,7 +370,7 @@
         <span></span>
         <div class="modal-footer-btns">
           <button id="btn-cancel-sync" class="btn btn-secondary" data-i18n="modal.close">关闭</button>
-          <button id="btn-confirm-sync" class="btn btn-primary" data-i18n="syncModal.confirmBtn">写入选中的 Brain</button>
+          <button id="btn-confirm-sync" class="btn btn-primary" data-i18n="syncModal.confirmBtn">清除旧的说明文件</button>
         </div>
       </div>
     </div>
@@ -496,6 +496,11 @@
                 <input id="dm-explore" type="checkbox" />
                 <span data-i18n="explore.dispatchCheckbox">探索（不合入）</span>
               </label>
+
+              <div id="dm-effort-wrap" class="form-group hidden">
+                <label class="form-label" for="dm-effort" data-i18n="taskEffort.label">这个任务的强度</label>
+                <select id="dm-effort" class="select"></select>
+              </div>
 
               <div id="dm-review-wrap" class="form-group hidden">
                 <label class="form-label" data-i18n="dm.reviewOfLabel">交叉审查对象（可选：被审任务 ID 与提交号）</label>
@@ -713,6 +718,10 @@
     <div class="modal-header"><h2 id="office-modal-title" class="modal-title"></h2><button id="btn-close-office" type="button" class="btn-icon" data-ui-icon="close"></button></div>
     <div id="office-modal-body" class="github-modal-body"></div>
   </div></div>
+  <div id="notify-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="notify-modal-title"><div class="modal-card github-modal-card">
+    <div class="modal-header"><h2 id="notify-modal-title" class="modal-title"></h2><button id="btn-close-notify" type="button" class="btn-icon" data-ui-icon="close"></button></div>
+    <div id="notify-modal-body" class="github-modal-body"></div>
+  </div></div>
   <div id="file-viewer" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="fv-title"><div class="modal-card fv-card" tabindex="-1"></div></div>
 
   <script src="/js/i18n.js"></script>
@@ -754,7 +763,9 @@
   <script src="/js/integrations.js"></script>
   <script src="/js/github-panel.js"></script>
   <script src="/js/office-panel.js"></script>
+  <script src="/js/notify-panel.js"></script>
   <script src="/js/timer-rules.js"></script>
+  <script src="/js/memory.js"></script>
   <script src="/js/vendor-qrcode.js"></script>
   <script src="/js/mobile-login.js"></script>
   <script src="/js/feedback.js"></script>

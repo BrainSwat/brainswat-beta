@@ -378,10 +378,9 @@ process.stdout.write(JSON.stringify({{ zhSnap, enSnap }}));
         from ma_studio.sync_engine import _delivery
 
         deliveries = [
-            _delivery({"provider": {"type": "mock"}}, False, None),
-            _delivery({"provider": {"type": "codex"}}, False, None),
-            _delivery({"provider": {"type": "claude_code"}}, True, None),
-            _delivery({"provider": {"type": "mock"}}, True, "/srv/brain"),
+            _delivery({"provider": {"type": "mock"}}, False),
+            _delivery({"provider": {"type": "codex"}}, False),
+            _delivery({"provider": {"type": "claude_code"}}, True),
         ]
         files = [str(JS_DIR / n) for n in ("i18n.js", "core.js", "sync.js")]
         res = _run_node(
@@ -402,7 +401,7 @@ process.stdout.write(JSON.stringify(vm.runInContext(`(() => {{
     localizeUntouchedCanvasName(untouched);
     localizeUntouchedCanvasName(used);
     return {{
-      sync: deliveries.map((d) => [syncDeliveryLabel(d), syncDeliveryProblem(d)]),
+      sync: deliveries.map((d) => syncDeliveryLabel(d)),
       notes: kinds.flatMap((a) => kinds.map((b) => defaultEdgeConfig(a, b)?.note)).filter(Boolean),
       // A project and an environment are not connected; an agent and an environment still are.
       projectEnv: [[kinds[1], kinds[2]], [kinds[2], kinds[1]]].map(([a, b]) =>
@@ -417,14 +416,13 @@ process.stdout.write(JSON.stringify(vm.runInContext(`(() => {{
         )
         en = res["en"]
         self.assertIsNone(re.search(r"[\u4e00-\u9fff]", json.dumps([res["serverDefault"], en["sync"], en["notes"], en["untouched"]], ensure_ascii=False)))
-        self.assertEqual(en["sync"][2][1], "Brain working directory not set")
+        self.assertTrue(en["sync"][2].startswith("With the Brain's session"), en["sync"])
         self.assertEqual(en["projectEnv"], [[None, 0], [None, 0]])
         self.assertEqual(en["agentEnv"], ["exec", "inspect-only", "hosted-on"])
-        self.assertEqual(en["sync"][3][1], "This CLI has no known instruction file; nothing can be written")
         self.assertEqual(en["used"], "主工作画布", "a canvas the user has put cards on keeps its stored name")
         self.assertEqual(res["zh"]["untouched"], "主工作画布")
         self.assertIn("隔离 Worktree 读写", res["zh"]["notes"])
-        self.assertEqual(res["zh"]["sync"][0][0], "经任务说明（该 CLI 没有已知的说明文件）")
+        self.assertEqual(res["zh"]["sync"][0], "经任务说明（该 CLI 没有已知的说明文件）")
 
         # The compiled block is English: untouched Chinese defaults compile as the English ones, other text as written.
         from ma_studio.compiler import compile_agent_prompt

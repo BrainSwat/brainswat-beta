@@ -18,13 +18,14 @@ import shutil
 from pathlib import Path, PureWindowsPath
 from typing import Any
 
-from ma_worker.adapters.agy_adapter import AgyCliOrSdkAdapter
+from ma_core.usage import CONTEXT_DROP_RATIO
+from ma_worker.adapters.agy_adapter import AgyCliOrSdkAdapter, agy_result_usage
 from ma_worker.adapters.base import ExecutionInvocation
-from ma_worker.adapters.claude_code_adapter import ClaudeCodeCliAdapter
-from ma_worker.adapters.codex_adapter import CodexCliAdapter
+from ma_worker.adapters.claude_code_adapter import ClaudeCodeCliAdapter, claude_result_usage
+from ma_worker.adapters.codex_adapter import CodexCliAdapter, codex_turn_usage, rollout_usage
 from ma_worker.adapters.custom_cli_adapter import CustomCliAdapter
 from ma_worker.brain_provision import BRAIN_ID_PATTERN, SERVER_NAME, prepare_managed_claude_config
-from ma_worker.brain_supervisor import CLAUDE_BRAIN_PERMISSIONS
+from ma_worker.brain_supervisor import CLAUDE_BRAIN_PERMISSIONS, quota_from_text
 from ma_worker.progress import summarize_action
 from ma_worker.win_job import spawn_managed_process
 
@@ -128,6 +129,57 @@ def _error_from(evt: dict[str, Any]) -> str | None:
             err = err.get("message")
         return str(err or evt.get("message") or evt.get("type") or evt.get("event"))
     return None
+
+
+class TurnUsage:
+    """F72: the tokens one turn used, and how large the session's context was at its last model request. Also the
+    context at the turn's first request, and whether the CLI compacted the session during the turn (Claude Code says
+    so in its stream; a request much smaller than the one before it shows the same): the Broker gives a compacted
+    session its Brain instructions again."""
+
+    def __init__(self, cli: str, session_id: str) -> None:
+        self.cli = cli
+        # Codex reports the thread's running total: what it was before this turn is subtracted.
+        self._before = rollout_usage(session_id) if cli == "codex" and session_id else {}
+        self.usage: dict[str, Any] = {}
+        self._context = 0
+        self._first_context = 0
+        self._compacted = False
+
+    def note(self, evt: dict[str, Any]) -> None:
+        if self.cli == "claude_code" and evt.get("type") == "system" and evt.get("subtype") == "compact_boundary":
+            self._compacted = True
+        elif self.cli == "claude_code" and evt.get("type") == "assistant" and not evt.get("parent_tool_use_id"):
+            usage = (evt.get("message") or {}).get("usage") or {}
+            context = sum(
+                int(usage.get(key) or 0)
+                for key in ("input_tokens", "cache_read_input_tokens", "cache_creation_input_tokens")
+            )
+            if context:
+                self._compacted = self._compacted or context < self._context * CONTEXT_DROP_RATIO
+                self._first_context = self._first_context or context
+                self._context = context
+        elif self.cli == "claude_code" and evt.get("type") == "result":
+            self.usage = claude_result_usage(evt)
+            self.usage.pop("cost_usd", None)  # a resumed session's cost includes its earlier turns
+        elif self.cli == "codex" and evt.get("type") == "turn.completed":
+            self.usage = codex_turn_usage(evt.get("usage"), self._before)
+        elif self.cli == "agy" and evt.get("event") == "result":
+            self.usage = agy_result_usage(evt.get("result"))
+
+    def note_safely(self, evt: dict[str, Any]) -> None:
+        try:
+            self.note(evt)
+        except (TypeError, ValueError, AttributeError, KeyError):
+            logger.debug("Skipping unreadable usage in a Brain turn event", exc_info=True)
+
+    def fields(self, session_id: str) -> dict[str, Any]:
+        if self.cli == "codex" and session_id:
+            self._context = rollout_usage(session_id, "last_token_usage").get("input_tokens", 0)
+        return {**({"turn_usage": self.usage} if self.usage else {}),
+                **({"context_tokens": self._context} if self._context else {}),
+                **({"context_start_tokens": self._first_context} if self._first_context else {}),
+                **({"context_compacted": True} if self._compacted else {})}
 
 
 class TurnTranscript:
@@ -252,9 +304,12 @@ async def run_brain_turn(
     seen_session: str | None = None
     transcript = transcript if transcript is not None else TurnTranscript()
 
+    usage: TurnUsage | None = None
+
     def result(state: str, detail: str) -> dict[str, Any]:
-        return {"turn_state": state, "turn_detail": detail[:300], "session_id": seen_session or session_id or None,
-                **transcript.fields(finished=state == "IDLE")}
+        session = seen_session or session_id
+        return {"turn_state": state, "turn_detail": detail[:300], "session_id": session or None,
+                **transcript.fields(finished=state == "IDLE"), **(usage.fields(session) if usage else {})}
 
     if not BRAIN_ID_PATTERN.fullmatch(brain_id) or (session_id and not SESSION_ID.fullmatch(session_id)):
         return result("FAILED", "Invalid Brain turn request")
@@ -273,6 +328,7 @@ async def run_brain_turn(
         sandbox_mode="read-only", timeout_sec=timeout, title=f"Brain turn ({brain_id})",
         resume_session_id=session_id, followup_prompt=prompt if session_id else "",
     )
+    usage = TurnUsage(cli, session_id)
     try:
         config = None
         if cli == "claude_code" and isinstance(adapter, (ClaudeCodeCliAdapter, CustomCliAdapter)):
@@ -310,6 +366,7 @@ async def run_brain_turn(
                 if isinstance(evt, dict):
                     seen_session = _session_from(evt) or seen_session
                     transcript.note_safely(evt)
+                    usage.note_safely(evt)
                     error = _error_from(evt) or error
                     claude_result = claude_result or evt.get("type") == "result"
                     if evt.get("type") == "rate_limit_event":
@@ -326,7 +383,10 @@ async def run_brain_turn(
         await managed.reap()
     if code != 0 or error:
         detail = error or " | ".join(tail) or "no output"
-        return result("FAILED", f"{cli} exited with code {code}: {detail}")
+        # A used-up limit is reported apart from other failures: the Broker waits for its reset instead of counting it.
+        # Raw output may hold the model's own words, so there only a short line of its own counts.
+        quota = quota_from_text(error, synthetic=True) if error else next(filter(None, map(quota_from_text, reversed(tail))), None)
+        return {**result("FAILED", f"{cli} exited with code {code}: {detail}"), **({"quota": quota} if quota else {})}
     if cli == "claude_code" and not claude_result:
         return result("FAILED", "Claude turn exited without a result")
     return result("IDLE", "Brain turn finished")

@@ -18,6 +18,7 @@ from fastapi.responses import JSONResponse
 
 from ma_broker.scheduler import BrokerScheduler
 from ma_core.config import utc_now_iso
+from ma_core.instruction_files import INSTRUCTIONS_CLEANUP_CAPABILITY
 from ma_core.messages import text, tr
 from ma_core.operator_auth import is_loopback_bind, requires_operator_token
 from ma_core.serve_routes._support import (
@@ -28,19 +29,18 @@ from ma_core.serve_routes._support import (
     _governing_policies,
     _is_ssh_config_alias,
     _publish_canvas_policies,
-    _record_brain_instructions,
     _unhosted_env_error,
     _wait_for_env_diagnostic,
     _windows_desktop_name,
 )
 
-from ma_studio.live_helpers import _attach_compiled_meta, _flatten_worker_executors
+from ma_studio.live_helpers import _attach_compiled_meta
 from ma_studio.models import (
     StudioRevisionConflict, StudioStateError, StudioStore, canvases_by_project, resolve_project_canvases,
 )
 from ma_studio.policy_compiler import compile_project_policies, compile_topology_policy
 from ma_studio.prober import probe_agent, probe_network_split_tunnel
-from ma_studio.sync_engine import compile_brain_file, plan_brain_deliveries, preview_canvas_sync
+from ma_studio.sync_engine import compile_brain_instructions, preview_canvas_sync, recorded_old_file
 
 
 logger = logging.getLogger(__name__)
@@ -67,30 +67,6 @@ def register_studio_routes(
     def publish_canvas_edit(state: dict[str, Any]) -> dict[str, Any]:
         _publish_canvas_policies(state, sched)
         return with_compiled_meta(state)
-
-    def send_brain_files(plans: list[dict[str, Any]]) -> list[dict[str, Any]]:
-        """Ask each planned Brain's node to write its instruction file, and record what was sent on the agent."""
-        # The node an Agent runs on: its live registration, else the node it is configured on.
-        nodes = {
-            str(w.get("agent_id")): str(w.get("node_id") or "")
-            for w in _flatten_worker_executors(sched.list_workers(include_offline=True))
-        }
-        for node in sched.list_nodes_overview():
-            for configured in node.get("configured_executors") or []:
-                nodes.setdefault(str(configured.get("agent_id") or ""), str(node.get("node_id") or ""))
-        results: list[dict[str, Any]] = []
-        sent: dict[str, dict[str, Any]] = {}
-        for plan in plans:
-            outcome = {"agent_id": plan["agent_id"], "agent_name": plan["agent_name"]}
-            node_id = nodes.get(plan["agent_id"])
-            if plan["problem"] or not node_id:
-                results.append({**outcome, "outcome": "NOT_SENT", "reason": plan["problem"] or tr("brain.no_node")})
-                continue
-            sent[plan["agent_id"]] = sched.enqueue_brain_instructions(node_id, plan)
-            results.append({**outcome, "outcome": "SENT", **sent[plan["agent_id"]]})
-
-        _record_brain_instructions(store, sent)
-        return results
 
     @app.post("/api/live/mobile-login")
     async def mint_mobile_login(request: Request) -> JSONResponse:
@@ -212,7 +188,7 @@ def register_studio_routes(
         previous = resolve_project_canvases(state).get(project_id)
         if previous == canvas_id:
             return {"changed": False, "project_id": project_id, "canvas_id": canvas_id, "from_canvas_id": previous,
-                    "brain_files": [], "state": with_compiled_meta(state)}
+                    "brains_updated": [], "state": with_compiled_meta(state)}
         # Read from the Broker before the store's lock is taken (see `canvas_removal_blockers`).
         open_runs = sched.open_runs_by_project().get(project_id) or []
         if open_runs:
@@ -238,47 +214,35 @@ def register_studio_routes(
             })
         brain_agents = [agent["id"] for agent in state.get("inventory", {}).get("agents", [])]
 
-        def brain_files(of_state: dict[str, Any]) -> dict[str, str]:
-            files = {}
+        def brain_hashes(of_state: dict[str, Any]) -> dict[str, str]:
+            hashes = {}
             for agent_id in brain_agents:
                 try:
-                    brain_file = compile_brain_file(of_state, agent_id, brain_repo_hint=hints)
+                    found = compile_brain_instructions(of_state, agent_id, brain_repo_hint=hints)
                 except (ValueError, KeyError, TypeError, AttributeError):
                     continue
-                if brain_file is not None:
-                    files[agent_id] = brain_file.prompt_hash
-            return files
+                if found is not None:
+                    hashes[agent_id] = found.prompt_hash
+            return hashes
 
-        before = brain_files(state)
+        before = brain_hashes(state)
         try:
             saved = store.set_project_canvas(project_id, canvas_id)
         except StudioStateError as exc:  # the canvas lost the project since it was read
             raise HTTPException(status_code=422, detail={"code": "project_not_on_canvas", "message": str(exc)}) from exc
         _publish_canvas_policies(saved, sched, force_project_id=project_id)
-        after = brain_files(saved)
-        changed = [agent_id for agent_id in brain_agents if before.get(agent_id) != after.get(agent_id)]
-        agents = {agent["id"]: agent for agent in saved.get("inventory", {}).get("agents", [])}
-        written_before = [a for a in changed if a in after and (agents[a].get("sync_state") or {}).get("last_sent")]
-        # A managed Brain reads the file in its managed working directory; any other in the agent's own directory.
-        managed_dirs = {
-            brain["brain_id"]: brain["managed_workdir"] for brain in sched.list_brains()
-            if brain["managed"] and brain["managed_workdir"]
-        }
-        results = send_brain_files([
-            plan for agent_id in written_before for plan in plan_brain_deliveries(
-                saved, agent_ids=[agent_id], brain_repo_hint=hints,
-                brain_workdir=managed_dirs.get(agents[agent_id].get("brain_id")),
-            )
-        ])
-        results += [
-            {"agent_id": agent_id, "agent_name": agents[agent_id].get("name"), "outcome": "NEEDS_UPDATE"}
-            for agent_id in changed if agent_id in after and agent_id not in written_before
+        # The publish above gave the Broker each Brain's new instructions; its sessions get them with their next turn.
+        after = brain_hashes(saved)
+        names = {agent["id"]: agent.get("name") for agent in saved.get("inventory", {}).get("agents", [])}
+        updated = [
+            {"agent_id": agent_id, "agent_name": names.get(agent_id)}
+            for agent_id in brain_agents if agent_id in after and before.get(agent_id) != after[agent_id]
         ]
         sched.record_project_canvas_switch(
             project_id, from_canvas_id=previous, canvas_id=canvas_id, canvas_name=str(canvas.get("name") or ""),
         )
         return {"changed": True, "project_id": project_id, "canvas_id": canvas_id, "from_canvas_id": previous,
-                "brain_files": results, "state": with_compiled_meta(store.get_state())}
+                "brains_updated": updated, "state": with_compiled_meta(store.get_state())}
 
     @app.get("/api/network/health")
     async def studio_network_health(peer_ip: str | None = None, allow_loopback_dev: bool = True) -> dict[str, Any]:
@@ -348,24 +312,71 @@ def register_studio_routes(
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
-    @app.post("/api/prompts/sync")
-    async def studio_sync_prompts(body: dict[str, Any] | None = None) -> dict[str, Any]:
-        """Ask each selected Brain's node to write its topology block into the Brain's working directory (U5).
+    @app.post("/api/prompts/cleanup")
+    async def studio_cleanup_instruction_files(body: dict[str, Any] | None = None) -> dict[str, Any]:
+        """Remove the topology block an older version wrote into an Agent's instruction file.
 
-        Executors are not touched here: they get the block with every task from the published policy.
+        Brains now get their instructions with their session, so such a file only misleads the other sessions that
+        read it. The file's place comes from what Studio recorded when it was written, never from the request, and
+        the node removes only the block between BrainSwat's markers.
         """
-        req = body or {}
-        state = store.get_state()
-        try:
-            plans = plan_brain_deliveries(
-                state,
-                canvas_id=req.get("canvas_id"),
-                agent_ids=req.get("agent_ids"),
-                brain_repo_hint=_brain_repo_hints(state, sched.config),
+        wanted = (body or {}).get("agent_ids")
+        capable = {
+            str(node.get("node_id")) for node in sched.list_nodes_overview()
+            if INSTRUCTIONS_CLEANUP_CAPABILITY in (node.get("worker_capabilities") or [])
+        }
+        results: list[dict[str, Any]] = []
+        requested: dict[str, dict[str, Any]] = {}
+        for agent in store.get_state().get("inventory", {}).get("agents", []):
+            last_sent = recorded_old_file(agent)
+            if not last_sent or (wanted is not None and agent["id"] not in wanted):
+                continue
+            outcome = {"agent_id": agent["id"], "agent_name": agent.get("name"), "path": last_sent["path"]}
+            node_id = str(last_sent.get("node_id") or "")
+            if node_id not in capable:
+                results.append({**outcome, "outcome": "NOT_SENT", "reason": "node_too_old", "node_id": node_id})
+                continue
+            diag = sched.enqueue_node_diagnostic(
+                node_id=node_id, kind="remove_instructions", agent_id=agent["id"], payload={"path": last_sent["path"]},
             )
-        except ValueError as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
-        return {"results": send_brain_files(plans), "state": with_compiled_meta(store.get_state())}
+            requested[agent["id"]] = {"diag_id": diag["diag_id"], "node_id": node_id, "requested_at": utc_now_iso()}
+            results.append({**outcome, "outcome": "SENT", **requested[agent["id"]]})
+
+        def record(state: dict[str, Any]) -> None:
+            for agent in state.get("inventory", {}).get("agents", []):
+                if agent.get("id") in requested:
+                    agent.setdefault("sync_state", {})["cleanup"] = requested[agent["id"]]
+
+        if requested:
+            store.mutate(record)
+        return {"results": results, "state": with_compiled_meta(store.get_state())}
+
+    @app.post("/api/prompts/cleanup/settle")
+    async def studio_settle_instruction_cleanups() -> dict[str, Any]:
+        """Apply the node's answer to each requested cleanup: a removed file is forgotten, a failure is kept to show."""
+        answers: dict[str, dict[str, Any]] = {}
+        for agent in store.get_state().get("inventory", {}).get("agents", []):
+            cleanup = (agent.get("sync_state") or {}).get("cleanup") or {}
+            diag = sched.get_diagnostic(cleanup["diag_id"]) if cleanup.get("diag_id") and "status" not in cleanup else None
+            if diag and diag["status"] in ("PASSED", "FAILED"):
+                check = ((diag.get("result") or {}).get("checks") or [{}])[0]
+                answers[agent["id"]] = {"status": diag["status"], "detail": str(check.get("detail") or "")[:300]}
+
+        def record(state: dict[str, Any]) -> None:
+            for agent in state.get("inventory", {}).get("agents", []):
+                answer = answers.get(agent.get("id"))
+                sync_state = agent.get("sync_state") or {}
+                if not answer or "cleanup" not in sync_state:
+                    continue
+                if answer["status"] == "PASSED":
+                    sync_state.pop("last_sent", None)
+                    sync_state.pop("cleanup", None)
+                else:
+                    sync_state["cleanup"].update(answer)
+
+        if answers:
+            store.mutate(record)
+        return {"changed": bool(answers), "state": with_compiled_meta(store.get_state())}
 
     @app.post("/api/probe-all")
     async def studio_probe_all() -> dict[str, Any]:

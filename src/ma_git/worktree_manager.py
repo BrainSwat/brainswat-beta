@@ -17,6 +17,7 @@ from pathlib import Path
 from typing import Iterable
 
 from ma_core.security import NAMED_SECRET_PATTERNS
+from ma_core.task_scope import scope_matches
 from ma_git.git_http_gateway import configure_cross_platform_git_repo
 
 
@@ -111,6 +112,11 @@ def _added_diff_lines(patch: str) -> Iterable[tuple[str, int, str]]:
             new_line += 1
 
 
+# B130: an executor once left a source tree cut into dozens of archives in the worktree, and all of it was pushed.
+TASK_TMP_DIR = ".ma-tmp"
+MAX_ADDED_BYTES = 20 * 1024 * 1024
+MAX_ADDED_OUTSIDE_SCOPE = 20
+
 # Build and tool caches that verification or the executor create while running tests. Listed in the base clone's
 # info/exclude (shared by all its worktrees) so `git add -A` never commits them into a task branch when the
 # project has no .gitignore (B43). Exclude rules never affect files the repository already tracks.
@@ -125,6 +131,8 @@ CACHE_EXCLUDE_PATTERNS = (
     ".cache/",
     # F59: an editable install of a setuptools project (`uv sync`, `pip install -e .`) writes it into the source tree.
     "*.egg-info/",
+    # B130: where the executor guides tell an executor to put temporary files and archives.
+    f"/{TASK_TMP_DIR}/",
 )
 _CACHE_EXCLUDE_HEADER = "# ma: build and tool caches (B43)"
 
@@ -344,6 +352,8 @@ class WorktreeManager:
         forbidden_paths: list[str] | None = None,
         max_diff_lines: int = 2000,
         max_file_bytes: int = 10 * 1024 * 1024,
+        max_added_bytes: int = MAX_ADDED_BYTES,
+        scope_paths: list[str] | None = None,
         require_clean_git_diff: bool = False,
     ) -> HygieneResult:
         changed = self.collect_changed_files(wt_path, base_commit)
@@ -358,6 +368,8 @@ class WorktreeManager:
         merged_forbidden = [*GLOBAL_FORBIDDEN_PATHS, *(forbidden_paths or [])]
         wt_resolved = wt_path.resolve()
         oversized: list[str] = []
+        added_bytes = 0
+        added_outside: list[str] = []
 
         for item in changed:
             paths = [item.path, item.previous_path] if item.previous_path is not None else [item.path]
@@ -380,9 +392,24 @@ class WorktreeManager:
                     findings.append({"path": item.path, "reason": "symlink_escape"})
             elif full_p.is_file():
                 size = full_p.stat().st_size
+                if item.change_type == "A":
+                    added_bytes += size
+                    if scope_paths and not any(scope_matches(item.path, pattern) for pattern in scope_paths):
+                        added_outside.append(item.path)
                 if size > max_file_bytes:
                     oversized.append(item.path)
                     findings.append({"path": item.path, "size_bytes": size, "limit_bytes": max_file_bytes})
+
+        # B130: many files, each small enough, can still be a push nobody wanted. A few new files outside the declared
+        # scope stay a note for the reviewer (`scope_check`); this many are leftovers or another task's work.
+        if added_bytes > max_added_bytes:
+            violations.append(f"New files add up to {added_bytes} bytes (limit {max_added_bytes})")
+            findings.append({
+                "path": "(all new files together)", "size_bytes": added_bytes, "limit_bytes": max_added_bytes,
+            })
+        if len(added_outside) > MAX_ADDED_OUTSIDE_SCOPE:
+            violations.append(f"{len(added_outside)} new files are outside the declared scope")
+            findings.extend({"path": path, "reason": "outside_allowed_paths"} for path in added_outside[:20])
 
         # Scan added lines in diff for secret patterns
         diff_res = _git(

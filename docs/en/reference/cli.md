@@ -12,6 +12,9 @@ Every command lists all its options with `--help`.
 | `bswat login` | Prints the link and the token that sign a browser in to Studio. It finds a server installed with `bswat service install`; for one started by hand, add the `--data-dir` and `--port` it uses |
 | `bswat diagnostics --data-dir <directory>` | Creates the diagnostics file |
 | `bswat-worker` | Starts a Worker on another machine; the first time, use the pairing command Studio gives you |
+| `bswat-doctor check` | Checks that this machine's Tailscale settings keep its normal network untouched (no exit node, no DNS takeover, no subnet routes); `gen-acl` writes Tailscale access rules |
+| `bswat-mcp` | The MCP server a Brain uses, started by the Brain's CLI; activating a Brain writes its configuration, so you do not run it yourself |
+| `bswat-broker` | Starts only the Broker, without Studio and the built-in Worker; normally use `bswat serve` |
 
 ## Common `bswat serve` options
 
@@ -27,7 +30,7 @@ Every command lists all its options with `--help`.
 
 ## Other ACP agents
 
-An ACP agent is an executor of type `acp` with the command that starts it. If `opencode` is on the Worker's `PATH`, Studio's node window lists "OpenCode (ACP)" and one click enables it. For another agent, open "Add Other CLI (Advanced)" there, enter its launch command and tick the ACP box. The stored executor entry looks like this:
+An ACP agent is an executor of type `acp` with the command that starts it. If `opencode` is on the Worker's `PATH`, Studio's node window lists "OpenCode (ACP)" and one click enables it; DeepSeek Harness, Cursor, Grok Build and WorkBuddy are listed the same way, see [Connect an ACP agent](../guides/acp-agents.md#known-acp-agents). For another agent, open "Add Other CLI (Advanced)" there, enter its launch command and tick the ACP box; step by step in [Connect an ACP agent](../guides/acp-agents.md). The stored executor entry looks like this:
 
 ```json
 {

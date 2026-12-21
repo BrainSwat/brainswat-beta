@@ -31,10 +31,9 @@ from ma_core.operator_auth import LOOPBACK_HOSTS, same_origin
 from ma_core.schemas import SchemaValidationError
 from ma_core.serve_routes._support import (
     _brain_gateway_url,
-    _brain_repo_hints,
+    _publish_brain_instructions,
     _publish_canvas_policies,
     remove_project_from_studio,
-    _record_brain_instructions,
     _require_registered_project,
     brain_projects_from_canvases,
     load_project_template,
@@ -55,7 +54,6 @@ from ma_studio.compiler import _find_canvas
 from ma_studio.live_helpers import _flatten_worker_executors, _resolve_live_project_id
 from ma_studio.models import StudioStore, canvases_by_project, resolve_project_canvases
 from ma_studio.policy_compiler import canvas_project_cards
-from ma_studio.sync_engine import plan_brain_deliveries
 
 
 logger = logging.getLogger(__name__)
@@ -77,6 +75,7 @@ class UpdateBrainConfigRequest(BaseModel):
 
     allow_self_edit: StrictBool | None = None
     allow_self_approve: StrictBool | None = None
+    allow_effort_choice: StrictBool | None = None
 
 
 class SetRunOwnerRequest(BaseModel):
@@ -151,29 +150,17 @@ def register_live_run_routes(
 
     @app.put("/api/live/brains/{brain_id}/managed")
     async def live_manage_brain(brain_id: str, body: ManageBrainRequest) -> dict[str, Any]:
-        def plan_instructions(agent_id: str, workdir: str) -> dict[str, Any]:
-            state = store.get_state()
-            try:
-                plans = plan_brain_deliveries(
-                    state, agent_ids=[agent_id], brain_repo_hint=_brain_repo_hints(state, sched.config),
-                    brain_workdir=workdir,
-                )
-            except (ValueError, KeyError, TypeError, AttributeError) as exc:
-                return {"problem": str(exc)}
-            return plans[0] if plans else {"problem": tr("brain.no_canvas", agent_id=agent_id)}
-
         try:
-            diag = sched.set_brain_managed(brain_id, **body.model_dump(), plan_instructions=plan_instructions)
+            diag = sched.set_brain_managed(brain_id, **body.model_dump())
         except LookupError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         except StateConflictError as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
-        instructions = diag.get("instructions")
-        if instructions and instructions["outcome"] == "SENT":
-            _record_brain_instructions(store, {
-                diag["agent_id"]: {key: value for key, value in instructions.items() if key != "outcome"},
-            })
-            diag["instructions"] = {key: instructions[key] for key in ("outcome", "diag_id", "path")}
+        if body.enabled:
+            # Its turns carry the instructions the Broker holds: make sure those are the current canvases'. False
+            # when no canvas has its Agent as a Brain, so there are none.
+            _publish_brain_instructions(store.get_state(), sched)
+            diag["instructions_published"] = sched.brain_instructions(brain_id) is not None
         return diag
 
     @app.post("/api/live/brains/{brain_id}/wake")
@@ -851,6 +838,16 @@ def register_live_run_routes(
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
+    @app.put("/api/live/projects/{project_id}/run-duration-limit")
+    async def live_set_run_duration_limit(body: dict[str, Any], project_id: str) -> dict[str, Any]:
+        seconds = body.get("seconds")
+        if isinstance(seconds, bool) or not isinstance(seconds, int):
+            raise HTTPException(status_code=400, detail="'seconds' must be a whole number")
+        try:
+            return sched.set_run_duration_limit(project_id, seconds)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
     @app.put("/api/live/projects/{project_id}/cross-review")
     async def live_set_cross_review(body: dict[str, Any], project_id: str) -> dict[str, Any]:
         paths = body.get("paths", [])
@@ -1005,12 +1002,19 @@ def register_live_run_routes(
             task["progress"] = progress
         for a in attempts:
             a["report"] = st.loads(a.pop("report_json"))
+            a["model_choice"] = st.loads(a.pop("model_choice_json"))
         # B87 ⑥: the latest report says when skipped tests jumped against the last accepted task.
         latest = next((a for a in attempts if isinstance(a["report"], dict)), None)
         if latest and (warnings := sched.verification_skip_warnings(
             task["project_id"], task_id, latest["report"], before=latest.get("finished_at"),
         )):
             latest["verification_warnings"] = warnings
+        # B162: files the latest attempt changed outside the task's scope, by the accept gate's own rule.
+        if latest:
+            from ma_brain.handoff_policy import scope_outside_files
+
+            if outside := scope_outside_files(task["spec"], latest["report"]):
+                latest["scope_outside"] = outside
         return {"task": task, "attempts": attempts, "artifacts": artifacts, "events": events, "logs": logs}
 
     @app.get("/api/live/tasks/{task_id}/diff")
@@ -1257,6 +1261,10 @@ def register_live_run_routes(
             task_spec["review_of"] = body["review_of"]
         if "scope" in body:
             task_spec["scope"] = body["scope"]
+        if isinstance(body.get("execution_limits"), dict):  # the dispatch dialog's time limit
+            task_spec["execution_limits"] = body["execution_limits"]
+        if body.get("reasoning_effort"):  # F72: less effort than the Agent card's, for this task
+            task_spec["reasoning_effort"] = str(body["reasoning_effort"])
         if body.get("explore") is True:  # F69: try an alternative on its own branch; never merged
             task_spec["explore"] = True
         if body.get("base_from_task"):  # F69: continue an accepted exploration
@@ -1468,6 +1476,7 @@ def register_live_run_routes(
                 resume_from_attempt=req.get("resume_from_attempt"),
                 feedback=req.get("feedback"),
                 fresh=req.get("fresh", False),
+                from_base=req.get("from_base", False),
                 spec_patch=req.get("spec_patch"),
             )
 

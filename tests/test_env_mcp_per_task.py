@@ -243,6 +243,30 @@ def test_task_prompt_names_the_transfer_tools_only_when_they_can_be_used(tmp_pat
     assert ("sync_dir_to_env" in prompt) is named
 
 
+def test_b62_prompt_promises_env_tools_only_when_the_run_gets_them(tmp_path: Path, home: Path, monkeypatch):
+    daemon = _daemon(tmp_path, {"agy-1": AgyCliOrSdkAdapter("agy-1")})
+    claude, agy = ClaudeCodeCliAdapter("c"), daemon.adapters["agy-1"]
+    assert daemon._env_tools_attached(CodexCliAdapter("x"), "read-only")
+    assert daemon._env_tools_attached(claude, "workspace-write")
+    assert not daemon._env_tools_attached(claude, "read-only")
+    # AGY has only the global registration: nothing yet, then refused, then in place.
+    assert not daemon._env_tools_attached(agy, "workspace-write")
+    monkeypatch.setattr(diagnostics_module.shutil, "which", lambda name: f"/bin/{name}")
+    for code, attached in ((1, False), (0, True)):
+        monkeypatch.setattr(
+            daemon, "_run_cli", lambda argv, timeout=20, code=code: subprocess.CompletedProcess(argv, code, "", "refused"),
+        )
+        daemon._provision_env_mcp_for_local_clis(force=True)
+        assert daemon._env_tools_attached(agy, "workspace-write") is attached
+
+    prompt = daemon._render_prompt_file(
+        task_spec=sample_task(project_id="p", run_id="r", task_id="t1", title="T", target_agent=AGENT),
+        executor_type="agy_cli", worktree_path=tmp_path, artifact_dir=tmp_path,
+        output_summary_path=tmp_path / "s.json", env_tools=False,
+    ).read_text(encoding="utf-8")
+    assert "tools not connected" in prompt and "`blockers`" in prompt and "exec_on_env" not in prompt
+
+
 def test_agent_with_empty_env_list_gets_nothing(tmp_path: Path):
     daemon = _daemon(tmp_path, {}, envs=[])
     assert daemon._env_mcp_for_agent(AGENT) is None

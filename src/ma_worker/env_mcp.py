@@ -522,7 +522,10 @@ def create_env_mcp_server(
     )
 
     @mcp.tool(
-        description="List all Env nodes this Agent is directly authorized to access on the canvas.",
+        description=(
+            "List the Env nodes this agent is authorized to use on the canvas, with each one's `env_id`, type, host, "
+            "permission (`exec` or `inspect-only`) and work directory."
+        ),
         annotations=ToolAnnotations(
             read_only_hint=True,
             destructive_hint=False,
@@ -589,7 +592,10 @@ def create_env_mcp_server(
             "`exclusive=true` waits until nothing else runs on the Env and keeps others off it meanwhile "
             "(use it for performance measurements). `wait_sec` bounds the wait (default 1800, max 7200); "
             "when it passes, the command is not run and the call returns `busy` with who holds the Env. "
-            "`timeout_sec` bounds the command itself (max 1800; 180 when another node runs it)."
+            "`timeout_sec` bounds the command itself (max 1800; 180 when another node runs it). On an SSH Env, a "
+            "command that is still running when the call times out or the task is cancelled may keep running there: "
+            "start long jobs so that you can find and stop them, and check for leftovers before an exclusive "
+            "measurement."
         ),
         annotations=ToolAnnotations(
             read_only_hint=False,

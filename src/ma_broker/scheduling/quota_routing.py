@@ -184,6 +184,7 @@ class QuotaRoutingMixin:
     def _online_executors_in_tx(self, conn: Connection, now_ts: float) -> dict[str, list[tuple[str, dict[str, Any]]]]:
         """Per Agent ID, its (host OS, executor profile) on every node that may claim for it now."""
         managed, configs, labels = self._quota_configs(conn)
+        shared = self._shared_accounts(conn)
         out: dict[str, list[tuple[str, dict[str, Any]]]] = {}
         for node in conn.execute(
             """
@@ -200,6 +201,7 @@ class QuotaRoutingMixin:
                 if not agent_id or executor.get("health") == "OFFLINE":
                     continue
                 if _node_allows_executor(node["node_id"], agent_id, node["node_id"] in managed, configs):
+                    executor.update(shared.get((node["node_id"], agent_id), {}))
                     executor["account_label"] = labels.get((node["node_id"], agent_id))
                     out.setdefault(agent_id, []).append((str(registration.get("host_os") or ""), executor))
         return out

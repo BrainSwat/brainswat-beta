@@ -168,7 +168,7 @@ async function bootstrap() {
     document.getElementById("sync-modal").classList.add("hidden")
   );
 
-  document.getElementById("btn-confirm-sync").addEventListener("click", sendBrainTopology);
+  document.getElementById("btn-confirm-sync").addEventListener("click", removeOldInstructionFiles);
 
   const fitCanvasToCards = () => {
     const viewport = document.getElementById("canvas-viewport");

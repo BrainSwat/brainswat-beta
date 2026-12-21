@@ -12,6 +12,7 @@ import httpx
 import pytest
 from fastapi.testclient import TestClient
 
+from ma_brain.handoff_policy import build_compact_snapshot
 from ma_broker.server import create_broker_app
 from ma_core.config import BrokerConfig, utc_now_iso
 from ma_core.serve import create_unified_app
@@ -99,6 +100,41 @@ def tool(broker, monkeypatch):
 
 
 # --- the queue ---------------------------------------------------------------------------------------------------
+
+
+def test_a_brains_snapshot_says_who_could_take_work_now_and_where_a_command_runs(broker):
+    sched = broker.sched
+    token = sched.create_brain("planner", "Planner", ["demo"])
+    targets = [AGENT, "free-1", "paused-1", "down-1", "gone-1"]
+    sched.set_topology_policy(project_id="demo", policy={
+        **_policy(), "brain_dispatch": {"planner": targets},
+        "envs": {"env-1": ENV, "env-2": {**ENV, "id": "env-2"}},
+    })
+    sched.register_worker({
+        "schema_version": "1.0", "node_id": "node-1", "host_os": "linux", "reported_at": utc_now_iso(),
+        "executors": [{
+            "agent_id": agent, "executor_type": "mock", "adapter_mode": "cli_exec", "health_detail": "",
+            "health": "OFFLINE" if agent == "down-1" else "READY", "capabilities": [], "current_load": 0,
+            "max_concurrency": 3,  # the fixture's three tasks hold every slot of AGENT
+        } for agent in targets[:-1]],
+    })
+    with sched.storage.transaction() as conn:
+        conn.execute(
+            "INSERT INTO executor_recovery (node_id, agent_id, paused_at, paused_reason)"
+            " VALUES ('node-1', 'paused-1', ?, 'x')", (utc_now_iso(),),
+        )
+    broker.ask("t1")
+    broker.ask("t2", "exclusive")
+
+    snapshot = TestClient(broker.app).get(
+        "/api/v1/brain/projects/demo/snapshot", headers={"Authorization": f"Bearer {token}"},
+    )
+    seen = build_compact_snapshot(snapshot.json())  # what the Brain's tool returns
+    assert seen["agents_now"] == {
+        AGENT: "busy", "free-1": "free", "paused-1": "paused", "down-1": "offline", "gone-1": "offline",
+    }
+    assert seen["env_running"] == {"env-1": {"tasks": ["t1"], "waiting": 1}}, "env-2 has no command running"
+    assert "agents_now" not in sched.get_project_snapshot("demo"), "the operator's view is not a Brain's"
 
 
 def test_shared_calls_run_side_by_side(broker):

@@ -2,6 +2,43 @@
 
 What each release changes for people who use BrainSwat. Versions follow [PEP 440](https://peps.python.org/pep-0440/): `b` marks a beta.
 
+## 0.5.0b4
+
+Less quota for the same work, a memory that lasts between runs, and messages on your phone.
+
+**New**
+
+- The Brain can give simple tasks a lower effort and say why, once you turn on "Let the Brain lower the effort per task" on its card (off by default). The effort on the executor's card is the ceiling, and the model stays the same. You can also choose a lower effort when you dispatch a task yourself. The task's details show the effort that ran.
+- Executors with the same account label count as one quota, on the cards and when tasks are dispatched.
+- The Brain uses fewer and smaller turns: finished tasks of a run are reviewed together while others are still running (for at most 10 minutes), the run's report is written once, and a long conversation starts its next run in a fresh session. A run's card shows the Brain's own usage.
+- Phone notifications: on the Integrations page, add a Feishu, DingTalk, WeCom or Telegram bot and get a message when something waits for you, a run finishes or a Brain stops.
+- The longest time a run may take can be set per project (8 hours by default, up to 48), and a run shows until when it may go on.
+- Reviews and research can hand in a full report, shown in the task's details.
+- DeepSeek Harness, Cursor's Agent CLI, Grok Build and WorkBuddy are listed in the Node Hub as ACP agents when installed, off until you enable them. Cursor used to be found as a command template that did not work on Windows. A new guide shows how to connect an ACP agent, and how to switch one from a custom command template.
+- Memory: preferences that hold for every project (only you write them) and notes per project (you and the Brain write them). The Brain reads both every time it looks at a project, so a rule you stated once survives a compacted session, a new session and a change of model. Manage them under "Memory" in a project's settings; a note the Brain thinks should apply everywhere arrives in your inbox as a suggestion.
+- A Brain on several canvases reads its duties once instead of once per canvas (a two-canvas Brain's instructions went from about 32,000 to about 20,000 characters), reads only the snapshot of the project a turn is about, and ends a turn in one line when it has already answered you.
+- The Brain sees which of its executors are free and on which environments a task's command is running, and gives a free executor independent work before it stops, instead of handling only the event in front of it.
+- In a full-auto run, the Brain settles choices that can be undone and asks only before something irreversible, public, paid, needing new access or changing the goal.
+- Three new guides: timer rules, explorations, and environments (commands, file transfer and running alone on a server). Explorations now have their own entry in the feature book (ORC-15). Four quick-start pictures were retaken: they still showed the prompt-sync notice that no longer exists.
+
+**Changed**
+
+- The Brain's instructions now come with its session instead of a file in its working directory, so other sessions you open in that directory are no longer told to act as the Brain, and there is no "Sync" step after you change the canvas. A hosted Brain gets them with its next turn; a session of your own fetches them when you tell it to work as the Brain. Files written by earlier versions can be removed from the top of Build mode (the node must run this version).
+
+**Fixed**
+
+- The node diagnostics ("Ping" and "Probe Env") only created a new file in the Worker's work directory, so a directory where existing files cannot be changed looked healthy until the first task failed. They now also rewrite and replace an existing file in the directory where task worktrees are placed, and name the step that failed.
+- "Redo from Scratch" on a task did not redo it: like every retry it continued the code the last attempt had pushed, leftover files included. It now starts a new session from the task's starting commit and keeps the old branch; the task drawer's retry options have the same choice, and a Brain can ask for it. After a retry or a reject, Studio says where the next attempt starts. Sending a task back to its base is also final now: a later attempt no longer returns to the branch that was given up.
+- A task that changed files outside its change scope and passed its checks was reported as "all gates green", and accepting it by hand in Studio gave no notice. Studio now says how many files are outside the scope and names them before you accept: in the chat, the inbox, the task timeline and the task drawer. What is intercepted has not changed.
+- The time limit in the dispatch dialog had no effect; tasks ran with the project's default.
+- In a long run the CLI compacts the Brain's session, which could drop its instructions. The Brain now gets them again with the turn after a compaction (Claude Code and Codex).
+- A hosted Brain that runs out of quota continues by itself after the reset. It used to stop after three failures.
+- A task that only checks something ends when its checks fail, instead of running the same checks again.
+- Large leftovers in a task's folder are no longer pushed: too much new data, or many new files outside the task's scope, stops the push and is listed in the report.
+- Looking up a project from a terminal no longer stops a hosted Brain.
+- Studio says whether an upgrade waits for the machine's current task, and explains why one did not start. Pairing commands hide their one-time token on screen.
+- An ACP agent found when a machine is paired (OpenCode until now) was switched on, although Studio showed it as off. It now stays off until you enable it. Machines paired earlier keep their current setting, so check "Node Hub → Agents" if you did not mean to use one.
+
 ## 0.5.0b3
 
 Files open in Studio, and the conversation page works properly on a phone.

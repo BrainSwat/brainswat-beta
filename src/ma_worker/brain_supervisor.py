@@ -8,9 +8,10 @@ import os
 import re
 import shutil
 import time
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from ma_core.messages import english, msg
 from ma_worker.adapters.base import CLI_QUOTA_EXHAUSTED, quota_reset_at
@@ -50,6 +51,12 @@ _CLAUDE_LIMIT = re.compile(r"\b(?:hit your (?:[\w-]+ )?limit|limit reached)\b", 
 _CLAUDE_RESETS = re.compile(
     r"\bresets\s+(?:at\s+)?(?P<h>\d{1,2})(?::(?P<m>\d{2}))?\s*(?P<ampm>[ap]\.?m\.?)?(?![\w:])", re.IGNORECASE,
 )
+# A limit that lifts on another day: "resets Dec 20, 6pm (Asia/Shanghai)", "resets Dec 20 at 6:30pm".
+_CLAUDE_RESETS_ON = re.compile(
+    r"\bresets\s+(?:on\s+)?(?P<month>[A-Z][a-z]{2,8})\.?\s+(?P<day>\d{1,2})(?:st|nd|rd|th)?(?:,?\s+(?P<year>\d{4}))?,?\s+"
+    r"(?:at\s+)?(?P<h>\d{1,2})(?::(?P<m>\d{2}))?\s*(?P<ampm>[ap]\.?m\.?)?(?![\w:])", re.IGNORECASE,
+)
+_ZONE = re.compile(r"\((?P<zone>[A-Za-z_]+/[A-Za-z_/+-]+|UTC)\)")
 _CLAUDE_RESET_EPOCH = re.compile(r"limit reached\|(?P<epoch>\d{9,11})\b", re.IGNORECASE)
 
 
@@ -97,6 +104,28 @@ def _last_assistant_text(transcript: Path) -> tuple[str, bool] | None:
     return None
 
 
+def _claude_reset_at(text: str, now: datetime | None) -> str | None:
+    """The reset time of Claude's wording, restated in the form the shared parser reads."""
+    now = now or datetime.now().astimezone()
+    if zone := _ZONE.search(text):
+        try:
+            now = now.astimezone(ZoneInfo(zone["zone"]))
+        except (ZoneInfoNotFoundError, ValueError):
+            pass  # no time zone data on this machine: the CLI prints its local zone, so read it as local time
+    dated = _CLAUDE_RESETS_ON.search(text)
+    match = dated or _CLAUDE_RESETS.search(text)
+    if match is None:
+        return quota_reset_at(text, now)
+    clock = f"{int(match['h'])}:{match['m'] or '00'} {(match['ampm'] or '').replace('.', '').upper()}".strip()
+    if not dated:
+        return quota_reset_at(f"try again at {clock}", now)
+    year = int(match["year"] or now.year)
+    at = quota_reset_at(f"try again at {match['month']} {match['day']}, {year} {clock}", now)
+    if at and not match["year"] and datetime.fromisoformat(at.replace("Z", "+00:00")) < now - timedelta(days=1):
+        at = quota_reset_at(f"try again at {match['month']} {match['day']}, {year + 1} {clock}", now)  # over New Year
+    return at
+
+
 def quota_from_text(text: str, synthetic: bool = False, now: datetime | None = None) -> dict[str, Any] | None:
     """{"detail", "resets_at"} when a Brain's last message is a provider usage-limit message, else None.
 
@@ -109,11 +138,8 @@ def quota_from_text(text: str, synthetic: bool = False, now: datetime | None = N
         return None
     if match := _CLAUDE_RESET_EPOCH.search(text):
         resets_at = datetime.fromtimestamp(int(match["epoch"]), timezone.utc).isoformat().replace("+00:00", "Z")
-    elif match := _CLAUDE_RESETS.search(text):
-        ampm = (match["ampm"] or "").replace(".", "").upper()
-        resets_at = quota_reset_at(f"try again at {int(match['h'])}:{match['m'] or '00'} {ampm}".strip(), now)
     else:
-        resets_at = quota_reset_at(text, now)
+        resets_at = _claude_reset_at(text, now)
     return {"detail": " ".join(text.split())[:QUOTA_DETAIL_CHARS], "resets_at": resets_at}
 
 

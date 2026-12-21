@@ -51,6 +51,11 @@ def fill(sched, pid: str) -> dict[str, list[str]]:
             (run_id, pid, now, now),
         )
         conn.execute(
+            "INSERT INTO brain_turn_usage (diag_id, brain_id, run_id, conversation_id, usage_json, finished_at)"
+            " VALUES (?, ?, ?, ?, '{}', ?)",
+            (f"turn-{pid}", BRAIN, run_id, conversation_id, now),
+        )
+        conn.execute(
             "INSERT INTO milestone_reports (run_id, brain_id, title, summary_md, created_at) VALUES (?, ?, 't', 's', ?)",
             (run_id, BRAIN, now),
         )
@@ -93,6 +98,7 @@ def fill(sched, pid: str) -> dict[str, list[str]]:
         )
     for name in (f"repos/{pid}.git", f"clones/{pid}", f"artifacts/{pid}", f"artifacts/land-main/{pid}", f"logs/{pid}"):
         (sched.config.data_dir / name).mkdir(parents=True, exist_ok=True)
+    sched.add_memory_note(scope="project", project_id=pid, text=f"a lesson of {pid}")  # F76
     return {"run_id": [run_id], "task_id": [t["task_id"] for t in tasks], "conversation_id": [conversation_id]}
 
 

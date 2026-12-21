@@ -1,6 +1,8 @@
 """Where each agent CLI reads its standing instructions, and the managed topology block written there (U5).
 
-Stdlib only: used by the Worker (writes the files on its node) and by Studio (shows where they go).
+The Worker writes the block for an executor into its task's worktree. A Brain gets its instructions with its session
+instead; a block that a version before that wrote into a Brain's working directory is removed on the operator's
+request (`strip_topology_block`). Stdlib only: used by the Worker and by Studio (which shows where the block goes).
 """
 
 from __future__ import annotations
@@ -16,6 +18,9 @@ INSTRUCTION_FILE_BY_CLI = {
     "agy": "GEMINI.md",
     "opencode": "AGENTS.md",
 }
+
+# A Worker that can remove such a block from a file (`remove_instructions` diagnostic).
+INSTRUCTIONS_CLEANUP_CAPABILITY = "brain.instructions_cleanup"
 
 # F56: a project's task language (Studio project card `task_language`), as named to agents.
 TASK_LANGUAGES = {"zh-CN": "Simplified Chinese", "en": "English"}
@@ -56,6 +61,16 @@ def valid_instruction_filename(name: str | None) -> bool:
 
 def render_topology_block(markdown: str) -> str:
     return f"<!-- MA:TOPOLOGY:BEGIN -->\n{markdown.rstrip()}\n<!-- MA:TOPOLOGY:END -->\n"
+
+
+def strip_topology_block(existing_text: str) -> str | None:
+    """The text without its managed block, everything outside the markers kept; None when it holds no such block."""
+    begin, end = BEGIN_RE.search(existing_text), END_RE.search(existing_text)
+    if not (begin and end and end.start() >= begin.end()):
+        return None
+    after = existing_text[end.end():]
+    after = after[2:] if after.startswith("\r\n") else after[1:] if after.startswith("\n") else after
+    return f"{existing_text[: begin.start()]}{after}"
 
 
 def inject_topology_block(existing_text: str | None, block: str) -> str:

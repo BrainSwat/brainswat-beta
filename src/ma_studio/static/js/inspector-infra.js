@@ -78,13 +78,14 @@ function renderInfraHostInspector(titleEl, bodyEl, sel) {
         ${
           pairRes
             ? `<div style="margin-top:10px;display:flex;flex-direction:column;gap:6px">
+                <div style="text-align:right">${pairingRevealButtonHtml()}</div>
                 <div class="nh-cmd-box">
                   <div class="nh-cmd-head"><span>Linux / WSL2 / macOS</span><button class="btn btn-ghost btn-xs" data-inf-copy="bash">${esc(t("inspInfra.copy"))}</button></div>
-                  <pre class="nh-cmd-pre">${esc(pairRes.commands?.bash || "")}</pre>
+                  ${pairingCommandHtml(pairRes, "bash")}
                 </div>
                 <div class="nh-cmd-box">
                   <div class="nh-cmd-head"><span>Windows PowerShell</span><button class="btn btn-ghost btn-xs" data-inf-copy="powershell">${esc(t("inspInfra.copy"))}</button></div>
-                  <pre class="nh-cmd-pre">${esc(pairRes.commands?.powershell || "")}</pre>
+                  ${pairingCommandHtml(pairRes, "powershell")}
                 </div>
               </div>`
             : ""
@@ -106,6 +107,7 @@ function renderInfraHostInspector(titleEl, bodyEl, sel) {
           }),
         });
         appState.nodeHub.pairingResult = res;
+        appState.nodeHub.pairingRevealed = false;
         renderInspector();
         showToast(t("inspInfra.pairGeneratedToast"), "success");
       } catch (err) {
@@ -113,14 +115,12 @@ function renderInfraHostInspector(titleEl, bodyEl, sel) {
       }
     });
     bodyEl.querySelectorAll("[data-inf-copy]").forEach((btn) => {
-      btn.addEventListener("click", async () => {
-        const txt = appState.nodeHub.pairingResult?.commands?.[btn.dataset.infCopy] || "";
-        if (txt && navigator.clipboard) {
-          await navigator.clipboard.writeText(txt);
-          showToast(t("inspInfra.copiedPairCmdToast"), "success");
-        }
+      btn.addEventListener("click", () => {
+        const cmd = appState.nodeHub.pairingResult?.commands?.[btn.dataset.infCopy];
+        if (cmd) copyTextWithToast(cmd, t("nh.copyCmdLabel", { kind: btn.dataset.infCopy }));
       });
     });
+    bindPairingReveal(bodyEl, renderInspector);
     document.getElementById("btn-inf-open-nh")?.addEventListener("click", () => openNodeHub("pair"));
     document.getElementById("btn-inf-broker-ssh-env")?.addEventListener("click", () =>
       addNewCard("env", { workerNodeId: "", envType: "ssh", placeOnProject: false })
@@ -228,6 +228,11 @@ function renderInfraHostInspector(titleEl, bodyEl, sel) {
         .toLowerCase();
       if (!/^[a-z0-9][a-z0-9_-]{1,31}$/.test(customWid)) {
         showToast(t("inspInfra.invalidAgentIdToast"), "warn");
+        return;
+      }
+      const heldType = agentIdTypeConflict(customWid, tool.executor_type, nh?.configured_executors || [], nh?.executors || []);
+      if (heldType) {
+        showToast(t("nh.agentIdTakenOtherType", { id: customWid, type: heldType }), "warn");
         return;
       }
       const exPayload = {

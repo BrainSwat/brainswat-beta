@@ -65,7 +65,8 @@ elif args[0] == "stop":
     print(state.get("stop_output", "Stopped"))
     sys.exit(state.get("stop_code", 0))
 elif args[0] == "-p":
-    sys.stdin.read()
+    with (root / "prompts.jsonl").open("a") as log:
+        log.write(json.dumps(sys.stdin.read()) + "\\n")
     print(json.dumps({"type": "result", "session_id": state["turn_session_id"],
                       "is_error": bool(state.get("launch_code")), "result": state["launch_output"]}))
     sys.exit(state.get("launch_code", 0))
@@ -296,6 +297,10 @@ LOCAL_9AM = datetime(2026, 12, 4, 9, 0, tzinfo=timezone(timedelta(hours=9)))
     ("Claude AI usage limit reached|1765000000", True, "2025-12-06T05:46:40Z"),
     ("You've hit your usage limit. Try again in 2 hours.", True, "2026-12-04T02:00:00Z"),
     ("You've hit your limit", True, None),
+    # A limit that lifts on another day, with and without a zone other than the machine's.
+    ("You've hit your weekly limit · resets Dec 20, 6pm", True, "2026-12-20T09:00:00Z"),
+    ("You've hit your weekly limit · resets Dec 20 at 6:30pm (Asia/Shanghai)", True, "2026-12-20T10:30:00Z"),
+    ("You've hit your weekly limit · resets Jan 2, 9am", True, "2027-01-02T00:00:00Z"),
 ])
 def test_quota_reset_time_from_the_last_message(text, synthetic, resets_at):
     assert brain_supervisor.quota_from_text(text, synthetic, LOCAL_9AM) == {"detail": text, "resets_at": resets_at}
@@ -445,11 +450,10 @@ async def test_broker_worker_lifecycle(tmp_path, monkeypatch, fake_claude, execu
                 "X-MA-Worker-Node": node_id,
             })
             assert spoofed.status_code == 403
-            written, = await worker.sync_remote_config_and_diagnostics()
-            assert written["status"] == "PASSED"
-            assert "Brain Duties" in (workdir / "CLAUDE.local.md").read_text(encoding="utf-8")
-            assert calls() == []
+            # Nothing is written into the Brain's working directory: its instructions come with the turn's prompt.
             assert await worker.sync_remote_config_and_diagnostics() == []
+            assert not (workdir / "CLAUDE.local.md").exists()
+            assert calls() == []
 
             async def get_brain():
                 listing = await client.get("/api/live/brains")
@@ -489,6 +493,10 @@ async def test_broker_worker_lifecycle(tmp_path, monkeypatch, fake_claude, execu
             await handle_pending_turn()
             first, second = turn_calls()
             assert second["args"][-2:] == ["--resume", SESSION]
+            # The CLI gets the Brain's instructions in the first prompt of a session; the resumed one has read them.
+            opening, resumed = [json.loads(line) for line in (tmp_path / "prompts.jsonl").read_text().splitlines()]
+            assert "#### Brain Duties" in opening and "</brain-instructions>" in opening
+            assert "</brain-instructions>" not in resumed and "get_brain_instructions" in resumed
             assert second["args"][0] == "-p"
             assert (await client.post("/api/live/brains/nobody/wake")).status_code == 404
 
@@ -508,9 +516,8 @@ async def test_broker_worker_lifecycle(tmp_path, monkeypatch, fake_claude, execu
             other_dir.mkdir()
             enabled = await client.put(manage, json={"enabled": True, "workdir": str(other_dir)})
             assert enabled.status_code == 200, enabled.text
-            await worker.sync_remote_config_and_diagnostics()
-            assert (other_dir / "CLAUDE.local.md").is_file()
             await handle_pending_turn()
+            assert not (other_dir / "CLAUDE.local.md").exists()
             assert turn_calls()[-1]["cwd"] == str(other_dir)
             assert "--resume" not in turn_calls()[-1]["args"]
             brain = await get_brain()

@@ -104,6 +104,12 @@ function healthText(raw) {
   return HEALTH_META[raw]?.label || raw || t("common.unknown");
 }
 
+/** The Broker's own pause reasons in the reader's language; a reason someone wrote stays as written. */
+function runPauseReasonText(reason) {
+  const duration = /^Run exceeded its duration limit \(([\d.]+) h/.exec(String(reason || ""));
+  return duration ? t("run.pausedDuration", { hours: duration[1] }) : String(reason || "");
+}
+
 function statusText(raw) {
   return RAW_STATUS_LABELS[raw] || raw || t("common.unknown");
 }
@@ -121,6 +127,12 @@ function statusPill(raw, extraClass = "") {
 /** F69: marks an exploration (tried on its own branch, never merged) wherever a task is listed. */
 function explorePillHtml(task) {
   return task?.explore ? `<span class="pill pill-explore" title="${esc(t("explore.pillTitle"))}">${esc(t("explore.pill"))}</span>` : "";
+}
+
+/** F72: the effort asked for this task alone; without one the Agent card's applies and nothing is shown. */
+function taskEffortPillHtml(task) {
+  const effort = task?.reasoning_effort;
+  return effort ? `<span class="pill" title="${esc(t("taskEffort.pillTitle"))}">${esc(t("taskEffort.pill", { effort }))}</span>` : "";
 }
 
 const LIVE_REVIEW_STATUSES = ["IN_REVIEW", "NEEDS_DECISION"];
@@ -159,6 +171,8 @@ const BROKER_SSE_EVENT_TYPES = [
   "task.failed_retryable",
   "task.failed_exhausted",
   "task.environment_retry",
+  "task.quota_stuck",
+  "task.quota_rerouted",
   "task.accepted",
   "task.rejected",
   "task.cancelled",
@@ -187,6 +201,7 @@ const BROKER_SSE_EVENT_TYPES = [
   "brain.token_rotated",
   "brain.turn_started",
   "brain.turn_failed",
+  "brain.quota_waiting",
   "brain.turns_circuit_open",
 ];
 
@@ -224,8 +239,7 @@ const appState = {
   syncModal: {
     previews: [],
     selectedAgentId: null,
-    checkedIds: new Set(),
-    diagResults: {},
+    onlyAgentIds: null,
   },
   live: {
     connected: false,
@@ -272,6 +286,7 @@ const appState = {
     selectedNodeId: null,
     selectedAgentId: "",
     pairingResult: null,
+    pairingRevealed: false,
     activeDiag: null,
     diagPollTimer: null,
   },
@@ -795,23 +810,19 @@ function followPresetPrompt(agent, previousRole) {
 /** The file each CLI reads standing instructions from (mirrors ma_core/instruction_files.py). */
 const INSTRUCTION_FILE_BY_PROVIDER = { claude_code: "CLAUDE.local.md", codex: "AGENTS.md", agy: "GEMINI.md" };
 
+/** A Brain gets its instructions with its session, an executor with every task (U5): no Agent is ever out of date. */
 function topologyDeliveryText(agent) {
+  if (getCanvasAgentRoleInfo(agent).isBrain) return t("core.deliveryBrainSession");
   const file = INSTRUCTION_FILE_BY_PROVIDER[agent.provider?.type];
-  if (getCanvasAgentRoleInfo(agent).isBrain) {
-    if (!file) return t("core.deliveryBrainNoFile");
-    if (!agent.brain_dir) return t("core.deliveryBrainNoDir", { file });
-    return t("core.deliveryBrainReady", { dir: agent.brain_dir, file });
-  }
   return file
     ? t("core.deliveryExecFile", { file })
     : t("core.deliveryExecCustom");
 }
 
-/** Only a Brain can be out of date: executors get the current topology with every task (U5). */
-function isAgentStale(agent) {
-  const comp = getAgentComputed(agent.id);
-  if (!comp || !getCanvasAgentRoleInfo(agent).isBrain) return false;
-  return agent.sync_state?.last_sent?.prompt_hash !== comp.prompt_hash;
+/** A version before session delivery wrote this Agent's block into a file in its working directory, and Studio
+ *  recorded where. It is no longer read as the Brain's instructions; the operator can have its node remove it. */
+function agentHasOldInstructionFile(agent) {
+  return Boolean(agent.sync_state?.last_sent?.path);
 }
 
 function esc(str) {
@@ -929,4 +940,24 @@ function defaultEdgeConfig(sourceEntity, targetEntity) {
     return { direction: "bidirectional", permission: "read-only", note: t("core.edgeNote.projectProject") };
   }
   return { direction: "bidirectional", permission: "network-reachable", note: t("core.edgeNote.envEnv") };
+}
+
+/** B162: "3 files outside the change scope: a, b, c and 1 more", or "" when there are none. */
+function scopeOutsideText(count, files) {
+  const names = Array.isArray(files) ? files.map((f) => String(f || "").trim()).filter(Boolean) : [];
+  const total = Math.max(Number(count) || 0, names.length);
+  if (!total) return "";
+  const shown = names.slice(0, 5);
+  const list = shown.join(t("common.listSep")) + (total > shown.length && shown.length ? t("scope.outsideMore", { count: total - shown.length }) : "");
+  return list ? t("scope.outside", { count: total, files: list }) : t("scope.outsideCountOnly", { count: total });
+}
+
+/** B163: where a re-queued task's next attempt starts ("new session, from the task's starting commit"), or "". */
+function taskStartText(start) {
+  if (!start || typeof start !== "object" || !start.code) return "";
+  const files = Number(start.files);
+  const code = start.code === "branch" && Number.isFinite(files) && start.files != null
+    ? t("start.code.branchFiles", { files })
+    : t(`start.code.${["base", "branch", "worktree", "merge", "integration"].includes(start.code) ? start.code : "base"}`);
+  return t("start.join", { session: t(start.session === "continue" ? "start.session.continue" : "start.session.new"), code });
 }

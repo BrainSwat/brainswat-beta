@@ -312,3 +312,37 @@ def test_task_language_reaches_the_prompt_and_every_fix_round(tmp_path):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class RemoveInstructionsDiagnosticTests(unittest.TestCase):
+    """The node removes the block an older version wrote into a Brain's working directory, and nothing else."""
+
+    def _run(self, root: Path, path: Path | str) -> tuple[bool, str]:
+        daemon = WorkerDaemon(WorkerConfig(node_id="n", local_root=root / "w"), adapters={})
+        result = DiagnosticResult()
+        passed = asyncio.run(daemon._diag_remove_instructions({"kind": "remove_instructions", "payload": {"path": str(path)}}, result))
+        return passed, result.checks[0]["detail"]
+
+    def test_removes_only_the_marked_block_and_never_touches_other_files(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo = make_repo(root, {"AGENTS.md": f"checked in\n{render_topology_block(TOPOLOGY)}"})
+            mixed, only, plain = repo / "CLAUDE.local.md", repo / "GEMINI.md", root / "CLAUDE.local.md"
+            mixed.write_text(f"my notes\n{render_topology_block(TOPOLOGY)}after\n", encoding="utf-8")
+            only.write_text(render_topology_block(TOPOLOGY), encoding="utf-8")
+            plain.write_text("no block here\n", encoding="utf-8")
+            (repo / "notes.md").write_text(render_topology_block(TOPOLOGY), encoding="utf-8")
+
+            self.assertTrue(self._run(root, mixed)[0])
+            self.assertEqual(mixed.read_text(encoding="utf-8"), "my notes\nafter\n")
+            self.assertTrue(self._run(root, only)[0])
+            self.assertFalse(only.exists(), "a file that held only the block is removed")
+            for untouched in (plain, repo / "missing" / "AGENTS.md"):
+                passed, detail = self._run(root, untouched)
+                self.assertTrue(passed, detail)  # nothing of ours is there: the record can be dropped
+            self.assertEqual(plain.read_text(encoding="utf-8"), "no block here\n")
+            for refused in (repo / "AGENTS.md", repo / "notes.md", "CLAUDE.local.md"):
+                passed, detail = self._run(root, refused)
+                self.assertFalse(passed, detail)  # checked in, not an instruction file, not an absolute path
+            self.assertIn(TOPOLOGY, (repo / "AGENTS.md").read_text(encoding="utf-8"))
+            self.assertIn(TOPOLOGY, (repo / "notes.md").read_text(encoding="utf-8"))

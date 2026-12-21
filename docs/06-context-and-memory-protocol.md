@@ -4,6 +4,16 @@
 >
 > 本文档定义**仓库内版本化共享记忆（`.collab/`）**、**Context Pack 精准投喂协议**与**紧凑结构化反馈契约**。
 
+
+> **与当前实现的对照（2026-12-21 按代码核对）**：本文是最初的目标设计。下列各点以代码为准：
+> - **现在的记忆功能不是本文的 `.collab/`。** 已实现的记忆（功能全书 ORC-14）存在 Broker 的数据库里，分两层：对所有项目生效的偏好（只有操作员能写，最多 10 条）和单个项目的笔记（操作员和 Brain 都能写，最多 12 条），每条最多 200 字符。Brain 每次读项目快照时拿到这两层，执行者读不到。用法见 [Brain 和自主档位](zh/guides/brain-and-autonomy.md) 的「记忆」一节。
+> - `.collab/` 目录（§2）没有实现成产品功能：没有代码创建或写入它，Brain 的说明里也不提它。留下的痕迹有三处：`.collab/ARCHITECTURE.md`、`.collab/DECISIONS.md`、`.collab/reports/**` 在项目的默认禁改路径里，执行者改不了；执行者的角色模板里有一句不要改这三处；TaskSpec 的 `spec_path` 字段说明拿 `.collab/specs/` 举例。仓库里要不要放这样的文档由使用者自己定。
+> - 里程碑报告（§2 的 `reports/`）存在 Broker 的数据库里，标题最多 200 字符、正文最多 4000 字符，在 Studio 的对话和批次里显示，不写进仓库。
+> - Brain 的角色说明不放在仓库的 `CLAUDE.md` 里，随它的会话下发；执行者的说明写进各自 CLI 读取的说明文件，仓库里已有同名文件时改为放进任务提示。见 [07 §5](07-visual-topology-studio.md)。
+> - Context Pack（§3）已实现为 TaskSpec 的字段：目标、`context_files`、`allowed_paths` / `forbidden_paths`、验收命令、`previous_attempt_feedback`。`spec_path` 是可选字段，没有代码要求它指向 `.collab/specs/`。
+> - 尺寸预算（§4.1）：`summary` 上限 1500 字符与本文一致；`output_tail` 的上限是 6000 字符；只读类任务可以另交一份完整报告 `details`（最多 2 万字符），只在取任务报告和打开任务详情时返回，不进事件和摘要；给 Brain 的快照仍按约 4KB 裁（取消和废弃的任务折叠成计数），记忆的两层笔记加在这个上限之外，由各自的条数和字数上限约束。
+> - §5 的只读审查、基于确定提交接力、冲突解决任务都已实现。另有探索任务（ORC-15）：验收通过后不合入，后续任务用 `base_from_task` 从它的提交继续。
+
 ---
 
 ## 1. 双轨记忆模型（Operational State vs. Knowledge Memory）

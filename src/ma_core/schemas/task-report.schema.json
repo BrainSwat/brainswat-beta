@@ -238,6 +238,11 @@
       "maxLength": 1500,
       "description": "执行器精炼总结（核心实现、已验证点与已知限制），严禁粘贴大段代码。"
     },
+    "details": {
+      "type": "string",
+      "maxLength": 20000,
+      "description": "可选，仅只读类任务（REVIEW / VERIFY / RESEARCH）：完整报告。事件和摘要里只有 summary，取任务报告时才给出全文。"
+    },
     "review_findings": {
       "type": "array",
       "description": "仅 REVIEW / VERIFY 任务填写的结构化审查问题列表。",

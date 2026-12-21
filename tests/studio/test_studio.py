@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 import tempfile
 import unittest
 from pathlib import Path
@@ -19,7 +20,7 @@ from ma_studio.agent_prompts import default_agent_prompt
 from ma_studio.compiler import compile_agent_prompt, compile_canvas_prompts
 from ma_studio.models import StudioStore, build_empty_state
 from ma_studio.policy_compiler import compile_project_policies, compile_topology_policy
-from ma_studio.sync_engine import is_brain_agent, plan_brain_deliveries, preview_canvas_sync
+from ma_studio.sync_engine import is_brain_agent, preview_canvas_sync
 
 SAMPLE_STATE = Path(__file__).resolve().parents[1] / "fixtures" / "studio_sample_state.json"
 
@@ -151,13 +152,14 @@ class CompilerTests(unittest.TestCase):
         self.assertEqual(prompts(), legacy)
         sentence = (
             "  For this project, write task descriptions, review comments, reports, plan summaries, run and milestone "
-            "reports, and replies to the operator in {}, and leave commands, paths, code, identifiers, raw logs and "
-            "quoted output unchanged."
+            "reports, {} in {}, and leave commands, paths, code, identifiers, raw logs and quoted output unchanged."
         )
+        # A Brain turn's last words reach the operator's chat as well (F55); an executor has no such words.
+        replies = {"remote-claude": "replies to the operator and the last words of your turn"}
         for code, name in (("zh-CN", "Simplified Chinese"), ("en", "English")):
             project["task_language"] = code
             for aid, text in prompts().items():
-                line = sentence.format(name) + "\n"
+                line = sentence.format(replies.get(aid, "and replies to the operator"), name) + "\n"
                 self.assertIn(line, text)
                 self.assertEqual(text.replace(line, "", 1), legacy[aid])
 
@@ -167,8 +169,8 @@ class CompilerTests(unittest.TestCase):
         for aid in ("local-codex", "local-agy"):
             self.assertEqual(mixed[aid], english[aid])
         first, second = mixed["remote-claude"].split("(`dir-web-demo`) | Path:")
-        self.assertIn(sentence.format("English"), first)
-        self.assertIn(sentence.format("Simplified Chinese"), second)
+        self.assertIn(sentence.format(replies["remote-claude"], "English"), first)
+        self.assertIn(sentence.format(replies["remote-claude"], "Simplified Chinese"), second)
         self.assertEqual(mixed["remote-claude"].count("For this project, write"), 2)
         # F56: each project's policy carries its own task language for the claims (none when unset).
         for entity in (project, other):
@@ -178,6 +180,13 @@ class CompilerTests(unittest.TestCase):
         self.assertEqual(policies[other["project_id"]]["task_language"], "zh-CN")
         project["task_language"] = ""
         self.assertNotIn("task_language", compile_project_policies(state)[project["project_id"]])
+
+    def test_b131_a_project_without_a_path_gets_no_empty_path_field(self) -> None:
+        state = build_brain_state()
+        self.assertIn(" | Path: `", compile_agent_prompt(state, "remote-claude").markdown)
+        for project in state["inventory"]["projects"]:
+            project["path"] = ""
+        self.assertNotIn("Path: ``", compile_agent_prompt(state, "remote-claude").markdown)
 
     def test_brain_role_lists_connected_broker_projects_and_review_instructions(self) -> None:
         state = build_brain_state()
@@ -193,16 +202,23 @@ class CompilerTests(unittest.TestCase):
         role = compiled.markdown.split("#### Brain Duties\n", 1)[1].split("\n### ", 1)[0]
         for text in (
             "You own the batch", "section 2 that you hold `delegate` permission on", "send work back with feedback",
-            "`main` / `master`", "This section overrides", "`ma-broker`", "`get_project_snapshot`", "`await_events`",
+            "`main` / `master`", "This section overrides", "`ma-broker`", "`get_project_snapshot`",
             "`brain.message`", "`reply_to_operator`", "`in_reply_to`",
             "Broker project ID `multi-agent`", "草稿项目**: not registered with the Broker", hints["multi-agent"],
-            "`git fetch <repo> <task-branch>`", "`scope.paths`", "`dir/**`", "`src/pkg/**`",
-            "`verification.commands`", "put separate commands in separate entries",
-            "`python -m pytest tests/test_example.py`", "`git diff --check`",
-            "Worker virtualenv", "`list_workers`", "`host_os`", "`shell: true`",
-            "exit codes the Harness actually observes",
+            "`git fetch <repo> <task-branch>`",
         ):
             self.assertIn(text, role)
+        # Whether to wait is said per situation (a managed turn's prompt says not to), and how to write a spec is in
+        # the default role text, which the Broker's submission checks back up: the duties repeat neither.
+        for text in ("`await_events`", "`scope.paths`", "`verification.commands`"):
+            self.assertNotIn(text, role)
+        default_role = default_agent_prompt("brain")
+        for text in (
+            "`scope.paths`", "`dir/**`", "`src/pkg/**`", "`verification.commands`",
+            "put separate commands in separate entries", "`python -m pytest tests/test_example.py`",
+            "`git diff --check`", "`list_workers`", "`host_os`", "`shell: true`",
+        ):
+            self.assertIn(text, default_role)
         self.assertNotIn("interpreters given by absolute path", role)
         self.assertNotIn("dir-multi-agent", role)
         self.assertNotIn("web-dashboard", role)
@@ -316,38 +332,57 @@ class CompilerTests(unittest.TestCase):
 
 
 class SyncEngineTests(unittest.TestCase):
-    """U5: Studio shows where each Agent receives its topology and only plans writes for Brains."""
+    """U5: Studio shows how each Agent receives its topology; it writes nothing itself."""
 
-    def test_preview_shows_real_delivery_per_role(self) -> None:
+    def test_preview_shows_real_delivery_per_role_and_a_recorded_old_file(self) -> None:
         state = with_executor_roles(build_sample_state())
+        codex = next(a for a in state["inventory"]["agents"] if a["id"] == "local-codex")
+        # Written by a version before session delivery, when this Agent was a Brain: still listed for removal.
+        codex["sync_state"] = {"last_sent": {"prompt_hash": "h", "diag_id": "d", "node_id": "n", "path": "/srv/brain/AGENTS.md"}}
+        # Versions before that recorded only a time: no location, so nothing to remove.
+        next(a for a in state["inventory"]["agents"] if a["id"] == "remote-claude")["sync_state"] = {"last_sent": "2026-12-08T00:00:00Z"}
         previews = {p["agent_id"]: p for p in preview_canvas_sync(state, "canvas-main")}
         self.assertEqual(previews["remote-claude"]["role"], "brain")
-        self.assertEqual(previews["remote-claude"]["delivery"]["filename"], "CLAUDE.local.md")
-        self.assertEqual(previews["remote-claude"]["delivery"]["problem"], "Brain working directory not set")
+        self.assertEqual(previews["remote-claude"]["delivery"]["kind"], "brain_session")
+        self.assertIsNone(previews["remote-claude"]["old_file"])
         for executor, filename in (("local-codex", "AGENTS.md"), ("local-agy", "GEMINI.md")):
             self.assertEqual(previews[executor]["role"], "executor")
             self.assertEqual(previews[executor]["delivery"]["kind"], "task_worktree")
             self.assertEqual(previews[executor]["delivery"]["filename"], filename)
-            self.assertFalse(previews[executor]["has_changes"], "executors get the topology with every task")
-        self.assertNotIn("unified_diff", previews["local-codex"])
+        self.assertEqual(previews["local-codex"]["old_file"], {"path": "/srv/brain/AGENTS.md", "node_id": "n", "cleanup": None})
+        self.assertNotIn("has_changes", previews["remote-claude"])
 
-    def test_brain_plan_comes_from_state_and_tracks_last_write(self) -> None:
-        state = with_executor_roles(build_sample_state())
-        claude = next(a for a in state["inventory"]["agents"] if a["id"] == "remote-claude")
-        claude["brain_dir"] = "/srv/brain"
-        plans = plan_brain_deliveries(state, "canvas-main")
-        self.assertEqual([p["agent_id"] for p in plans], ["remote-claude"])
-        plan = plans[0]
-        self.assertEqual((plan["directory"], plan["filename"], plan["problem"]), ("/srv/brain", "CLAUDE.local.md", None))
-        self.assertTrue(plan["markdown"].strip())
-        preview = next(p for p in preview_canvas_sync(state, "canvas-main") if p["agent_id"] == "remote-claude")
-        self.assertTrue(preview["has_changes"])
-        claude["sync_state"] = {"last_sent": {"prompt_hash": plan["prompt_hash"], "diag_id": "d", "node_id": "n"}}
-        preview = next(p for p in preview_canvas_sync(state, "canvas-main") if p["agent_id"] == "remote-claude")
-        self.assertFalse(preview["has_changes"])
-        claude["base_prompt"] += "\n- new rule"
-        preview = next(p for p in preview_canvas_sync(state, "canvas-main") if p["agent_id"] == "remote-claude")
-        self.assertTrue(preview["has_changes"], "a canvas change makes the Brain's file out of date")
+    def test_each_role_reads_only_its_own_text_and_every_broker_tool_it_names_exists(self) -> None:
+        """Whatever the way a text reaches an Agent, a Brain's duties go to Brains only and name real tools."""
+        import asyncio
+
+        from ma_brain.mcp_server import BrokerBrainClient, create_mcp_server
+        from ma_broker.scheduling.brain_turns import brain_turn_prompt
+        from ma_studio.sync_engine import compile_brain_instructions
+
+        state = build_brain_state()
+        server = create_mcp_server(BrokerBrainClient())
+        tools = {tool.name for tool in asyncio.run(server.list_tools())}
+        # The card in this state has its own text: the default Brain text is checked beside what is compiled.
+        brain_texts = [server.instructions, default_agent_prompt("brain", "claude_code")]
+        for item in compile_canvas_prompts(state, "canvas-main"):
+            agent, block = {"id": item.agent_id}, item.markdown
+            held = compile_brain_instructions(state, agent["id"])
+            self.assertEqual(block.count("### 1. Your Identity and Role"), 1, agent["id"])
+            if agent["id"] == "remote-claude":
+                self.assertIn("#### Brain Duties", held.markdown)
+                brain_texts += [held.markdown] + [
+                    brain_turn_prompt(["demo"], [], 1, wake=True, instructions=held.markdown, instructions_delivery=mode)
+                    for mode in ("inline", "tool", "read", "none")
+                ]
+            else:
+                self.assertIsNone(held, "the Broker holds Brain instructions for Brains only")
+                for brain_only in ("Brain Duties", "submit_task_dag", "accept_and_merge_task", "get_brain_instructions"):
+                    self.assertNotIn(brain_only, block, agent["id"])
+        verbs = "get|list|submit|await|accept|reject|write|finish|reply|trip|cancel|retry|create|dispatch"
+        named = {name for text in brain_texts for name in re.findall(rf"\b(?:{verbs})_[a-z]+(?:_[a-z]+)*\b", text)}
+        self.assertGreater(len(named), 8)
+        self.assertEqual(named - tools, set(), "a Brain is told to call a tool that the ma-broker server does not have")
 
     def test_brain_rule_matches_the_client(self) -> None:
         agents = {"a", "b"}
@@ -358,7 +393,7 @@ class SyncEngineTests(unittest.TestCase):
 
 
 class PromptRoutesTests(unittest.IsolatedAsyncioTestCase):
-    async def test_local_broker_repo_hint_reaches_preview_policy_and_sync(self) -> None:
+    async def test_local_broker_repo_hint_reaches_preview_policy_and_the_brokers_copy(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             config = BrokerConfig(data_dir=Path(tmp) / "custom broker")
             store = StudioStore(config.data_dir / "studio_state.json")
@@ -381,15 +416,11 @@ class PromptRoutesTests(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(response.status_code, 200)
                     self.assertIn(repo, response.json()["agent_prompts"]["remote-claude"])
 
-                    with patch.object(scheduler, "list_nodes_overview", return_value=[
-                        {"node_id": "brain-node", "configured_executors": [{"agent_id": "remote-claude"}]},
-                    ]), patch.object(scheduler, "enqueue_node_diagnostic", return_value={"diag_id": "d"}) as enqueue:
-                        response = await client.post("/api/prompts/sync", json=selection)
-                    self.assertEqual(response.status_code, 200)
-                    self.assertEqual(enqueue.call_args.kwargs["payload"]["markdown"], preview["compiled_markdown"])
-                    result = response.json()
-                    self.assertEqual(result["results"][0]["prompt_hash"], preview["prompt_hash"])
-                    meta = result["state"]["_computed"]["active_canvas_compiled"]
+                    # The Broker holds the same text for the Brain's sessions; no route writes it anywhere.
+                    held = scheduler.brain_instructions("remote-claude")
+                    self.assertEqual((held["markdown"], held["prompt_hash"]), (preview["compiled_markdown"], preview["prompt_hash"]))
+                    self.assertEqual((await client.post("/api/prompts/sync", json=selection)).status_code, 404)
+                    meta = (await client.get("/api/state")).json()["_computed"]["active_canvas_compiled"]
                     self.assertEqual(meta["remote-claude"]["prompt_hash"], preview["prompt_hash"])
             finally:
                 app.state.storage.close()

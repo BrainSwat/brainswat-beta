@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from datetime import datetime, timezone
 from sqlite3 import Connection
 from typing import Any
 
@@ -128,6 +129,24 @@ def _report_digest(report: dict[str, Any], gate_failures: list[str]) -> dict[str
     return digest
 
 
+SCOPE_OUTSIDE_NAMES = 5
+
+
+def scope_outside_summary(spec: dict[str, Any], report: dict[str, Any]) -> tuple[int, list[str]]:
+    """B162: how many files an attempt changed outside its declared scope, and the first few names.
+
+    Decided by the same rule as the accept gate (`scope_outside_files`), so what a reviewer is shown before
+    accepting is what the gate acts on. Names are capped: every event is read by a Brain.
+    """
+    from ma_brain.handoff_policy import scope_outside_files
+
+    outside = scope_outside_files(spec, report)
+    if not outside:
+        return 0, []
+    total = max(len(outside), len((report.get("scope_check") or {}).get("outside") or []))
+    return total, [str(path)[:200] for path in outside[:SCOPE_OUTSIDE_NAMES]]
+
+
 def _required_check_failure(name: str, result: dict[str, Any]) -> str | None:
     if result.get("skipped"):
         return f"required check '{name}' was not run"
@@ -188,3 +207,13 @@ def _report_gate_failures(spec: dict[str, Any], report: dict[str, Any]) -> list[
     if not (hygiene["path_policy_passed"] and hygiene["secret_scan_passed"] and hygiene["diff_size_passed"]):
         failures.append("hygiene checks failed")
     return failures
+
+
+def _parse_utc_dt(value: Any) -> datetime | None:
+    if not isinstance(value, str) or not value:
+        return None
+    try:
+        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return parsed.astimezone(timezone.utc) if parsed.tzinfo else None

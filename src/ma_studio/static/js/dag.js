@@ -88,7 +88,8 @@ function renderTaskSessionDrawer(titleEl, ctrlEl, bodyEl, invMap) {
     const verifyBox = document.getElementById("session-verify-patch-box");
     const cachedDetail = appState.live.selectedTaskDetail?.taskId === task.id ? appState.live.selectedTaskDetail?.data : null;
     const baseVer = cachedDetail?.task?.spec?.verification || { commands: [], require_clean_git_diff: false };
-    const extra = { next_target_agent: task.target_agent };
+    // B163: this button says "from scratch", so it asks for that: a new session at the task's base commit.
+    const extra = { next_target_agent: task.target_agent, from_base: true };
     const matchingBox = verifyBox && (!verifyBox.dataset.taskId || verifyBox.dataset.taskId === task.id) ? verifyBox : null;
     if (matchingBox && matchingBox.dataset.dirty === "true") {
       const { specPatch, error } = buildVerificationSpecPatch(matchingBox.querySelector("[data-verify-cmd-list]"), baseVer);

@@ -315,6 +315,7 @@ function chatTaskLinesHtml(tasks, runId, invMap) {
       <button type="button" class="chat-task-line" data-chat-task="${esc(tk.task_id)}" data-chat-run="${esc(runId || "")}">
         <span class="chat-task-title">${esc(tk.title || tk.task_id)}</span>
         ${explorePillHtml(tk)}
+        ${taskEffortPillHtml(tk)}
         <span class="chat-task-agent">${iconHtml}${esc(chatAgentName(tk.target_agent, invMap))}</span>
       </button>`;
   }).join("")}</div>`;
@@ -348,6 +349,8 @@ function chatDigestText(digest) {
   if (checks.length) parts.push(t("chat.checksPassed", { passed, total: checks.length }));
   const files = digest.diff_stats?.files_changed ?? digest.diff_stats?.files;
   if (files != null) parts.push(t("chat.filesChanged", { count: files }));
+  const outside = scopeOutsideText(digest.scope_outside_count, digest.scope_outside_files);
+  if (outside) parts.push(outside);
   if (digest.summary) parts.push(digest.summary);
   return parts.join(" · ");
 }
@@ -367,6 +370,7 @@ function chatRunEndText(card) {
     if (!check.finished_by) lines.push(t("chat.runEnd.checkNotRun", { reason }));
     else lines.push(t(check.finished_by === "operator" ? "chat.runEnd.checkFailedByYou" : "chat.runEnd.checkFailedByBrain", { reason }));
   }
+  if (card.check_skipped) lines.push(t("chat.runEnd.checkSkipped"));
   // The operator knows why they stopped a run; a Brain's reason is news.
   if (card.kind === "run_aborted" && card.by && card.by !== "operator" && card.reason) {
     lines.push(t("chat.runEnd.brainStopped", { reason: card.reason }));
@@ -544,6 +548,7 @@ function chatPendingHtml(feed, { expanded = false, shownRunId = null } = {}) {
         <span class="task-status-dot ts-dot-RUNNING" aria-hidden="true"></span>
         <span class="chat-task-title">${esc(tk.title || tk.task_id)}</span>
         ${explorePillHtml(tk)}
+        ${taskEffortPillHtml(tk)}
         <span class="chat-task-agent">${esc(tk.progress?.summary || tk.progress?.text || statusText(tk.status))}</span>
       </button>`).join("");
   const more = hidden
@@ -1016,7 +1021,8 @@ function renderChatHead(conv, feed) {
   }
   const stateLabel = conv.archived_at ? t("chat.archivedTag") : conv.legacy ? chatLegacyLabel(conv) : chatGroupLabel(conv.state);
   const brain = (appState.live.brains || []).find((item) => item.brain_id === conv.brain_id);
-  const presence = brain?.managed && brain.driver_state === "CIRCUIT_OPEN" ? t("chat.brainStoppedShort") : brain ? (brain.online || brain.managed ? t("chat.brainOnline") : t("chat.brainOffline")) : "";
+  const presence = brain?.managed && brain.driver_state === "CIRCUIT_OPEN" ? t("chat.brainStoppedShort")
+    : brain?.managed && brain.quota_resume_at ? t("chat.brainQuotaWait", { time: chatTime(brain.quota_resume_at) }) : brain ? (brain.online || brain.managed ? t("chat.brainOnline") : t("chat.brainOffline")) : "";
   const runId = conv.active_run_id;
   const readOnly = chatIsReadOnly(conv);
   const dis = readOnly ? " disabled" : "";

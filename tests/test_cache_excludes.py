@@ -8,7 +8,13 @@ import unittest
 from pathlib import Path
 
 from ma_git.git_http_gateway import init_bare_repo
-from ma_git.worktree_manager import CACHE_EXCLUDE_PATTERNS, WorktreeManager, ensure_cache_excludes
+from ma_git.worktree_manager import (
+    CACHE_EXCLUDE_PATTERNS,
+    MAX_ADDED_OUTSIDE_SCOPE,
+    TASK_TMP_DIR,
+    WorktreeManager,
+    ensure_cache_excludes,
+)
 
 
 def _git(repo: Path, *args: str) -> str:
@@ -43,6 +49,29 @@ class CacheExcludeTests(unittest.TestCase):
 
             changed = _git(wt, "diff", "--name-only", base_sha, "HEAD").split()
             self.assertEqual(changed, ["calc.py"])
+
+    def test_leftover_files_block_the_push_unless_they_are_in_the_temporary_directory(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            mgr, wt, _branch, base_sha = self._prepare(Path(tmp))
+            (wt / TASK_TMP_DIR).mkdir()
+            (wt / TASK_TMP_DIR / "src.tar").write_bytes(b"x" * 5000)
+            (wt / "src").mkdir()
+            for i in range(MAX_ADDED_OUTSIDE_SCOPE + 1):
+                (wt / "src" / f"part{i}").write_bytes(b"x\n" * 10)
+
+            def check(**kw):
+                return mgr.run_hygiene_checks(wt_path=wt, base_commit=base_sha, **kw)
+
+            # Inside the declared scope, many new files are a normal change; the temporary directory never counts.
+            self.assertTrue(check(scope_paths=["src/**"], max_added_bytes=1000).all_passed)
+            outside = check(scope_paths=["docs/**"])
+            self.assertFalse(outside.path_policy_passed)
+            self.assertIn({"path": "src/part0", "reason": "outside_allowed_paths"}, outside.findings)
+            too_big = check(scope_paths=["src/**"], max_added_bytes=400)
+            self.assertFalse(too_big.path_policy_passed)
+            self.assertIn(
+                {"path": "(all new files together)", "size_bytes": 420, "limit_bytes": 400}, too_big.findings,
+            )
 
     def test_existing_exclude_entries_are_kept_and_not_duplicated(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

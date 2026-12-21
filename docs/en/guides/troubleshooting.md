@@ -41,5 +41,5 @@ It holds versions, the state of each machine's agents, the IDs and exit codes of
 | A run stays at "Pending planning · Brain disconnected" | Turn on hosted mode, or start Claude Code in the Brain working directory |
 | A hosted turn says the working directory is not trusted | Run `claude` in that directory once, accept the trust prompt, then turn hosted mode on again |
 | The session has no `ma-broker` tools | Restart Claude Code and allow `ma-broker` from `.mcp.json` |
-| You changed the canvas and the Brain does not seem to know | Click "Sync" at the top of Build mode; restart the session if it is your own |
+| You changed the canvas and the Brain does not seem to know | A hosted Brain gets the change with its next turn. In a session of your own, tell it to read its Brain instructions again |
 | "Hosted Circuit Open" | It failed three times in a row. Fix the cause and click "Re-enable Hosted" |

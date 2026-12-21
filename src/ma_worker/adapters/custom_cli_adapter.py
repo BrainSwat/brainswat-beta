@@ -82,25 +82,26 @@ class CustomCliAdapter(ExecutorAdapter):
         )
 
     def render_command(self, invocation: ExecutionInvocation) -> str:
+        model, effort = self.model_hint, self.effort_for(invocation)
         rendered_cmd = self.command_template.format(
             worktree_path=str(invocation.worktree_path),
             prompt_file=str(invocation.prompt_file),
             output_summary_path=str(invocation.output_summary_path),
             sandbox_mode=invocation.sandbox_mode,
-            model=self.model_hint,
-            effort=self.reasoning_effort,
+            model=model,
+            effort=effort,
         )
         binary = (self.probe_binary or shlex.split(self.command_template)[0]).lower()
         # Automatically inject --model / --effort flags for known CLIs when not explicitly templated
-        if self.model_hint and "{model}" not in self.command_template and "--model" not in rendered_cmd:
+        if model and "{model}" not in self.command_template and "--model" not in rendered_cmd:
             if any(k in binary for k in ("claude", "cursor", "agent", "aider")):
-                model_arg = self.model_hint
-                if ("cursor" in binary or binary == "agent") and self.reasoning_effort and "[" not in model_arg:
-                    model_arg = f"{model_arg}[effort={self.reasoning_effort}]"
+                model_arg = model
+                if ("cursor" in binary or binary == "agent") and effort and "[" not in model_arg:
+                    model_arg = f"{model_arg}[effort={effort}]"
                 rendered_cmd = f"{rendered_cmd} --model {shlex.quote(model_arg)}"
-        if self.reasoning_effort and "{effort}" not in self.command_template and "--effort" not in rendered_cmd:
+        if effort and "{effort}" not in self.command_template and "--effort" not in rendered_cmd:
             if "claude" in binary:
-                eff = self.reasoning_effort if self.reasoning_effort in ("low", "medium", "high") else "high"
+                eff = effort if effort in ("low", "medium", "high") else "high"
                 rendered_cmd = f"{rendered_cmd} --effort {eff}"
         if invocation.resume_session_id and "--resume" not in rendered_cmd and "claude" in binary:
             rendered_cmd = f"{rendered_cmd} --resume {shlex.quote(invocation.resume_session_id)}"
@@ -185,7 +186,7 @@ class CustomCliAdapter(ExecutorAdapter):
 
     async def collect_summary(self, handle: ExecutionHandle) -> ExecutorOutputSummary:
         sid = str((handle.backend_ref or {}).get("session_id") or handle.invocation.resume_session_id or "")
-        metadata = {"session_id": sid, "model": self.model_hint, "reasoning_effort": self.reasoning_effort}
+        metadata = {"session_id": sid, "model": self.model_hint, "reasoning_effort": self.effort_for(handle.invocation)}
         if handle.cancelled:
             return ExecutorOutputSummary(executor_status="CANCELLED", summary="Cancelled", **metadata)
         if handle.backend_ref.get("timed_out"):

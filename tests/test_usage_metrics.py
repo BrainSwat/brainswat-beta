@@ -177,7 +177,7 @@ def test_codex_resume_reports_only_what_the_round_added(tmp_path):
 
 
 def test_codex_resume_baseline_falls_back_to_the_rollout(tmp_path, monkeypatch):
-    from ma_worker.adapters.codex_adapter import _rollout_total_usage
+    from ma_worker.adapters.codex_adapter import rollout_usage
 
     home = tmp_path / "codex"
     monkeypatch.setenv("CODEX_HOME", str(home))
@@ -192,12 +192,12 @@ def test_codex_resume_baseline_falls_back_to_the_rollout(tmp_path, monkeypatch):
     ]
     (day / "rollout-2026-12-07-th-9.jsonl").write_text("\n".join(map(json.dumps, events)) + "\nnot json\n",
                                                        encoding="utf-8")
-    assert _rollout_total_usage("th-9") == {
+    assert rollout_usage("th-9") == {
         "input_tokens": 30, "cached_input_tokens": 20, "cache_write_input_tokens": 0, "output_tokens": 3,
         "reasoning_output_tokens": 2,
     }
-    assert _rollout_total_usage("missing") == {}
-    assert _rollout_total_usage("") == {}
+    assert rollout_usage("missing") == {}
+    assert rollout_usage("") == {}
 
 
 def test_claude_resume_counts_only_the_cost_added_since():

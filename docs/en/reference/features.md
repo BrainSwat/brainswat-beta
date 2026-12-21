@@ -7,7 +7,7 @@ Every feature has a fixed ID that release notes, issues and tests refer to. Expa
 > **This is the goal for the full release; some entries are not finished or not verified in the beta.** The ones that matter most: macOS is untested, and the server has not run directly on Windows (NET-02); Codex and AGY have not completed a full run as the Brain (ORC-07); webhook and GitHub issue triggers do not exist yet (ORC-13). Section 2 of the [ROADMAP](../../ROADMAP.md) (Chinese) lists what is open for each ID.
 
 <details>
-<summary><b>🧠 Orchestration: the Brain leads</b> (13)</summary>
+<summary><b>🧠 Orchestration: the Brain leads</b> (15)</summary>
 
 | ID | Feature | What you can do |
 | --- | --- | --- |
@@ -21,25 +21,28 @@ Every feature has a fixed ID that release notes, issues and tests refer to. Expa
 | ORC-08 | Talk to the Brain | Message the Brain from Studio, add requirements mid-run, and read its replies |
 | ORC-09 | Stall recovery | A stuck Brain, or one out of quota, is detected and woken up automatically once its quota resets |
 | ORC-10 | Bounded runs | Every run has retry, timeout and consecutive-failure limits; hitting one trips a circuit breaker and pauses the run, so quota never burns without end |
-| ORC-11 | Quota-aware planning | Before planning, the Brain looks up every reachable agent's remaining quota, reset time, plan and durability factor: big tasks go to the most headroom, small ones use up quota about to reset, and non-urgent work waits for the next reset |
+| ORC-11 | Quota-aware planning | Before planning, the Brain looks up every reachable agent's remaining quota and reset time: big tasks go to the most headroom, small ones use up quota about to reset, and non-urgent work waits for the next reset |
 | ORC-12 | Any model can be the Brain | Guardrails live in the framework, not the prompt: tasks that touch protected files, scopes that cover the whole repo, and plans that keep growing are stopped at submission with the reason, costing no attempt; a machine with a broken environment is paused and you are told. Even a cheaper model can safely be the Brain |
 | ORC-13 | Timer triggers | Set timer rules in a project's settings (every day at a time, on chosen weekdays at a time, or every few hours, in the Broker machine's time zone); at each time a conversation and a run open on their own and hand the goal you wrote to the Brain, for example a nightly dependency upgrade. The levels are the usual Suggest, Semi-auto and Full-auto, Suggest by default (tasks wait for your approval). Before the run starts, the main branch's new commits are synced into the integration branch; on a conflict no run opens and you are told. A time is skipped while the project has an open run, missed times are made up once, and a rule switches itself off and tells you after the number of failed runs in a row you set. Results go to the integration branch only. Webhook and GitHub issue triggers come in a later version |
+| ORC-14 | Memory: preferences and project notes | What you said once is not lost when a session ends. Memory has two layers: **preferences** hold for every project, say how you want the Brain to work, and only you write them; **project notes** are one project's rules and lessons, written by you and by the Brain, and win where they disagree with a preference. The Brain reads both every time it looks at a project, also after its session was compacted, restarted or moved to another model. When the Brain thinks a project note holds everywhere it can only suggest that: the suggestion shows in your inbox and you decide whether it becomes a preference or stays in the project. "Memory" in a project's settings shows who wrote each note and which conversation it came from, and lets you edit, delete and move notes between the layers; each layer has a limit, and executors do not read them |
+| ORC-15 | Explorations: try several approaches, keep one | When the right approach is unclear, have several agents try one each and compare: mark a task "Exploration (do not merge)" and it runs and is verified as usual, and several explorations may change the same files at once; accepting one merges nothing and keeps its report and its branch. Pick one and click "Continue from this": the next task starts from its commit, and accepting that task merges both changes. The Brain can use it and so can you when you dispatch; you delete an exploration's branch in the task's details, the Brain cannot |
 
 </details>
 
 <details>
-<summary><b>🤖 Execution: bring the agents you already have</b> (8)</summary>
+<summary><b>🤖 Execution: bring the agents you already have</b> (9)</summary>
 
 | ID | Feature | What you can do |
 | --- | --- | --- |
 | EXE-01 | Three CLIs built in | Claude Code, Codex CLI and Antigravity (AGY) work out of the box with your own signed-in subscriptions |
-| EXE-02 | Any ACP agent | Any agent that speaks the Agent Client Protocol becomes an executor with a one-line launch command. Verified with OpenCode (`opencode acp`); other ACP agents are configured the same way, and Gemini CLI needs an API key and is not verified. An ACP executor reads and writes the disk itself, so its isolation depends on the agent's own settings (a guard, not a sandbox) |
+| EXE-02 | Any ACP agent | Any agent that speaks the Agent Client Protocol becomes an executor with a one-line launch command. Verified with OpenCode (`opencode acp`); DeepSeek Harness, Cursor, Grok Build and WorkBuddy are discovered automatically but not yet run end to end; other ACP agents are configured the same way, and Gemini CLI needs an API key and is not verified. An ACP executor reads and writes the disk itself, so its isolation depends on the agent's own settings (a guard, not a sandbox) |
 | EXE-03 | Any command-line tool | CLIs without ACP support plug in through a command template |
 | EXE-04 | Isolated worktrees | Each task runs in its own git worktree, so many agents work at once without stepping on each other or on your working copy (for ACP executors see EXE-02: where they can write depends on the agent's own settings) |
 | EXE-05 | Fixes resume the session | When work is sent back, the executor continues in its original session with its context intact instead of starting over |
 | EXE-06 | Quota-aware dispatch | Tasks go automatically to executors that still have quota; when one runs out, its task moves to an equally capable executor or waits for the reset |
 | EXE-07 | Quota at a glance | Studio shows each agent's remaining quota, reset time and actual usage, read only from each CLI's official output |
 | EXE-08 | Free mock executor | A built-in mock executor lets you try the whole flow without spending any quota |
+| EXE-09 | A lower effort per task | With a switch on, the Brain may give simple tasks a lower effort and says why; the executor card's effort is the ceiling and the model stays; you can choose it too when you dispatch, and the task's details show the effort that ran |
 
 </details>
 
@@ -128,6 +131,6 @@ Every feature has a fixed ID that release notes, issues and tests refer to. Expa
 | INS-02 | One-line install | One `curl` command installs it with its own Python; `bswat service install` keeps it running in the background, and you open your browser |
 | INS-03 | Guided setup | An empty canvas starts a guide: enable an agent → create a project → connect them → dispatch your first task |
 | INS-04 | Bilingual docs | The README, quick start and this document all come in English and Chinese |
-| INS-05 | One-click CLI installation and updates | In Node Hub → Agent, select a machine and click Install or Update for Codex, AGY or Claude Code. The same product icons identify agents here and on the canvas. Studio shows the login status detected by the Worker. If it says “Not logged in”, sign in on that machine by running the displayed command as the Worker user, then click Re-check. |
+| INS-05 | One-click CLI installation and updates | In Node Hub → Agents, select a machine and click Install or Update for Codex, AGY or Claude Code. The same product icons identify agents here and on the canvas. Studio shows the login status detected by the Worker. If it says “Not logged in”, sign in on that machine by running the displayed command as the Worker user, then click Re-check. |
 
 </details>

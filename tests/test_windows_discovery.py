@@ -4,13 +4,15 @@ from __future__ import annotations
 
 from types import SimpleNamespace
 
+import pytest
+
 from ma_core.config import WorkerConfig
 from ma_worker import daemon as daemon_mod
 from ma_worker import discovery
 
 
 def _cursor(tools: list[dict]) -> dict:
-    return next(t for t in tools if t["name"] == "Cursor Agent CLI")
+    return next(t for t in tools if t["name"] == "Cursor Agent CLI (ACP)")
 
 
 def test_cursor_editor_launcher_is_not_the_agent_cli(monkeypatch):
@@ -23,15 +25,31 @@ def test_cursor_editor_launcher_is_not_the_agent_cli(monkeypatch):
     assert "cursor-agent" in tool["detail"]
 
 
-def test_posix_only_template_is_not_offered_on_windows(monkeypatch):
-    monkeypatch.setattr(discovery.shutil, "which", lambda name: "/opt/cursor-agent" if name == "cursor-agent" else None)
-    monkeypatch.setattr(discovery, "_probe_version", lambda *a, **k: "1.0")
+def test_cursor_agent_runs_over_acp_and_a_bare_agent_must_be_cursors(monkeypatch, tmp_path):
+    # Over ACP it needs no POSIX shell, so Windows gets it too.
     monkeypatch.setattr(discovery.sys, "platform", "win32")
+    found = {"cursor-agent": "/opt/cursor-agent"}
+    monkeypatch.setattr(discovery.shutil, "which", lambda name: found.get(name))
     tool = _cursor(discovery.discover_host_tools(include_mock=False))
-    assert tool["available"] is False
-    assert "POSIX shell" in tool["detail"]
-    monkeypatch.setattr(discovery.sys, "platform", "linux")
-    assert _cursor(discovery.discover_host_tools(include_mock=False))["available"] is True
+    assert (tool["available"], tool["executor_type"], tool["command"]) == (True, "acp", ["cursor-agent", "acp"])
+    # `agent` alone is some other program unless it resolves into Cursor's install.
+    other = tmp_path / "agent"
+    other.write_bytes(b"\x7fELF another agent")
+    found.clear()
+    found["agent"] = str(other)
+    assert _cursor(discovery.discover_host_tools(include_mock=False))["available"] is False
+    install = tmp_path / "cursor-agent" / "versions" / "1" / "cursor-agent"
+    install.parent.mkdir(parents=True)
+    install.write_bytes(b"\x7fELF")
+    link = tmp_path / "bin" / "agent"
+    link.parent.mkdir()
+    try:
+        link.symlink_to(install)
+    except OSError:  # Windows without the right to make links
+        pytest.skip("cannot create a symlink here")
+    found["agent"] = str(link)
+    tool = _cursor(discovery.discover_host_tools(include_mock=False))
+    assert (tool["available"], tool["command"]) == (True, ["agent", "acp"])
 
 
 def test_tailscale_worker_reports_its_own_tailscale_ip(monkeypatch, tmp_path):
@@ -42,3 +60,30 @@ def test_tailscale_worker_reports_its_own_tailscale_ip(monkeypatch, tmp_path):
     worker = daemon_mod.WorkerDaemon(cfg)
     worker.verify_network_baseline()
     assert worker.config.tailscale_ip == "100.100.10.7"
+
+
+@pytest.mark.parametrize(
+    ("binary", "launcher", "command"),
+    [
+        # npm's Windows shim names the package.
+        ("dsh", b'@"%~dp0\\node_modules\\@deepseek-ai\\dsh\\bin\\dsh.js" %*', ["dsh", "--profile", "acp"]),
+        ("codebuddy", b'@"%~dp0\\node_modules\\@tencent-ai\\codebuddy-code\\bin\\codebuddy" %*', ["codebuddy", "--acp"]),
+        # A native program: the crate name lies deep inside it.
+        ("grok", b"\x7fELF" + b"\0" * (3 << 20) + b"crates/codegen/xai-grok-pager/src/main.rs", ["grok", "agent", "stdio"]),
+    ],
+)
+def test_an_acp_agent_sharing_a_common_name_is_found_only_from_its_own_launcher(monkeypatch, tmp_path, binary, launcher, command):
+    own = tmp_path / "own" / binary
+    own.parent.mkdir()
+    own.write_bytes(launcher)
+    other = tmp_path / binary
+    other.write_bytes(b"\x7fELF another program of the same name")
+    found = {binary: str(own)}
+    monkeypatch.setattr(discovery.shutil, "which", lambda name: found.get(name))
+
+    def tool() -> dict:
+        return next(t for t in discovery.discover_host_tools(include_mock=False) if t["binary"] == binary)
+
+    assert (tool()["available"], tool()["executor_type"], tool()["command"]) == (True, "acp", command)
+    found[binary] = str(other)
+    assert tool()["available"] is False

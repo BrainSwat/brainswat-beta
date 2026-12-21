@@ -36,6 +36,15 @@ class BrainReplyRequest(BaseModel):
     propose_run: dict[str, Any] | None = None
 
 
+class BrainNoteRequest(BaseModel):
+    text: str
+    applies_everywhere: bool = False
+    replaces: str | None = None
+
+
+BRAIN_INSTRUCTIONS_PATH = "/api/v1/brain/instructions"
+
+
 @dataclass(frozen=True)
 class BrainPrincipal:
     kind: Literal["brain", "operator"]
@@ -107,6 +116,39 @@ def register_brain(
         if principal.brain_id is not None:
             projects = [p for p in projects if p["project_id"] in principal.project_ids]
         return {"projects": projects}
+
+    @app.get(BRAIN_INSTRUCTIONS_PATH)
+    async def brain_instructions(principal: BrainPrincipal = Depends(resolve_brain_principal)) -> dict[str, Any]:
+        """The calling Brain's duties and canvas topology, as last compiled from the canvases. Its own only."""
+        return sched.read_brain_instructions(principal.brain_id)
+
+    def _note_call(principal: BrainPrincipal, project_id: str, call: Callable[[str], dict[str, Any]]) -> dict[str, Any]:
+        """F76: a Brain's own notes. The operator manages memory in Studio, not through a Brain's tools."""
+        if principal.brain_id is None:
+            raise HTTPException(status_code=403, detail="A Brain token is required to record or delete a note")
+        principal.require_project(project_id)
+        try:
+            return call(principal.brain_id)
+        except PolicyViolationError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
+        except StateConflictError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/v1/brain/projects/{project_id}/notes")
+    async def brain_remember(
+        project_id: str, body: BrainNoteRequest, principal: BrainPrincipal = Depends(resolve_brain_principal),
+    ) -> dict[str, Any]:
+        return _note_call(principal, project_id, lambda brain_id: sched.brain_remember(
+            brain_id, project_id, body.text, applies_everywhere=body.applies_everywhere, replaces=body.replaces,
+        ))
+
+    @app.post("/api/v1/brain/projects/{project_id}/notes/{note_id}/forget")
+    async def brain_forget(
+        project_id: str, note_id: str, principal: BrainPrincipal = Depends(resolve_brain_principal),
+    ) -> dict[str, Any]:
+        return _note_call(principal, project_id, lambda brain_id: sched.brain_forget(brain_id, project_id, note_id))
 
     @app.get("/api/v1/brain/projects/{project_id}/snapshot")
     async def brain_snapshot(
@@ -312,6 +354,7 @@ def register_brain(
                 resume_from_attempt=payload.get("resume_from_attempt"),
                 feedback=payload.get("feedback"),
                 fresh=payload.get("fresh", False),
+                from_base=payload.get("from_base", False),
                 spec_patch=payload.get("spec_patch"),
             )
         except PolicyViolationError as exc:

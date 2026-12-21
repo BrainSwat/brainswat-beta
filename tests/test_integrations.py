@@ -20,7 +20,7 @@ class IntegrationTests(test_github_auth.GitHubCase):
     def test_the_list_shows_each_integrations_real_state_as_it_changes(self) -> None:
         with TestClient(self.app()) as client:
             def github() -> dict:
-                item, _ = client.get("/api/live/integrations").json()["integrations"]
+                item, *_ = client.get("/api/live/integrations").json()["integrations"]
                 return item
 
             first = github()

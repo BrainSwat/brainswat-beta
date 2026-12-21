@@ -3,10 +3,14 @@
 > 本规范定义本机 Windows Worker Daemon 与具体 AI 执行器（Codex / AGY 等）之间的**统一 Runner 抽象接口**。通过适配器解耦，系统上层（远端 Claude、Broker、Worktree 调度、验收 Harness）完全不感知底层究竟调用的是 CLI 还是 SDK，同时把每个执行器的真实能力画像上报给 Claude，支撑 Claude 自主做动态任务路由。
 
 
-> **与当前实现的对照（2026-12-06 按代码核对）**：本文是最初的目标设计，大部分已实现。下列各点以代码为准：
+> **与当前实现的对照（2026-12-21 按代码核对）**：本文是最初的目标设计，大部分已实现。下列各点以代码为准：
 > - 已实现的适配器：`codex`（`codex exec`）、`agy`（`agy` CLI 或 `google-antigravity` SDK）、`claude_code`（`claude -p`）、`custom`（命令模板接入任意 CLI）、`mock`。`CodexMcpAdapter` 未实现。
 > - 返工轮（`send_followup`）续接第一轮的会话；拿不到会话 ID 时重发完整任务。
-> - 拓扑说明写进各 CLI 读取的说明文件（Codex `AGENTS.md`、AGY `GEMINI.md`、Claude `CLAUDE.local.md`），见 [07 §5](07-visual-topology-studio.md)。
+> - 执行者的拓扑说明写进各 CLI 读取的说明文件（Codex `AGENTS.md`、AGY `GEMINI.md`、Claude `CLAUDE.local.md`）；Brain 的说明随会话下发，见 [07 §5](07-visual-topology-studio.md)。
+> - 另有 `acp` 适配器：经 Agent Client Protocol 接入 OpenCode 等 Agent（只用 OpenCode 的真实会话验证过；DeepSeek Harness 能被自动发现）。ACP 执行者不跑任务就能列出可选模型。接法见 [接入 ACP Agent](zh/guides/acp-agents.md)。
+> - 真实执行器的适配器（Codex、AGY、Claude Code、ACP）回报用量（token、轮数，有的带费用），Studio 汇总显示；Codex 的额度不调模型就能读到。
+> - 任务可以带强度：执行者卡片上的强度是上限，开关打开时 Brain 可以给简单任务降低强度，返工回到卡片的强度；模型不变。适配器按这次任务解析出的强度启动 CLI，一个适配器可以同时跑几个任务。
+> - 环境工具（`ma-env`）随任务接入执行者（AGY 只能全局登记）：执行命令、传文件、取环境锁都在这个工具进程里，见 [环境](zh/guides/environments.md)。
 ---
 
 ## 1. 统一 Runner 抽象接口（语言无关契约）

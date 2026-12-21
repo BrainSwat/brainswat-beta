@@ -107,10 +107,15 @@ def test_a_discovered_acp_agent_is_listed_but_off(sched):
         "name": "OpenCode (ACP)", "executor_type": "acp", "available": True, "binary": "opencode",
         "recommended_agent_id": "local-opencode-1", "adapter_mode": "cli_exec", "command": ["opencode", "acp"],
     }
+    dsh = {**opencode, "name": "DeepSeek Harness (ACP)", "binary": "dsh", "recommended_agent_id": "local-dsh-1",
+           "command": ["dsh", "--profile", "acp"]}
     token = sched.create_pairing_token()["pairing_token"]
-    paired = sched.pair_worker_node(pairing_token=token, node_id="desk", discovered_tools=[CODEX_TOOL, opencode])
-    enabled = {entry["agent_id"]: entry["enabled"] for entry in paired["executors"]}
-    assert enabled["local-opencode-1"] is False and enabled["local-codex-1"] is True
+    paired = sched.pair_worker_node(pairing_token=token, node_id="desk", discovered_tools=[CODEX_TOOL, opencode, dsh])
+    off = {"local-codex-1": True, "local-dsh-1": False, "local-opencode-1": False}
+    assert {entry["agent_id"]: entry["enabled"] for entry in paired["executors"] if entry["agent_id"] in off} == off
+    # The Worker reads the stored switch, not the pairing answer (B160).
+    runtime = sched.get_worker_runtime_config("desk")["executors"]
+    assert {entry["agent_id"]: entry["enabled"] for entry in runtime if entry["agent_id"] in off} == off
 
 
 def test_the_windows_side_of_a_wsl_server_becomes_its_own_node(sched):

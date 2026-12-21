@@ -16,7 +16,7 @@ function Install-BrainSwat {
     $ProgressPreference = 'SilentlyContinue'   # Windows PowerShell downloads many times slower with the progress bar
     [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
     $repo = 'BrainSwat/brainswat-beta'
-    $version = if ($env:BSWAT_VERSION) { $env:BSWAT_VERSION } else { '0.5.0b3' }
+    $version = if ($env:BSWAT_VERSION) { $env:BSWAT_VERSION } else { '0.5.0b4' }
 
     if (-not (Get-Command git -ErrorAction SilentlyContinue)) {
         throw 'git was not found. Install it first: winget install Git.Git, then open a new PowerShell window.'

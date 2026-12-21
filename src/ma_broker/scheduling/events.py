@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import threading
 from collections.abc import Iterable
 from typing import Any
 
@@ -149,6 +150,13 @@ class EventsMixin:
                 if loop:
                     for evt in events:
                         loop.create_task(self.notifier.deliver_event(proj["config"], evt))
+                elif proj["config"].get("notifications", {}).get("webhooks"):
+                    # Events of work done in a thread (a reaper, a Git job) have no loop to be sent from.
+                    async def deliver(config: dict[str, Any] = proj["config"]) -> None:
+                        for evt in events:
+                            await self.notifier.deliver_event(config, evt)
+
+                    threading.Thread(target=lambda: asyncio.run(deliver()), name="webhooks", daemon=True).start()
 
     def _push_worker_signal(self, node_id: str, signal: dict[str, Any]) -> None:
         q = self._worker_queues.get(node_id)

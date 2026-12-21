@@ -3445,6 +3445,7 @@ html, body {
 @media (prefers-reduced-motion: reduce) { .github-wait-dot { animation: none; } }
 .github-notice { padding: 8px 10px; border-radius: 8px; border: 1px solid var(--line); font-size: 13px; line-height: 1.5; overflow-wrap: anywhere; }
 .github-notice-danger { background: var(--danger-bg); border-color: var(--danger-line); color: var(--danger-ink); }
+.github-notice-ok { background: var(--ok-bg); border-color: var(--ok-line); color: var(--ok-ink); }
 .github-notice-warn { background: var(--warn-bg); border-color: var(--warn-line); color: var(--warn-ink); }
 .github-connected { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
 .github-login { font-size: 16px; font-weight: 600; color: var(--ink); overflow-wrap: anywhere; }
@@ -4316,6 +4317,16 @@ html, body {
   width: 10px;
   height: 10px;
 }
+
+/* F76: memory in the project's Settings (memory.js); a note reuses the timer rule's box. */
+.memory-block .memory-layer + .memory-layer { margin-top: 12px; padding-top: 10px; border-top: 1px solid var(--line); }
+.memory-layer-head { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; }
+.memory-layer-name { font-weight: 500; color: var(--ink); }
+.memory-layer-desc, .memory-empty { margin: 2px 0 6px; line-height: 1.45; }
+.memory-note-text { color: var(--ink); line-height: 1.5; overflow-wrap: anywhere; white-space: pre-wrap; }
+.memory-suggestion { margin-top: 4px; padding: 3px 6px; border-radius: 6px; color: var(--warn-ink); background: var(--warn-bg); border: 1px solid var(--warn-line); }
+.memory-source { border: 0; padding: 0; background: none; font: inherit; color: inherit; cursor: pointer; text-decoration: underline; text-underline-offset: 2px; }
+.memory-form { display: flex; flex-direction: column; gap: 6px; margin-bottom: 6px; }
 
 /* F49: timer rules in the project's Settings (timer-rules.js). */
 .timer-rule-list { list-style: none; margin: 0 0 8px; padding: 0; display: flex; flex-direction: column; gap: 6px; }

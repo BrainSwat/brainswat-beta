@@ -31,7 +31,7 @@ RULES = {
 }
 
 
-def run_js(expr: str, lang: str = "zh", **data: object) -> object:
+def run_js(expr: str, lang: str = "zh", scripts: tuple[str, ...] = (), **data: object) -> object:
     """Evaluate `expr` (a promise is awaited) with the Studio scripts loaded in `lang`; `data` is `__data`."""
     script = f"""
 const fs = require("fs");
@@ -44,7 +44,7 @@ const ctx = {{
   __data: {json.dumps(data, ensure_ascii=False)},
 }};
 vm.createContext(ctx);
-for (const name of ["i18n.js", "core.js", "live.js", "inbox.js", "markdown.js", "deliver.js", "chat.js", "timer-rules.js"]) {{
+for (const name of ["i18n.js", "core.js", "live.js", "inbox.js", "markdown.js", "deliver.js", "chat.js", "timer-rules.js", ...{json.dumps(list(scripts))}]) {{
   vm.runInContext(fs.readFileSync({json.dumps(str(JS))} + "/" + name, "utf8"), ctx, {{ filename: name }});
 }}
 vm.runInContext("initI18n()", ctx);

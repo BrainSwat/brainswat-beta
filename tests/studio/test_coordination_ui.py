@@ -87,10 +87,11 @@ vm.runInContext(`
   appState.live.mergeChecks = new Map([["p1", { scope_overlap_policy: "reject", cross_review: { paths: ["src/ma_broker/**"] } }]]);
 `, ctx);
 const handlers = {}, fields = { disabled: false, hidden: false }, errorEl = { textContent: "" };
+let hoursValue = "8";
 const policyEl = { value: "reject" }, pathsEl = { value: "src/ma_broker/**" };
 const form = {
   dataset: { projectId: "p1" }, isConnected: false, parentElement: null,
-  elements: { namedItem: (n) => ({ scope_overlap_policy: policyEl, cross_review_paths: pathsEl }[n] || null) },
+  elements: { namedItem: (n) => ({ scope_overlap_policy: policyEl, cross_review_paths: pathsEl, max_run_hours: { value: hoursValue } }[n] || null) },
   querySelector: (s) => ({ ".coordination-unavailable": { textContent: "" }, ".coordination-fields": fields, ".coordination-error": errorEl }[s] || null),
   addEventListener: (ev, fn) => { handlers[ev] = fn; },
 };
@@ -104,7 +105,11 @@ pathsEl.value = "   \\n  ";
 await handlers.submit({ preventDefault: () => {} });
 failNext = true;
 await handlers.submit({ preventDefault: () => {} });
-process.stdout.write(JSON.stringify({ initialHtml, calls, toasts, errorText: errorEl.textContent }));
+const failedErrorText = errorEl.textContent;
+failNext = false;
+hoursValue = "12";
+await handlers.submit({ preventDefault: () => {} });
+process.stdout.write(JSON.stringify({ initialHtml, calls, toasts, failedErrorText, errorText: errorEl.textContent }));
 """,
         )
         self.assertIn("协作规则", res["initialHtml"])
@@ -120,7 +125,11 @@ process.stdout.write(JSON.stringify({ initialHtml, calls, toasts, errorText: err
                 {"url": "/api/live/projects/p1/cross-review", "method": "PUT", "body": {"paths": []}},
             ],
         )
-        self.assertEqual(res["errorText"], "invalid glob pattern")
+        # The run time limit is written only when it changed.
+        self.assertEqual([c for c in res["calls"] if "run-duration" in c["url"]], [res["calls"][-1]])
+        self.assertEqual(res["calls"][-1]["body"], {"seconds": 43200})
+        self.assertEqual(res["failedErrorText"], "invalid glob pattern")
+        self.assertEqual(res["errorText"], "")
         self.assertTrue(any(t["kind"] == "success" for t in res["toasts"]))
         self.assertTrue(any(t["kind"] == "error" and "invalid glob pattern" in t["msg"] for t in res["toasts"]))
 

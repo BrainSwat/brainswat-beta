@@ -14,15 +14,18 @@ from ma_core.schemas import validate_payload
 from ma_git.integration_merger import accept_and_merge_branch
 
 from ma_broker.scheduling.cross_review import matched_review_paths, passing_review_in_tx
+from ma_broker.scheduling.branch_cleanup import read_only_spec
 from ma_broker.scheduling.explore import is_explore, with_carried_changes
 from ma_broker.scheduling.verification_counts import parse_pytest_counts, skip_jump_warnings
 from ma_broker.scheduling.brain_turns import UNREAD_REVIEW_REASON
+from ma_broker.scheduling.recovery import retry_start
 from ma_broker.scheduling.common import (
     PolicyViolationError,
     StateConflictError,
     _budgeted_attempt_no,
     _report_digest,
     _report_gate_failures,
+    scope_outside_summary,
 )
 
 
@@ -103,6 +106,7 @@ class ReviewMixin:
                     "UPDATE tasks SET status = ?, current_lease_id = NULL, updated_at = ? WHERE task_id = ?",
                     (status, now_iso, task_id),
                 )
+                outside_count = scope_outside_summary(spec, report)[0] if succeeded else 0
                 if succeeded:
                     conn.execute("UPDATE runs SET consecutive_failures = 0 WHERE run_id = ?", (task["run_id"],))
                     conn.execute("UPDATE projects SET consecutive_failures = 0 WHERE project_id = ?", (project_id,))
@@ -120,12 +124,17 @@ class ReviewMixin:
                         summary=(
                             f"Task '{task_id}' is blocked and awaiting a decision"
                             if needs_decision
+                            else f"Task '{task_id}' passed its checks; {outside_count} changed file(s) are outside "
+                            "its declared scope; awaiting review"
+                            if outside_count
                             else f"Task '{task_id}' submitted with all gates green; awaiting review"
                         ),
                         payload={
                             "branch": report["git"]["branch"],
                             "head_commit": report["git"]["head_commit"],
-                            "digest": self._review_digest_in_tx(conn, project_id, task_id, report, gate_failures),
+                            "digest": self._review_digest_in_tx(
+                                conn, project_id, task_id, report, gate_failures, spec if succeeded else None,
+                            ),
                             **({"explore": True} if is_explore(spec) else {}),
                         },
                     )
@@ -166,6 +175,8 @@ class ReviewMixin:
                     conn, task, guardrails, now_iso, events,
                     failure_status=report["status"], actor_kind="local_worker", actor_id=report["agent_id"],
                     gate_failures=gate_failures, digest=_report_digest(report, gate_failures),
+                    # B133: a task that changes no code has nothing to fix; its failed checks are its result.
+                    may_retry=not (report["status"] == "FAILED_VERIFICATION" and read_only_spec(spec)),
                 )
                 resp = {"accepted_report": True, "task_status": new_status, "next_attempt_no": next_attempt}
                 if gate_failures:
@@ -235,10 +246,14 @@ class ReviewMixin:
 
     def _review_digest_in_tx(
         self, conn, project_id: str, task_id: str, report: dict[str, Any], gate_failures: list[str],
+        spec: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         digest = _report_digest(report, gate_failures)
         if warnings := self.verification_skip_warnings(project_id, task_id, report, conn=conn):
             digest["warnings"] = warnings
+        if spec is not None and (outside := scope_outside_summary(spec, report))[0]:
+            # B162: names, capped, so a reviewer sees them before accepting. Paths only (invariant 4).
+            digest["scope_outside_count"], digest["scope_outside_files"] = outside
         return digest
 
     def verification_skip_warnings(
@@ -721,6 +736,8 @@ class ReviewMixin:
             conflict = task["status"] == "MERGE_CONFLICT"
             retry_context = None
             spec["target_agent"] = target_agent
+            spec.pop("reasoning_effort", None)  # F72: rework runs with the card's own effort
+            restart_attempt = None
             if conflict:
                 retry = self._merge_conflict_retry_context_in_tx(conn, task, feedback=review_feedback, fresh=fresh)
                 self._apply_retry_context(spec, retry, (retry.get("previous_attempt") or {}).get("node_id", ""))
@@ -728,8 +745,14 @@ class ReviewMixin:
                     retry_context = self.storage.dumps(retry)
                 else:
                     spec["context_pack"].pop("followup_prompt", None)
+                if fresh:
+                    restart_attempt = attempt_no + 1  # B163: given up, like any other fresh reject
+                start = retry_start(spec, retry, None, on_integration=True)
             elif fresh:
                 self._apply_resume_context(spec, {}, target_agent=target_agent, message=review_feedback)
+                # B163: the rejected attempt is given up; no later attempt goes back to its branch.
+                restart_attempt = attempt_no + 1
+                start = retry_start(spec, None, task["base_commit"])
             else:
                 # Continue the rejected attempt instead of redoing it: its branch and, on the same worker, its session.
                 att = self.storage.query_one(
@@ -738,6 +761,12 @@ class ReviewMixin:
                 )
                 prev_report = self.storage.loads(att["report_json"], {}) if att else {}
                 self._apply_resume_context(spec, prev_report, target_agent=target_agent, message=review_feedback)
+                prev_git = prev_report.get("git") or {}
+                start = retry_start(spec, {
+                    "previous_attempt": {"branch": prev_git.get("branch")},
+                    "previous_head": prev_git.get("head_commit"),
+                    "previous_files": (prev_git.get("diff_stats") or {}).get("files_changed"),
+                }, task["base_commit"])
 
             events: list[dict[str, Any]] = []
             now = utc_now_iso()
@@ -754,12 +783,14 @@ class ReviewMixin:
                 """
                 UPDATE tasks
                 SET status = ?, attempt_no = ?, target_agent = ?, dispatcher = ?, spec_json = ?, updated_at = ?,
-                    base_commit = CASE WHEN ? THEN NULL ELSE base_commit END, retry_context_json = ?
+                    base_commit = CASE WHEN ? THEN NULL ELSE base_commit END, retry_context_json = ?,
+                    restart_attempt = COALESCE(?, restart_attempt)
                 WHERE task_id = ? AND status = ? AND attempt_no = ?
                 """,
                 (
                     new_status, next_attempt, spec["target_agent"], brain_id or "operator", self.storage.dumps(spec), now,
-                    conflict, retry_context, task_id, task["status"], attempt_no,
+                    conflict, retry_context, restart_attempt if new_status == "QUEUED" else None,
+                    task_id, task["status"], attempt_no,
                 ),
             )
             if not updated.rowcount:
@@ -776,13 +807,16 @@ class ReviewMixin:
                     actor_kind="claude_brain",
                     actor_id=brain_id or "operator",
                     summary=f"Task '{task_id}' rejected -> {new_status} ({spec['target_agent']})",
-                    payload={"feedback": review_feedback[:500]},
+                    payload={"feedback": review_feedback[:500], **({"start": start} if new_status == "QUEUED" else {})},
                 )
             )
         self._broadcast_events(events, project_id)
         if new_status == "QUEUED":
             self._notify_workers_of_queued([task_id])
-        return {"new_attempt_no": next_attempt, "status": new_status, "target_agent": spec["target_agent"]}
+        return {
+            "new_attempt_no": next_attempt, "status": new_status, "target_agent": spec["target_agent"],
+            **({"start": start} if new_status == "QUEUED" else {}),
+        }
 
     def store_artifact(
         self,

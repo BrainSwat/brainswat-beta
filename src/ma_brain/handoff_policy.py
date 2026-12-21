@@ -130,7 +130,9 @@ def _compact_waiting(waiting: Any) -> dict[str, Any] | None:
 
 
 def build_compact_snapshot(snapshot: dict[str, Any], *, max_bytes: int = 3800) -> dict[str, Any]:
-    """Produce a bounded <=4KB JSON snapshot for Mode A session resume or optional wake-ups."""
+    """Produce a bounded <=4KB JSON snapshot for Mode A session resume or optional wake-ups. The operator's and the
+    project's notes (F76, `memory`) come on top of that bound: they are capped where they are written, and must
+    not push tasks or runs out of the view."""
     tasks = snapshot.get("tasks_summary", [])
     compact_tasks = []
     collapsed_counts = {"CANCELLED": 0, "DROPPED": 0}
@@ -180,7 +182,9 @@ def build_compact_snapshot(snapshot: dict[str, Any], *, max_bytes: int = 3800) -
         "topology_access": snapshot.get("topology_access", {}),
         "last_event_seq": snapshot.get("last_event_seq", 0),
     }
-    for key in ("dispatch_targets", "allow_self_edit", "allow_self_approve"):
+    for key in (
+        "dispatch_targets", "agents_now", "env_running", "allow_self_edit", "allow_self_approve", "effort_choice",
+    ):
         if key in snapshot:
             result[key] = snapshot[key]
     if unreviewed := snapshot.get("auto_merged_unreviewed"):
@@ -204,6 +208,8 @@ def build_compact_snapshot(snapshot: dict[str, Any], *, max_bytes: int = 3800) -
             if len(json.dumps(result, ensure_ascii=False).encode("utf-8")) > max_bytes:
                 pending.pop()
                 break
+    if snapshot.get("memory"):
+        result["memory"] = snapshot["memory"]
     return result
 
 
@@ -376,6 +382,8 @@ def compact_workers(resp: dict[str, Any]) -> dict[str, Any]:
                 e["available_models"] = ex["available_models"][:8]
             if ex.get("health") != "READY" and ex.get("health_detail"):
                 e["health_detail"] = ex["health_detail"]
+            if ex.get("shares_account_with"):  # B76: one subscription, so one quota for all of them
+                e["shares_quota_with"] = ex["shares_account_with"]
             quota = _compact_quota(ex.get("account") or {}, now)
             if quota is not None:
                 e["quota"] = quota
@@ -402,6 +410,7 @@ def compact_report(report: dict[str, Any], *, output_tail_chars: int = 1500, max
         "agent_id": report.get("agent_id"),
         "status": report.get("status"),
         "summary": report.get("summary"),
+        **({"details": report["details"]} if report.get("details") else {}),
         "local_fix_rounds_used": report.get("local_fix_rounds_used", 0),
         "git": {
             "branch": git.get("branch"),

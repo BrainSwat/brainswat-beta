@@ -706,21 +706,22 @@ class AcpAdapter(ExecutorAdapter):
                 if not resumed:  # a resumed session reports the model it was given, not the agent's default
                     self._default_model = current
             ref["model"] = current
-            if self.model_hint and self.model_hint != current:
+            wanted = self.model_hint
+            if wanted and wanted != current:
                 if not option_id:
                     if not resumed:
                         state.emit("⚠️ This agent offers no model option; it runs its own default model")
-                elif offered and self.model_hint not in offered:
-                    detail = f"{self.agent_name} does not offer the configured model '{self.model_hint[:80]}'."
+                elif offered and wanted not in offered:
+                    detail = f"{self.agent_name} does not offer the configured model '{wanted[:80]}'."
                     ref["environment_failure"] = {"deterministic": True, "category": "executor_config", "detail": detail}
                     return "failed", detail, "FAILED_ENVIRONMENT"
                 else:
                     await conn.call(
                         "session/set_config_option",
-                        {"sessionId": state.session_id, "configId": option_id, "value": self.model_hint},
+                        {"sessionId": state.session_id, "configId": option_id, "value": wanted},
                         self.handshake_timeout_sec,
                     )
-                    ref["model"] = self.model_hint
+                    ref["model"] = wanted
 
             if not inv.followup_prompt:
                 prompt = inv.prompt_file.read_text(encoding="utf-8")

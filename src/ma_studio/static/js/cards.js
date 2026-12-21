@@ -251,6 +251,12 @@ function renderAgentQuotaRingHtml(agentId) {
   `;
 }
 
+/** B76: the Broker already counts executors with the same account label as one quota; say with whom it is shared. */
+function sharedAccountNote(executor) {
+  const peers = executor?.shares_account_with || [];
+  return peers.length ? t("cards.quotaShared", { agents: peers.join(t("common.listSep")) }) : "";
+}
+
 function renderAccountPopoverContent(agentId) {
   const executor = resolveAgentLiveExecutor(agentId);
   const account = executor ? accountForExecutor(executor) : null;
@@ -327,6 +333,7 @@ function renderAccountPopoverContent(agentId) {
       ${account.source ? `<span class="account-popover-source">${esc(account.source)}</span>` : ""}
     </div>
     ${windowsHtml}
+    ${sharedAccountNote(executor) ? `<div class="account-popover-wreset">${esc(sharedAccountNote(executor))}</div>` : ""}
     <div class="account-popover-meta">
       <div class="account-popover-meta-row">
         <div class="account-popover-times">

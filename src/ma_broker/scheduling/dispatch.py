@@ -14,9 +14,11 @@ from ma_core.schemas import validate_payload
 from ma_core.security import redact_secrets
 from ma_core.verification_commands import VerificationCommandError
 
-from ma_broker.scheduling.common import PolicyViolationError, StateConflictError
+from ma_broker.scheduling.common import PolicyViolationError, StateConflictError, _parse_utc_dt
 from ma_broker.scheduling.progress import PROGRESS_STATUSES, progress_view, sanitize_progress, stall_warn_sec
+from ma_broker.scheduling.task_effort import TASK_MODEL_CAPABILITY, choose_effort
 from ma_broker.scheduling.task_scope import earlier_scope_overlap
+from ma_broker.scheduling.shared_accounts import merge_shared_accounts
 from ma_broker.scheduling.verification import (
     DIRECT_EXEC_CAPABILITY,
     PROJECT_PREPARE_CAPABILITY,
@@ -38,16 +40,6 @@ _ACTIVE_LEASES = """
     WHERE l.status = 'ACTIVE'
 """
 
-
-
-def _parse_utc_dt(value: Any) -> datetime | None:
-    if not isinstance(value, str) or not value:
-        return None
-    try:
-        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
-    except ValueError:
-        return None
-    return parsed.astimezone(timezone.utc) if parsed.tzinfo else None
 
 
 def _utc_iso(dt: datetime) -> str:
@@ -246,6 +238,7 @@ class DispatchMixin:
             "SELECT w.*, a.retired_at, EXISTS(SELECT 1 FROM leases l WHERE l.node_id = w.node_id AND l.status = 'ACTIVE')"
             " AS has_active_lease FROM worker_nodes w LEFT JOIN node_admin a ON a.node_id = w.node_id"
         )
+        shared = self._shared_accounts()
         now_ts = time.time()
         out: list[dict[str, Any]] = []
         for r in rows:
@@ -270,8 +263,28 @@ class DispatchMixin:
                     }
                     for ex in executors
                 ]
+            executors = [
+                {**ex, **shared.get((r["node_id"], ex.get("agent_id")), {})} for ex in executors
+            ]
             out.append({**reg, "executors": executors, "node_status": effective_status, "last_seen_at": last_seen})
         return out
+
+    def _shared_accounts(self, conn: Any = None) -> dict[tuple[str, str], dict[str, Any]]:
+        """B76: what executors with the same account label share, by (node, agent); see `merge_shared_accounts`."""
+        query = self.storage.query_all if conn is None else lambda sql: conn.execute(sql).fetchall()
+        labels = {
+            (c["node_id"], c["agent_id"]): c["account_label"]
+            for c in query("SELECT node_id, agent_id, account_label FROM node_executor_configs WHERE account_label IS NOT NULL")
+        }
+        if len(labels) < 2:
+            return {}
+        nodes = {node_id for node_id, _ in labels}
+        executors = {
+            (row["node_id"], str(executor.get("agent_id"))): executor
+            for row in query("SELECT node_id, registration_json FROM worker_nodes") if row["node_id"] in nodes
+            for executor in (self.storage.loads(row["registration_json"], {}) or {}).get("executors") or []
+        }
+        return merge_shared_accounts(executors, labels)
 
     def _claimable_executors_in_tx(
         self, conn, node_id: str, executor_ids: list[str], now_ts: float,
@@ -313,10 +326,15 @@ class DispatchMixin:
         if not row or not executor_ids:
             return executor_ids
         registration = self.storage.loads(row["registration_json"], {})
+        shared = self._shared_accounts(conn)
         exhausted = {
             str(executor.get("agent_id"))
             for executor in registration.get("executors") or []
-            if account_exhausted((executor.get("account") or {}).get("windows") or [], now_ts)
+            if account_exhausted(
+                (shared.get((node_id, str(executor.get("agent_id"))), {}).get("account") or executor.get("account") or {})
+                .get("windows") or [],
+                now_ts,
+            )
         }
         return [executor_id for executor_id in executor_ids if executor_id not in exhausted]
 
@@ -490,6 +508,7 @@ class DispatchMixin:
             pauses.setdefault(row["agent_id"], {})[row["node_id"]] = row["paused_reason"]
 
         online_nodes: list[tuple[str, bool, str, bool, bool, dict[str, dict[str, Any]]]] = []
+        shared = self._shared_accounts(conn)
         for r in node_rows:
             if r["retired_at"]:
                 continue
@@ -497,7 +516,10 @@ class DispatchMixin:
             if r["status"] != "ONLINE" or (now_ts - last_seen) > _WORKER_STALE_AFTER_SEC:
                 continue
             reg = self.storage.loads(r["registration_json"], {}) or {}
-            execs = {str(ex.get("agent_id")): ex for ex in reg.get("executors") or [] if ex.get("agent_id")}
+            execs = {
+                str(ex["agent_id"]): {**ex, **shared.get((r["node_id"], str(ex["agent_id"])), {})}
+                for ex in reg.get("executors") or [] if ex.get("agent_id")
+            }
             supports_direct = DIRECT_EXEC_CAPABILITY in reg.get("worker_capabilities", [])
             supports_prepare = PROJECT_PREPARE_CAPABILITY in reg.get("worker_capabilities", [])
             shell_host = "windows" if reg.get("host_os") == "windows" else "linux"
@@ -751,6 +773,8 @@ class DispatchMixin:
             registration = self.storage.loads(worker["registration_json"], {}) if worker else {}
             supports_direct = DIRECT_EXEC_CAPABILITY in registration.get("worker_capabilities", [])
             supports_prepare = PROJECT_PREPARE_CAPABILITY in registration.get("worker_capabilities", [])
+            supports_model_choice = TASK_MODEL_CAPABILITY in registration.get("worker_capabilities", [])
+            card_efforts = {ex["agent_id"]: ex.get("reasoning_effort") or "" for ex in registration.get("executors", [])}
             placeholders = ",".join("?" for _ in executor_ids)
             rows = conn.execute(
                 f"""
@@ -881,6 +905,16 @@ class DispatchMixin:
                 spec["base_commit"] = base_commit
                 retry = self.storage.loads(row["retry_context_json"])
                 task_context = self._apply_retry_context(spec, retry, node_id) if retry else {}
+                # The Worker gets the effort beside the spec: one that predates the field would refuse the spec.
+                model_choice = choose_effort(
+                    spec.pop("reasoning_effort", ""), card_effort=card_efforts.get(row["target_agent"], ""),
+                    supported=supports_model_choice,
+                )
+                if model_choice:
+                    conn.execute(
+                        "UPDATE attempts SET model_choice_json = ? WHERE attempt_id = ?",
+                        (self.storage.dumps(model_choice), attempt_id),
+                    )
                 # U5: the Agent's compiled topology from the policy as it is now, not as it was at dispatch, so a
                 # saved canvas reaches queued tasks too. The Worker writes it where the Agent's CLI reads it.
                 topology_block = ((policies[row["project_id"]].get("agent_prompts") or {}).get(row["target_agent"]) or "").strip()
@@ -895,11 +929,13 @@ class DispatchMixin:
                         "branch": branch,
                         "git_remote_path": f"/git/{row['project_id']}.git",
                         "project_guardrails": guardrails,
+                        "report_details": True,  # this Broker takes a long report from a read-only task
                         # F59: older Workers ignore it and verify in their own environment, as before.
                         **({"project_prepare_commands": proj_cfg["prepare_commands"]} if proj_cfg.get("prepare_commands") else {}),
                         **({"task_context": task_context} if task_context else {}),
                         **({"topology_block": topology_block} if topology_block else {}),
                         **({"task_language": task_language} if task_language else {}),
+                        **({"model_choice": model_choice} if model_choice and "not_applied" not in model_choice else {}),
                     }
                 )
                 events.append(

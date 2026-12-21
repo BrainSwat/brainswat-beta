@@ -87,11 +87,25 @@ const NODE_UPGRADE_REASON_KEYS = {
   "Worker is too old to upgrade itself. Install the new version by hand once.": "nh.upgrade.reason.tooOld",
   "Broker releases directory is missing": "nh.upgrade.reason.noRelease",
 };
+/* B131 ①: why an upgrade ended without installing; the minutes come from the Broker's or the Worker's own limit. */
+const NODE_UPGRADE_FAILURES = [
+  [/^The Worker did not pick up the upgrade request within (\d+) min$/, "nh.upgrade.failure.notPickedUp"],
+  [/^No result from the Worker within (\d+) min of the upgrade request$/, "nh.upgrade.failure.noResult"],
+  [/^Worker stayed busy for (\d+) min; the upgrade did not start$/, "nh.upgrade.failure.busy"],
+];
 const NODE_UPGRADE_RESULT_SHOWN_MS = 24 * 3600 * 1000;
 
 function nodeUpgradeReasonText(reason) {
   const key = NODE_UPGRADE_REASON_KEYS[reason];
   return key ? t(key) : String(reason || "");
+}
+
+function nodeUpgradeFailureText(detail) {
+  for (const [pattern, key] of NODE_UPGRADE_FAILURES) {
+    const match = pattern.exec(String(detail || ""));
+    if (match) return t(key, { minutes: match[1] });
+  }
+  return String(detail || "");
 }
 
 function nodeUpgradeTarget(version, build) {
@@ -105,7 +119,7 @@ function nodeUpgradeStatusHtml(latest, now) {
   const pill = (tone, text, title = "") =>
     `<span class="pill" style="color:var(--${tone}-ink);background:var(--${tone}-bg);border-color:var(--${tone}-line)" title="${esc(title)}">${esc(text)}</span>`;
   if (latest.state === "in_progress") {
-    return `<div class="node-upgrade-status">${pill("warn", t("nh.upgrade.inProgress", { target }), latest.requested_at || "")}</div>`;
+    return `<div class="node-upgrade-status">${pill("warn", t(latest.waiting_idle ? "nh.upgrade.waitingIdle" : "nh.upgrade.inProgress", { target }), latest.requested_at || "")}</div>`;
   }
   if (latest.state === "lost") {
     return `<div class="node-upgrade-status">${pill("danger", t("nh.upgrade.lost", { target }), latest.detail || latest.requested_at || "")}
@@ -118,7 +132,7 @@ function nodeUpgradeStatusHtml(latest, now) {
     return `<div class="node-upgrade-status">${pill("ok", t("nh.upgrade.passed", { target }), latest.finished_at)}</div>`;
   }
   return `<div class="node-upgrade-status">${pill("danger", t("nh.upgrade.failed", { target }), latest.finished_at)}
-    ${latest.detail ? `<div class="text-xs" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--danger-ink)" title="${esc(latest.detail)}">${esc(latest.detail)}</div>` : ""}
+    ${latest.detail ? `<div class="text-xs" style="overflow-wrap:anywhere;color:var(--danger-ink)" title="${esc(latest.detail)}">${esc(nodeUpgradeFailureText(latest.detail))}</div>` : ""}
   </div>`;
 }
 
@@ -203,6 +217,16 @@ function isDiscoveredToolEnabled(tool, agentId, managedExecutors = [], liveExecu
     const exId = String(ex.agent_id || "").trim().toLowerCase();
     return exId === normId && exType === toolType;
   });
+}
+
+// The type of another executor already holding this ID on the node, or "": saving would turn it into this type in
+// place, and its canvas card would still describe the old one (an ACP guide rule).
+function agentIdTypeConflict(agentId, executorType, configured = [], live = []) {
+  const id = String(agentId || "").trim().toLowerCase();
+  const type = String(executorType || "").trim().toLowerCase();
+  const held = [...configured, ...live].find((ex) => String(ex.agent_id || "").trim().toLowerCase() === id);
+  const heldType = String(held?.executor_type || "").trim().toLowerCase();
+  return heldType && heldType !== type ? heldType : "";
 }
 
 const MANAGED_CLI_PRODUCTS = [
@@ -531,6 +555,26 @@ function closeNodeHub() {
   document.getElementById("node-hub-modal").classList.add("hidden");
 }
 
+/** B122 ⑧: a pairing command is shown without its one-time token, so a screenshot or recording does not carry it. */
+function pairingCommandHtml(pr, kind) {
+  const command = String(pr?.commands?.[kind] || "");
+  const token = String(pr?.pairing_token || "");
+  const shown = token && !appState.nodeHub.pairingRevealed ? command.split(token).join("••••••••") : command;
+  return `<pre class="nh-cmd-pre">${esc(shown)}</pre>`;
+}
+
+function pairingRevealButtonHtml() {
+  const on = Boolean(appState.nodeHub.pairingRevealed);
+  return `<button type="button" class="btn btn-ghost btn-xs" data-pair-reveal aria-pressed="${on}">${esc(t(on ? "nh.hideToken" : "nh.showToken"))}</button>`;
+}
+
+function bindPairingReveal(root, redraw) {
+  root.querySelector("[data-pair-reveal]")?.addEventListener("click", () => {
+    appState.nodeHub.pairingRevealed = !appState.nodeHub.pairingRevealed;
+    redraw();
+  });
+}
+
 function copyTextWithToast(text, label = null) {
   const lbl = label ?? t("nh.defaultCopyLabel");
   if (navigator.clipboard?.writeText) {
@@ -712,16 +756,16 @@ function renderNodeHubBody(bodyEl) {
           ? `<div class="info-card">
               <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:8px">
                 <span class="pill" style="border-color:var(--ok-line);background:var(--ok-bg);color:var(--ok-ink)">${esc(t("nh.tokenIssuedPill"))}</span>
-                <code class="text-xs muted">${esc(pr.pairing_token)}</code>
+                ${pairingRevealButtonHtml()}
               </div>
               <div style="display:flex;flex-direction:column;gap:8px">
                 <div class="nh-cmd-box">
                   <div class="nh-cmd-head"><span>Windows (PowerShell)</span><button class="btn btn-secondary btn-xs" data-copy-cmd="powershell">${esc(t("inspInfra.copy"))}</button></div>
-                  <pre class="nh-cmd-pre">${esc(pr.commands.powershell)}</pre>
+                  ${pairingCommandHtml(pr, "powershell")}
                 </div>
                 <div class="nh-cmd-box">
                   <div class="nh-cmd-head"><span>${esc(t("nh.linuxCmdHead"))}</span><button class="btn btn-secondary btn-xs" data-copy-cmd="bash">${esc(t("inspInfra.copy"))}</button></div>
-                  <pre class="nh-cmd-pre">${esc(pr.commands.bash)}</pre>
+                  ${pairingCommandHtml(pr, "bash")}
                 </div>
               </div>
             </div>`
@@ -740,6 +784,7 @@ function renderNodeHubBody(bodyEl) {
           }),
         });
         appState.nodeHub.pairingResult = res;
+        appState.nodeHub.pairingRevealed = false;
         renderNodeHubModal();
         showToast(t("nh.pairGeneratedToast"), "success");
       } catch (err) {
@@ -747,6 +792,7 @@ function renderNodeHubBody(bodyEl) {
       }
     });
 
+    bindPairingReveal(bodyEl, renderNodeHubModal);
     bodyEl.querySelectorAll("[data-copy-cmd]").forEach((btn) => {
       btn.addEventListener("click", () => {
         const cmd = appState.nodeHub.pairingResult?.commands?.[btn.dataset.copyCmd];
@@ -917,6 +963,11 @@ function renderNodeHubBody(bodyEl) {
           showToast(t("nh.invalidAgentIdStrict"), "warn");
           return;
         }
+        const heldType = agentIdTypeConflict(customWid, tool.executor_type, configured, liveExecutors);
+        if (heldType) {
+          showToast(t("nh.agentIdTakenOtherType", { id: customWid, type: heldType }), "warn");
+          return;
+        }
         const exPayload = {
           agent_id: customWid,
           name: tool.name,
@@ -974,6 +1025,12 @@ function renderNodeHubBody(bodyEl) {
         if (newWid === oldWid) return;
         if (!/^[a-z0-9][a-z0-9_-]{1,31}$/.test(newWid)) {
           showToast(t("nh.renameInvalid"), "warn");
+          return;
+        }
+        // A rename onto any executor's ID, of whatever type, would overwrite that executor.
+        const held = [...configured, ...liveExecutors].find((x) => x.agent_id === newWid);
+        if (held) {
+          showToast(t("nh.agentIdTakenOtherType", { id: newWid, type: held.executor_type || "?" }), "warn");
           return;
         }
         try {
@@ -1073,6 +1130,11 @@ function renderNodeHubBody(bodyEl) {
         return;
       }
       const isAcp = document.getElementById("nh-ex-acp").checked;
+      const heldType = agentIdTypeConflict(wid, isAcp ? "acp" : "custom", configured, liveExecutors);
+      if (heldType) {
+        showToast(t("nh.agentIdTakenOtherType", { id: wid, type: heldType }), "warn");
+        return;
+      }
       const exPayload = {
         agent_id: wid,
         executor_type: isAcp ? "acp" : "custom",

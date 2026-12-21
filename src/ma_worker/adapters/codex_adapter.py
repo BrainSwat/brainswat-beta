@@ -121,8 +121,9 @@ def _codex_sessions_dir() -> Path:
     return (codex_home / "sessions").resolve()
 
 
-def _rollout_total_usage(session_id: str) -> dict[str, int]:
-    """F32: the thread's running token total as of its last recorded request, from its local rollout."""
+def rollout_usage(session_id: str, kind: str = "total_token_usage") -> dict[str, int]:
+    """F32: from the thread's local rollout, as of its last recorded request: its running token total, or that
+    request's own usage (`last_token_usage`)."""
     if not session_id:
         return {}
     total: dict[str, int] = {}
@@ -136,7 +137,7 @@ def _rollout_total_usage(session_id: str) -> dict[str, int]:
                         continue
                     try:
                         payload = json.loads(line).get("payload") or {}
-                        found = (payload.get("info") or {}).get("total_token_usage")
+                        found = (payload.get("info") or {}).get(kind)
                     except (json.JSONDecodeError, AttributeError):
                         continue
                     if isinstance(found, dict):
@@ -345,6 +346,7 @@ class CodexCliAdapter(ExecutorAdapter):
         # No `--trust`: it persists trust for the worktree in the user's ~/.codex/config.toml, and a trusted
         # project's own config (which an agent-written branch could supply) may run MCP commands outside the
         # sandbox. Everything a run needs is passed per invocation instead.
+        model, effort = self.model_hint, self.effort_for(invocation)
         exe = shutil.which(self.codex_bin) or self.codex_bin
         sandbox = "read-only" if invocation.sandbox_mode == "read-only" else "workspace-write"
         if not force_fresh and invocation.resume_session_id and invocation.followup_prompt:
@@ -363,10 +365,10 @@ class CodexCliAdapter(ExecutorAdapter):
             ]
             if invocation.output_summary_path and sandbox != "read-only":
                 cmd.extend(sandbox_writable_root_override(invocation.output_summary_path.parent))
-            if self.model_hint:
-                cmd.extend(["-m", self.model_hint])
-            if self.reasoning_effort:
-                cmd.extend(["-c", f"model_reasoning_effort={self.reasoning_effort}"])
+            if model:
+                cmd.extend(["-m", model])
+            if effort:
+                cmd.extend(["-c", f"model_reasoning_effort={effort}"])
             if invocation.env_mcp is not None:
                 cmd.extend(invocation.env_mcp.codex_overrides())
             cmd.extend([invocation.resume_session_id, "-"])
@@ -385,10 +387,10 @@ class CodexCliAdapter(ExecutorAdapter):
         ]
         if invocation.output_summary_path and sandbox != "read-only":
             cmd.extend(["--add-dir", str(invocation.output_summary_path.parent)])
-        if self.model_hint:
-            cmd.extend(["-m", self.model_hint])
-        if self.reasoning_effort:
-            cmd.extend(["-c", f"model_reasoning_effort={self.reasoning_effort}"])
+        if model:
+            cmd.extend(["-m", model])
+        if effort:
+            cmd.extend(["-c", f"model_reasoning_effort={effort}"])
         if invocation.env_mcp is not None:
             # B63: the `ma-env` server rides on this run only; ~/.codex/config.toml stays untouched.
             cmd.extend(invocation.env_mcp.codex_overrides())
@@ -451,7 +453,7 @@ class CodexCliAdapter(ExecutorAdapter):
         previous_summary = summary_mtime(invocation.output_summary_path)
         sid = invocation.resume_session_id
         # Read before the round runs: it appends to the same rollout.
-        baseline = (self._thread_totals.get(sid) or _rollout_total_usage(sid)) if is_resume else {}
+        baseline = (self._thread_totals.get(sid) or rollout_usage(sid)) if is_resume else {}
         with executor_launch("Codex"):
             managed = await spawn_managed_process(cmd, cwd=invocation.worktree_path, env=sub_env, stdin_pipe=True)
         try:
@@ -673,7 +675,7 @@ class CodexCliAdapter(ExecutorAdapter):
     async def collect_summary(self, handle: ExecutionHandle) -> ExecutorOutputSummary:
         sid = str((handle.backend_ref or {}).get("session_id") or "")
         model = self.model_hint or _rollout_model(sid)
-        metadata = {"session_id": sid, "model": model, "reasoning_effort": self.reasoning_effort}
+        metadata = {"session_id": sid, "model": model, "reasoning_effort": self.effort_for(handle.invocation)}
         if handle.cancelled:
             return ExecutorOutputSummary(executor_status="CANCELLED", summary="Cancelled", **metadata)
         if handle.backend_ref.get("timed_out"):

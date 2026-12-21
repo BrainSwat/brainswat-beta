@@ -41,5 +41,5 @@ bswat diagnostics --data-dir ~/ma-data
 | 批次一直「待规划 · Brain 未连接」 | 打开托管，或在 Brain 工作目录启动 Claude Code |
 | 托管时报告工作目录未受信任 | 在那个目录运行一次 `claude`，接受信任，再重新开启托管 |
 | 会话里没有 `ma-broker` 工具 | 重启 Claude Code，并允许 `.mcp.json` 里的 `ma-broker` |
-| 改了画布，Brain 好像不知道 | 点搭建模式顶部的「同步」写入；自己开着的会话还要重启 |
+| 改了画布，Brain 好像不知道 | 托管的 Brain 下一回合就会拿到。自己开着的会话，让它重新读一次 Brain 说明 |
 | 显示「托管已熔断」 | 连续失败了三次。修好原因后点「重新开启托管」 |

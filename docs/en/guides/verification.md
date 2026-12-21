@@ -38,6 +38,18 @@ Some files are costly to get wrong, such as sign-in code or database migrations.
 
 A Brain dispatches this review itself. When you accept by hand you can confirm to skip it, and that is recorded.
 
+## Files changed outside the scope
+
+A task can name a "Change scope" when you dispatch it. When the executor changes files outside it and the checks still pass, the task goes to review as usual, but Studio tells you before you accept: the review card in the chat, the inbox and the task timeline say how many files are outside the scope, and the task drawer lists every one. Accepting takes those files too; send the task back if you do not want them.
+
+A Brain must give a reason to accept such a task; without one it comes to you. In a run with automatic merging such a task is not merged automatically and comes to you as well.
+
 ## Send work back
 
 Click "Reject" and write what is wrong. The agent continues in its original session and the checks run again. This uses an attempt too. When none are left the task fails, and you or the Brain decide what comes next.
+
+## Retry, and redo from scratch
+
+When a task has failed or was cancelled, click "Retry" in the task drawer. A retry **continues the last attempt** by default: code that attempt pushed without passing its checks comes along, and the same session is used when the same machine takes the task. When the last attempt went the wrong way, or left files you do not want, open "Retry options" and tick "Redo from scratch": a new session starts from the task's starting commit with none of the last attempt's files. That attempt's branch is kept, so you can still look at it. A task stopped by a merge conflict is redone from the current integration head instead.
+
+After the click, the notice says where this attempt starts: whether the session is kept, which branch it continues and how many files were changed on it, or that it starts again from the starting commit. After a redo from scratch, later retries never go back to the branch that was given up.

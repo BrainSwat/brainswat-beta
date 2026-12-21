@@ -362,6 +362,55 @@ class NeedsDecisionTests(InvariantTestCase):
                 with self.assertRaisesRegex(StateConflictError, reason):
                     self.sched.accept_and_merge_task(project_id=PID, task_id=task_id)
 
+    def test_only_a_redo_from_the_base_leaves_the_last_attempts_files_behind(self) -> None:
+        """B163, on a real repository: the worktree's parent commit and its files, for each way of going on."""
+        self.submit("t1")
+        (claim,) = self.claim()
+        base = claim["task_spec"]["base_commit"]
+        manager, path, branch = self.prepare_worktree(claim)
+        (path / "feature.txt").write_text("half done\n", encoding="utf-8")
+        (path / "debug_dump.txt").write_text("left over\n", encoding="utf-8")
+        head, pushed = manager.commit_and_push(
+            wt_path=path, branch=branch, task_id="t1", agent_id=WORKER, title="First try",
+        )
+        first = self.blocked_report(claim)
+        first["git"].update(base_commit=base, head_commit=head, pushed=pushed)
+        self.sched.submit_report(first)
+
+        def head_of(wt: Path) -> str:
+            return subprocess.run(
+                ["git", "rev-parse", "HEAD"], cwd=wt, capture_output=True, text=True, check=True,
+            ).stdout.strip()
+
+        def go_on(**how) -> tuple[dict, Path]:
+            res = self.sched.retry_failed_task(
+                project_id=PID, task_id="t1", resume_from_attempt=how.pop("attempt", None), **how,
+            )
+            (nxt,) = self.claim()
+            _, wt, _ = self.prepare_worktree(nxt)
+            with self.storage.transaction() as conn:  # hand the claim back so the next way can be tried
+                conn.execute("UPDATE tasks SET status = 'NEEDS_DECISION', current_lease_id = NULL WHERE task_id = 't1'")
+            return res, wt
+
+        res, wt = go_on(attempt=claim["attempt_no"])
+        self.assertEqual((res["start"]["code"], head_of(wt)), ("branch", head))
+        self.assertTrue((wt / "debug_dump.txt").exists())
+
+        res, wt = go_on(attempt=claim["attempt_no"], fresh=True)
+        self.assertEqual((res["start"]["session"], res["start"]["code"], head_of(wt)), ("new", "branch", head))
+        self.assertTrue((wt / "debug_dump.txt").exists())
+
+        res, wt = go_on(from_base=True)
+        self.assertEqual((res["start"]["code"], res["start"]["commit"], head_of(wt)), ("base", base[:12], base))
+        self.assertFalse((wt / "debug_dump.txt").exists())
+        self.assertFalse((wt / "feature.txt").exists())
+        # The failed branch is still in the Broker's repository.
+        bare = self.sched.config.bare_repos_dir / f"{PID}.git"
+        kept = subprocess.run(
+            ["git", "rev-parse", "--verify", f"refs/heads/{branch}"], cwd=bare, capture_output=True, text=True,
+        )
+        self.assertEqual(kept.stdout.strip(), head)
+
     def test_retry_resumes_selected_attempt_branch_and_passes_feedback(self) -> None:
         self.submit("t1")
         (claim,) = self.claim()
@@ -1253,6 +1302,23 @@ class RunDurationTests(InvariantTestCase):
         self.assertEqual(len(self.claim()), 1)
         self.assertEqual(self.sched.reap_overdue_runs(now_ts=resumed + 3700), [self.run_id])
 
+    def test_a_changed_limit_applies_to_the_open_run_and_moves_its_shown_deadline(self) -> None:
+        before = self.sched.get_project(PID)["config"]["guardrails"]
+        self.sched.set_run_duration_limit(PID, 7200)
+        self.assertEqual(
+            self.sched.get_project(PID)["config"]["guardrails"], {**before, "max_run_duration_sec": 7200},
+        )
+        start = time.time()
+        self.assertEqual(self.sched.reap_overdue_runs(now_ts=start + 3700), [])
+        (run,) = self.sched.get_project_runs_overview(PID)["runs"]
+        deadline = datetime.fromisoformat(run["deadline_at"].replace("Z", "+00:00")).timestamp()
+        self.assertAlmostEqual(deadline, start + 7200, delta=60)
+        self.assertEqual(self.sched.reap_overdue_runs(now_ts=start + 7300), [self.run_id])
+        (paused,) = self.sched.get_project_runs_overview(PID)["runs"]
+        self.assertNotIn("deadline_at", paused)
+        with self.assertRaises(ValueError):
+            self.sched.set_run_duration_limit(PID, 60)
+
     def test_missing_limit_falls_back_to_the_schema_default(self) -> None:
         project = self.sched.get_project(PID)
         cfg = project["config"]
@@ -1955,6 +2021,21 @@ class ConsecutiveFailureCircuitTests(InvariantTestCase):
         self.assertEqual(self.claim(2), [], "an open circuit dispatches nothing")
         self.sched.resume_run(project_id=PID, run_id=self.run_id)
         self.assertEqual(len(self.claim(2)), 2)
+
+
+class ReadOnlyFailureTests(InvariantTestCase):
+    guardrails = {"max_retries_per_task": 3}
+
+    def test_a_verify_only_task_ends_with_its_failed_checks(self) -> None:
+        """B133: its executor may change nothing, so the same commands would only fail again."""
+        spec = sample_task(project_id=PID, run_id=self.run_id, task_id="look", title="Look", sandbox_mode="read-only")
+        self.sched.submit_task_dag(project_id=PID, run_id=self.run_id, tasks=[{**spec, "task_type": "VERIFY"}])
+        (claim,) = self.claim()
+        failing = {**passing_result(), "passed": False, "exit_code": 1}
+        result = self.sched.submit_report(
+            make_report(claim, idempotency_key="look-a1", status="FAILED_VERIFICATION", verification_results=[failing])
+        )
+        self.assertEqual((result["task_status"], self.claim()), ("FAILED_EXHAUSTED", []))
 
 
 class AtomicClaimTests(InvariantTestCase):
@@ -4189,10 +4270,10 @@ class BrainTurnTests(InvariantTestCase):
     def payload(self, diag: dict) -> dict:
         return self.sched.get_diagnostic(diag["diag_id"])["payload"]
 
-    def finish(self, diag: dict, *, ok: bool = True, session_id: str | None = None) -> None:
+    def finish(self, diag: dict, *, ok: bool = True, session_id: str | None = None, **extra) -> None:
         self.sched.record_diagnostic_result(diag_id=diag["diag_id"], reporting_node_id="node-1", result={
             "status": "PASSED" if ok else "FAILED", "turn_state": "IDLE" if ok else "FAILED",
-            "turn_detail": "ok" if ok else "codex exited with code 1", "session_id": session_id,
+            "turn_detail": "ok" if ok else "codex exited with code 1", "session_id": session_id, **extra,
         })
 
     def request_planning(self, brain_id: str | None = None) -> str:
@@ -4241,8 +4322,8 @@ class BrainTurnTests(InvariantTestCase):
     def test_valid_interactive_heartbeat_suppresses_turns(self) -> None:
         brain = self.brain()
         with self.storage.transaction() as conn:
-            conn.execute("UPDATE brains SET last_seen_at = ? WHERE brain_id = ?",
-                         (brain["turn_finished_at"] + 1, self.BRAIN))
+            conn.execute("UPDATE brains SET last_seen_at = ?, last_await_at = ? WHERE brain_id = ?",
+                         (brain["turn_finished_at"] + 1, brain["turn_finished_at"] + 1, self.BRAIN))
         self.request_planning()
         self.assertEqual(self.sched.schedule_brain_turns(now_ts=brain["turn_finished_at"] + 2), [])
         self.assertEqual(self.brain()["driver_state"], "INTERACTIVE")
@@ -4257,6 +4338,12 @@ class BrainTurnTests(InvariantTestCase):
         self.assertEqual(self.brain()["driver_state"], "IDLE")
         self.request_planning()
         self.assertEqual(len(self.sched.schedule_brain_turns(now_ts=later)), 1)
+
+    def test_a_session_that_only_looks_something_up_does_not_take_over(self) -> None:
+        self.sched.touch_brain(self.BRAIN)  # say a snapshot call from a terminal
+        self.request_planning()
+        (turn,) = self.sched.schedule_brain_turns()
+        self.finish(turn)
 
     def test_managed_turns_own_calls_are_not_an_interactive_heartbeat(self) -> None:
         self.request_planning()
@@ -4352,6 +4439,39 @@ class BrainTurnTests(InvariantTestCase):
         self.assertEqual(self.sched.set_brain_managed(self.BRAIN, enabled=True, workdir=None)["driver_state"], "IDLE")
         (turn,) = self.sched.schedule_brain_turns()
         self.assertEqual((self.payload(turn)["session_id"], self.brain()["turn_failures"]), ("sess-1", 0))
+
+    def test_a_used_up_limit_waits_for_its_reset_and_is_bounded(self) -> None:
+        from ma_broker.scheduling.brain_turns import QUOTA_MAX_WAITS, QUOTA_RETRY_SEC
+
+        self.sched.post_operator_message(self.BRAIN, PID, "status?")
+        now = time.time()
+        reset = datetime.fromtimestamp(now + 5 * 3600, timezone.utc).isoformat()
+        (turn,) = self.sched.schedule_brain_turns(now_ts=now)
+        self.finish(turn, ok=False, quota={"detail": "You've hit your limit", "resets_at": reset})
+        brain = self.brain()
+        self.assertEqual((brain["driver_state"], brain["turn_failures"], brain["turn_quota_waits"]), ("FAILED", 0, 1))
+        (shown,) = [b for b in self.sched.list_brains() if b["brain_id"] == self.BRAIN]
+        self.assertTrue(shown["quota_resume_at"])
+        self.assertEqual(self.sched.schedule_brain_turns(now_ts=now + 4 * 3600), [], "not before the named reset")
+        # After it, the same work continues by itself; a provider that names no time is asked again later, and later.
+        later = now + 5 * 3600 + 120
+        for _ in range(QUOTA_MAX_WAITS - 1):
+            (turn,) = self.sched.schedule_brain_turns(now_ts=later)
+            self.finish(turn, ok=False, quota={"detail": "You've hit your limit", "resets_at": None})
+            self.assertEqual(self.sched.schedule_brain_turns(now_ts=time.time() + QUOTA_RETRY_SEC[0] - 60), [])
+        (turn,) = self.sched.schedule_brain_turns(now_ts=later)
+        self.finish(turn, ok=False, quota={"detail": "You've hit your limit", "resets_at": None})
+        self.assertEqual(self.brain()["driver_state"], "CIRCUIT_OPEN", "the waits are bounded too")
+        # Another model of the waiting Brain is tried at once, and success forgets the waits.
+        agent = {"agent_id": self.sched._brain_agent_id(self.BRAIN), "executor_type": "codex", "model_hint": "old"}
+        self.sched.upsert_node_executor("node-1", agent)
+        self.sched.set_brain_managed(self.BRAIN, enabled=True, workdir=None)
+        (turn,) = self.sched.schedule_brain_turns()
+        self.finish(turn, ok=False, quota={"detail": "You've hit your limit", "resets_at": None})
+        self.sched.upsert_node_executor("node-1", {**agent, "model_hint": "new"})
+        (turn,) = self.sched.schedule_brain_turns()
+        self.finish(turn)
+        self.assertEqual((self.brain()["driver_state"], self.brain()["turn_quota_waits"]), ("IDLE", 0))
 
     def test_another_model_gives_a_stopped_brain_exactly_one_more_turn(self) -> None:
         from ma_broker.scheduling.brain_turns import BRAIN_TURN_MAX_FAILURES
@@ -4989,3 +5109,195 @@ class TimerRuleInvariantTests(InvariantTestCase):
         stopped = self.sched.get_timer_rule(rule["rule_id"])
         self.assertEqual((stopped["enabled"], stopped["disabled_reason"]), (False, "failure_limit"))
         self.assertEqual(self.storage.query_one("SELECT COUNT(*) AS n FROM runs WHERE conversation_id IS NOT NULL")["n"], 1)
+
+
+class RetryStartTests(InvariantTestCase):
+    """B163: a retry says where it starts, and a task sent back to its base never goes back to the given-up work."""
+
+    def _report(self, claim: dict, key: str, *, status: str = "SUCCESS", pushed: bool = True, files: int = 2) -> dict:
+        report = make_report(
+            claim, idempotency_key=key, status=status, verification_results=None if status == "SUCCESS" else [],
+        )
+        report["session_id"] = f"sess-{claim['attempt_no']}"
+        # A real Worker reports the base its worktree started from.
+        report["git"].update(pushed=pushed, base_commit=claim["task_spec"]["base_commit"], head_commit="1" * 40)
+        report["git"]["diff_stats"] = {"files_changed": files, "total_additions": 3, "total_deletions": 0}
+        return report
+
+    def _exhausted(self) -> dict:
+        """One attempt that failed its checks, pushed its branch (one leftover file with it), and ran out of tries."""
+        self.submit("t1")
+        with self.storage.transaction() as conn:
+            conn.execute("UPDATE tasks SET max_retries = 1 WHERE task_id = 't1'")
+        (claim,) = self.claim()
+        self.sched.submit_report(self._report(claim, "r1", status="FAILED_VERIFICATION", files=3))
+        self.assertEqual(self.task("t1")["status"], "FAILED_EXHAUSTED")
+        return claim
+
+    def _in_review(self) -> dict:
+        self.submit("t1")
+        (claim,) = self.claim()
+        self.sched.submit_report(self._report(claim, "r1"))
+        return claim
+
+    def _fail_without_push(self) -> dict:
+        """The current attempt dies before it pushed anything; the Broker queues the next one by itself."""
+        (claim,) = self.claim()
+        self.sched.submit_report(self._report(claim, f"r{claim['attempt_no']}", status="FAILED_ENVIRONMENT", pushed=False))
+        self.assertEqual(self.task("t1")["status"], "QUEUED")
+        with self.storage.transaction() as conn:
+            conn.execute("UPDATE tasks SET not_before = NULL WHERE task_id = 't1'")
+        return claim
+
+    def test_plain_retry_continues_the_pushed_branch_and_says_so(self) -> None:
+        first = self._exhausted()
+        res = self.sched.retry_failed_task(project_id=PID, task_id="t1")
+        self.assertEqual(res["start"], {
+            "session": "continue", "code": "branch", "branch": first["branch"], "commit": "1" * 12, "files": 3,
+        })
+        (claim,) = self.claim()
+        ctx = claim["task_spec"]["context_pack"]
+        self.assertEqual((ctx["resume_from_branch"], ctx["resume_session_id"]), (first["branch"], "sess-1"))
+        self.assertEqual(claim["task_spec"]["base_commit"], first["task_spec"]["base_commit"])
+        # What `start` is built from stays in the Broker: an older Worker never sees a key it does not know.
+        for key in ("previous_head", "previous_files", "restart_attempt", "from_base"):
+            self.assertNotIn(key, json.dumps(claim))
+
+    def _conflicted(self) -> dict:
+        first = self._in_review()
+        with self.storage.transaction() as conn:
+            conn.execute("UPDATE tasks SET status = 'MERGE_CONFLICT' WHERE task_id = 't1'")
+        return first
+
+    def test_after_a_merge_conflict_the_start_names_the_integration_head_not_the_old_base(self) -> None:
+        first = self._conflicted()
+        merged = self.sched.retry_failed_task(project_id=PID, task_id="t1")
+        self.assertEqual((merged["start"]["code"], merged["start"]["branch"]), ("merge", first["branch"]))
+        self.sched.cancel_task(project_id=PID, task_id="t1", reason="no, start over")
+        with self.storage.transaction() as conn:
+            conn.execute("UPDATE tasks SET status = 'MERGE_CONFLICT' WHERE task_id = 't1'")
+        res = self.sched.retry_failed_task(project_id=PID, task_id="t1", from_base=True)
+        self.assertEqual(res["start"], {"session": "new", "code": "integration"})
+        self.assertEqual(self.task("t1")["restart_attempt"], res["new_attempt_no"])
+        (claim,) = self.claim()
+        self.assertNotIn("resume_from_branch", claim["task_spec"]["context_pack"])
+        self.assertNotIn("merge_base_update", claim.get("task_context") or {})
+
+    def test_a_fresh_reject_after_a_merge_conflict_gives_the_branch_up_too(self) -> None:
+        self._conflicted()
+        res = self.sched.reject_and_requeue_task(project_id=PID, task_id="t1", review_feedback="redo", fresh=True)
+        self.assertEqual(res["start"], {"session": "new", "code": "integration"})
+        self.assertEqual(self.task("t1")["restart_attempt"], 2)
+
+    def test_fresh_retry_still_keeps_the_code_and_only_drops_the_session(self) -> None:
+        first = self._exhausted()
+        res = self.sched.retry_failed_task(project_id=PID, task_id="t1", fresh=True)
+        self.assertEqual((res["start"]["session"], res["start"]["code"], res["start"]["files"]), ("new", "branch", 3))
+        ctx = self.claim()[0]["task_spec"]["context_pack"]
+        self.assertEqual(ctx["resume_from_branch"], first["branch"])
+        self.assertNotIn("resume_session_id", ctx)
+
+    def test_retry_from_the_base_carries_nothing_over_and_keeps_the_old_branch(self) -> None:
+        first = self._exhausted()
+        base = first["task_spec"]["base_commit"]
+        res = self.sched.retry_failed_task(project_id=PID, task_id="t1", from_base=True, feedback="start over")
+        self.assertEqual(res["start"], {"session": "new", "code": "base", "commit": base[:12]})
+        (claim,) = self.claim()
+        ctx = claim["task_spec"]["context_pack"]
+        for key in ("resume_from_branch", "resume_session_id", "previous_summary"):
+            self.assertNotIn(key, ctx)
+        self.assertEqual(ctx["previous_attempt_feedback"], "start over")
+        self.assertEqual(claim["task_spec"]["base_commit"], base)
+        self.assertFalse(claim["task_context"]["reuse_worktree"])
+        self.assertNotIn("merge_base_update", claim["task_context"])
+        self.assertNotEqual(claim["branch"], first["branch"])
+        # The failed branch stays for whoever wants to look at it.
+        kept = self.storage.query_one(
+            "SELECT branch_deleted_at FROM leases WHERE task_id = 't1' AND worktree_branch = ?", (first["branch"],),
+        )
+        self.assertIsNone(kept["branch_deleted_at"])
+        (event,) = [e for e in self.sched.list_task_events("t1") if e["event_type"] == "task.created" and e["attempt_no"] == 2]
+        self.assertEqual(event["payload"]["start"]["code"], "base")
+        # Only names, commits and counts travel (invariant 4); the claimed spec has no new field (older Workers).
+        self.assertNotIn("from_base", json.dumps(claim["task_spec"]))
+
+    def test_after_a_redo_from_the_base_no_later_attempt_goes_back_to_the_given_up_branch(self) -> None:
+        first = self._exhausted()
+        self.sched.retry_failed_task(project_id=PID, task_id="t1", from_base=True)
+        second = self._fail_without_push()
+        ctx = self.storage.loads(self.task("t1")["retry_context_json"])
+        self.assertIsNone(ctx["pushed_branch"])
+        (third,) = self.claim()
+        self.assertNotIn("resume_from_branch", third["task_spec"]["context_pack"])
+        self.assertNotEqual(third["branch"], first["branch"])
+        self.assertEqual(third["task_context"]["previous_attempt"]["attempt_no"], second["attempt_no"])
+
+    def test_after_a_fresh_reject_no_later_attempt_goes_back_to_the_rejected_branch(self) -> None:
+        self._in_review()
+        res = self.sched.reject_and_requeue_task(project_id=PID, task_id="t1", review_feedback="redo", fresh=True)
+        self.assertEqual((res["start"]["session"], res["start"]["code"]), ("new", "base"))
+        self._fail_without_push()
+        self.assertIsNone(self.storage.loads(self.task("t1")["retry_context_json"])["pushed_branch"])
+        self.assertNotIn("resume_from_branch", self.claim()[0]["task_spec"]["context_pack"])
+
+    def test_a_redo_nobody_claimed_is_still_a_redo_when_retried(self) -> None:
+        first = self._in_review()
+        self.sched.reject_and_requeue_task(project_id=PID, task_id="t1", review_feedback="redo", fresh=True)
+        self.sched.cancel_task(project_id=PID, task_id="t1", reason="not now")
+        res = self.sched.retry_failed_task(project_id=PID, task_id="t1")
+        self.assertEqual(res["start"]["code"], "base")
+        self.assertNotIn("resume_from_branch", self.claim()[0]["task_spec"]["context_pack"])
+        # Naming the given-up attempt takes it up again, on purpose.
+        self.sched.cancel_task(project_id=PID, task_id="t1", reason="again")
+        res = self.sched.retry_failed_task(project_id=PID, task_id="t1", resume_from_attempt=1)
+        self.assertEqual((res["start"]["code"], res["start"]["branch"]), ("branch", first["branch"]))
+
+    def test_plain_reject_says_it_continues_the_rejected_branch(self) -> None:
+        first = self._in_review()
+        res = self.sched.reject_and_requeue_task(project_id=PID, task_id="t1", review_feedback="one more thing")
+        self.assertEqual(res["start"], {
+            "session": "continue", "code": "branch", "branch": first["branch"], "commit": "1" * 12, "files": 2,
+        })
+        (event,) = [e for e in self.sched.list_task_events("t1") if e["event_type"] == "task.rejected"]
+        self.assertEqual(event["payload"]["start"], res["start"])
+
+    def test_from_the_base_cannot_be_combined_with_continuing_or_an_unclaimed_task(self) -> None:
+        self._exhausted()
+        with self.assertRaisesRegex(ValueError, "cannot also continue resume_from_attempt"):
+            self.sched.retry_failed_task(project_id=PID, task_id="t1", from_base=True, resume_from_attempt=1)
+        with self.assertRaisesRegex(ValueError, "from_base must be a boolean"):
+            self.sched.retry_failed_task(project_id=PID, task_id="t1", from_base="yes")
+        self.sched.retry_failed_task(project_id=PID, task_id="t1")
+        with self.assertRaisesRegex(ValueError, "unclaimed task does not support"):
+            self.sched.retry_failed_task(project_id=PID, task_id="t1", from_base=True)
+
+    def test_both_retry_routes_and_the_brain_client_pass_the_redo_from_the_base(self) -> None:
+        first = self._exhausted()
+        owner = self.sched.create_brain("owner", "Owner", [PID])
+        self.sched.set_run_owner(self.run_id, "owner")
+        app = create_unified_app(self.sched.config, auto_seed_project=False)
+        self.addCleanup(app.state.storage.close)
+        self.sched.set_topology_policy(PID, {"brain_dispatch": {"owner": [WORKER]}})
+
+        async def drive() -> None:
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://localhost") as client:
+                studio = await client.post("/api/live/tasks/t1/retry", json={"project_id": PID, "from_base": True})
+                self.assertEqual(studio.status_code, 200, studio.text)
+                self.assertEqual(studio.json()["start"]["code"], "base")
+                self.sched.cancel_task(project_id=PID, task_id="t1", reason="again")
+                both = await client.post(
+                    "/api/v1/brain/tasks/t1/retry", headers={"Authorization": f"Bearer {owner}"},
+                    json={"project_id": PID, "from_base": True, "resume_from_attempt": 1},
+                )
+                self.assertEqual(both.status_code, 400, both.text)
+                brain = await client.post(
+                    "/api/v1/brain/tasks/t1/retry", headers={"Authorization": f"Bearer {owner}"},
+                    json={"project_id": PID, "from_base": True},
+                )
+                self.assertEqual(brain.status_code, 200, brain.text)
+                self.assertEqual(brain.json()["start"]["code"], "base")
+
+        asyncio.run(drive())
+        self.assertNotIn("resume_from_branch", self.claim()[0]["task_spec"]["context_pack"])
+        self.assertNotEqual(self.task("t1")["restart_attempt"], None)
+        self.assertEqual(first["attempt_no"], 1)

@@ -189,7 +189,7 @@ class BrokerStateAndBrainTests(unittest.TestCase):
 
                     mcp = create_mcp_server(BrokerBrainClient(scheduler=sched))
                     tools = await mcp.list_tools()
-                    self.assertEqual(len(tools), 17)
+                    self.assertEqual(len(tools), 20)
                     self.assertIn("get_capacity", {tool.name for tool in tools})
 
                     snap = await mcp.call_tool("get_project_snapshot", {"project_id": "mcpdemo"})
@@ -329,6 +329,11 @@ class BrokerStateAndBrainTests(unittest.TestCase):
                             "max_retries": next_attempt,
                             "status": "QUEUED",
                             "target_agent": "local-mock-2",
+                            # B163: reassigned, so a new session; the code continues the named attempt's branch.
+                            "start": {
+                                "session": "new", "code": "branch", "branch": claim["branch"],
+                                "commit": "HEAD", "files": 0,
+                            },
                         },
                     )
                     task = storage.query_one("SELECT * FROM tasks WHERE task_id = ?", (task_id,))

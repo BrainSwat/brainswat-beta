@@ -83,7 +83,7 @@ bswat service install --port 8443 --data-dir ~/ma-data
 | Claude Code | 支持 | 支持（Windows 未测试） |
 | Codex | 支持 | 支持 |
 | Antigravity（AGY） | 仅规划，代码由你审查 | 支持 |
-| OpenCode 等 [ACP](https://agentclientprotocol.com) Agent | 不支持 | 支持 |
+| OpenCode 等 [ACP](https://agentclientprotocol.com) Agent | 不支持 | 支持（[接入方法](docs/zh/guides/acp-agents.md)） |
 
 BrainSwat 使用你自己的账号调用各厂商的官方 CLI，不保存厂商的登录凭据，不收集遥测数据。
 
@@ -97,8 +97,12 @@ Agent 以你的用户权限运行，没有沙箱隔离。用于正式项目前�
 | [Brain 和自主档位](docs/zh/guides/brain-and-autonomy.md) | 激活、自主档位、厂商条款 |
 | [验收](docs/zh/guides/verification.md) | 验收命令、项目依赖、交叉审查 |
 | [接入另一台机器](docs/zh/guides/add-a-machine.md) | Linux、WSL 和 Windows |
+| [接入 ACP Agent](docs/zh/guides/acp-agents.md) | OpenCode、Cursor、Grok Build、WorkBuddy、DeepSeek Harness 等；从自定义命令换成 ACP |
 | [连接 GitHub](docs/zh/guides/connect-github.md) | 从仓库创建项目、提交 PR |
 | [查看文件](docs/zh/guides/preview-files.md) | 在 Studio 里看图片、文档、网页和 Office 文件 |
+| [定时规则](docs/zh/guides/scheduled-runs.md) | 到点自动开工，目标由你写好 |
+| [探索任务](docs/zh/guides/explorations.md) | 同时试几种做法，只合入你选的那个 |
+| [环境](docs/zh/guides/environments.md) | 服务器和容器：执行命令、传文件、独占运行 |
 | [升级与备份](docs/zh/guides/upgrade-and-backup.md) | 升级、备份、后台运行 |
 | [故障排查](docs/zh/guides/troubleshooting.md) | 常见问题、诊断包 |
 | [功能全书](docs/zh/reference/features.md) · [命令和参数](docs/zh/reference/cli.md) | 全部功能与命令行参考 |

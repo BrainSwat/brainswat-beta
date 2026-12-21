@@ -4,6 +4,10 @@ from __future__ import annotations
 
 from typing import Any
 
+# A session's context only grows from one model request to the next. One that is this much smaller than the request
+# before it was made after the CLI compacted the session: what the session read at its start may be gone from it.
+CONTEXT_DROP_RATIO = 0.8
+
 USAGE_INT_KEYS = (
     "input_tokens", "output_tokens", "cache_read_tokens", "cache_write_tokens", "reasoning_tokens", "num_turns",
 )

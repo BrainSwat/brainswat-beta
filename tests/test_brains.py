@@ -519,13 +519,13 @@ async def test_brain_companion_flags_are_operator_only_and_audited(broker):
     auth = bearer(await create_brain(client, operator, "planner-a", [PROJECT]))
     await create_brain(client, operator, "planner-b", [PROJECT])
     path = "/api/live/brains/planner-a"
-    flags = {"allow_self_edit": True, "allow_self_approve": True}
+    flags = {"allow_self_edit": True, "allow_self_approve": True, "allow_effort_choice": True}
     assert (await client.patch(path, headers=auth, json=flags)).status_code == 401
     assert (await client.put("/api/state", headers=auth, json={})).status_code == 401
     assert (await client.patch(f"{RPC}/brains/planner-a", headers=auth, json=flags)).status_code == 404
     snapshot_url = f"{RPC}/projects/{PROJECT}/snapshot"
     snapshot = (await client.get(snapshot_url, headers=auth)).json()
-    assert all(snapshot[key] is False for key in flags)
+    assert snapshot["allow_self_edit"] is False and snapshot["allow_self_approve"] is False
 
     assert (await client.patch("/api/live/brains/missing", headers=operator, json=flags)).status_code == 404
     assert (await client.patch(path, headers=operator, json={"allow_self_edit": "true"})).status_code == 422
@@ -538,7 +538,7 @@ async def test_brain_companion_flags_are_operator_only_and_audited(broker):
     assert {key: listed[0][key] for key in flags} == new_flags
     assert all(listed[1][key] is False for key in flags)
     compact = build_compact_snapshot((await client.get(snapshot_url, headers=auth)).json())
-    assert {key: compact[key] for key in flags} == new_flags
+    assert (compact["allow_self_edit"], compact["allow_self_approve"], bool(compact["effort_choice"])) == (False, True, True)
     assert compact["dispatch_targets"] == []
 
     events = [

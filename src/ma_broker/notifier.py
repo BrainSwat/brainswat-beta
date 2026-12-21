@@ -3,15 +3,12 @@
 from __future__ import annotations
 
 import asyncio
-import base64
-import hashlib
-import hmac
 import json
-import time
 from typing import Any
 
 import httpx
 
+from ma_core.phone_notify import chat_message
 from ma_core.security import SecretResolutionError, resolve_secret_ref, sign_hmac_headers
 
 
@@ -51,50 +48,21 @@ class WebhookNotifier:
             f"- 时间: `{event['occurred_at']}`"
         )
         headers: dict[str, str] = {"Content-Type": "application/json"}
-        query_suffix = ""
 
-        if provider == "feishu":
-            color_map = {"CRITICAL": "red", "WARN": "orange", "SUCCESS": "green", "INFO": "blue"}
-            body: dict[str, Any] = {
-                "msg_type": "interactive",
-                "card": {
-                    "header": {
-                        "title": {"tag": "plain_text", "content": title},
-                        "template": color_map.get(event["severity"], "blue"),
-                    },
-                    "elements": [{"tag": "markdown", "content": text_body}],
-                },
-            }
-            if secret:
-                ts = str(int(time.time()))
-                str_to_sign = f"{ts}\n{secret}".encode("utf-8")
-                sign = base64.b64encode(hmac.new(str_to_sign, b"", hashlib.sha256).digest()).decode("utf-8")
-                body["timestamp"] = ts
-                body["sign"] = sign
-            return query_suffix, headers, body
-
-        if provider == "dingtalk":
-            if secret:
-                ts = str(int(time.time() * 1000))
-                str_to_sign = f"{ts}\n{secret}".encode("utf-8")
-                sign = base64.b64encode(hmac.new(secret.encode("utf-8"), str_to_sign, hashlib.sha256).digest()).decode("utf-8")
-                query_suffix = f"timestamp={ts}&sign={sign}"
-            body = {"msgtype": "markdown", "markdown": {"title": title, "text": text_body}}
-            return query_suffix, headers, body
-
-        if provider == "wecom":
-            body = {"msgtype": "markdown", "markdown": {"content": text_body}}
-            return query_suffix, headers, body
-
-        if provider == "telegram":
-            body = {"text": f"{title}\n{event['summary']}\nRun: {event.get('run_id') or '-'} | Task: {event.get('task_id') or '-'}"}
+        if provider != "generic_json":
+            colors = {"CRITICAL": "red", "WARN": "orange", "SUCCESS": "green", "INFO": "blue"}
+            if provider == "telegram":
+                text_body = f"{title}\n{event['summary']}\nRun: {event.get('run_id') or '-'} | Task: {event.get('task_id') or '-'}"
+            query_suffix, body = chat_message(
+                provider, title, text_body, secret=secret, color=colors.get(event["severity"], "blue"),
+            )
             return query_suffix, headers, body
 
         # generic_json (matches ma_core/schemas/event-and-webhook.schema.json)
         if secret:
             raw_bytes = json.dumps(event, ensure_ascii=False).encode("utf-8")
             headers.update(sign_hmac_headers(secret, "POST", "/webhook", raw_bytes))
-        return query_suffix, headers, event
+        return "", headers, event
 
     async def deliver_event(self, project_config: dict[str, Any], event: dict[str, Any]) -> list[dict[str, Any]]:
         webhooks = project_config.get("notifications", {}).get("webhooks", [])

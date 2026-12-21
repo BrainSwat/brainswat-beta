@@ -205,3 +205,42 @@ async def test_auto_merge_preserves_acceptance_without_applicable_scope_violatio
     assert submitted["task_status"] == "ACCEPTED"
     assert merge.call_count == (0 if read_only else 1)
     assert not _events(scheduler, "task.escalated")
+
+
+# --- B162: the reviewer is told at submission, before accepting ---------------------------------------------
+
+async def test_submission_names_the_files_outside_the_scope(broker):
+    scheduler, client, headers = broker
+    outside = [f"tools/extra_{n}.py" for n in range(7)]
+    # Suggest level: the operator reviews, so the task is in their inbox.
+    scheduler.submit_report(_report(scheduler, autonomy="suggest", outside=outside))
+    (event,) = _events(scheduler, "task.submitted")
+    assert "7 changed file(s) are outside its declared scope" in event["summary"]
+    assert "all gates green" not in event["summary"]
+    digest = event["payload"]["digest"]
+    # Names only, and capped: every event is read by a Brain (invariant 4, token budget).
+    assert (digest["scope_outside_count"], digest["scope_outside_files"]) == (7, outside[:5])
+    assert digest["gate_failures"] == []  # still a report that passed: the interception rules did not change
+
+    (item,) = [i for i in scheduler.get_operator_inbox(PROJECT)["items"] if i.get("kind") == "review"]
+    assert item["scope_outside"] == {"count": 7, "files": outside[:5]}
+
+    detail = (await client.get(f"/api/live/tasks/{TASK}", headers=headers["operator"])).json()
+    assert detail["attempts"][0]["scope_outside"] == outside
+
+
+@pytest.mark.parametrize("fields", [
+    {"outside": []},
+    {"scope": False},
+    {"sandbox_mode": "read-only"},
+    {"task_type": "REVIEW", "sandbox_mode": "read-only"},
+])
+async def test_submission_text_is_unchanged_when_the_scope_gate_does_not_apply(broker, fields):
+    """The same rule as the accept gate decides: nothing is said where accepting would not ask either."""
+    scheduler, client, headers = broker
+    scheduler.submit_report(_report(scheduler, **fields))
+    (event,) = _events(scheduler, "task.submitted")
+    assert event["summary"].endswith("submitted with all gates green; awaiting review")
+    assert "scope_outside_files" not in event["payload"]["digest"]
+    detail = (await client.get(f"/api/live/tasks/{TASK}", headers=headers["operator"])).json()
+    assert "scope_outside" not in detail["attempts"][0]

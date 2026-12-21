@@ -30,7 +30,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 
-from ma_core import office_preview
+from ma_core import office_preview, phone_notify
 from ma_git import github_auth
 
 # The whole set. Core code asks for these by name; an integration provides zero or more.
@@ -121,7 +121,17 @@ LIBREOFFICE = Integration(
     on_disabled=office_preview.cancel_install,
 )
 
-INTEGRATIONS: list[Integration] = [GITHUB, LIBREOFFICE]
+# Sends for itself when something waits for the operator (ma_broker/scheduling/operator_notify.py): no capability.
+PHONE_NOTIFY = Integration(
+    id="phone_notify",
+    name="Phone notifications",
+    name_key="integration.phone_notify.name",
+    description_key="integration.phone_notify.description",
+    capabilities=frozenset(),
+    status=phone_notify.status,
+)
+
+INTEGRATIONS: list[Integration] = [GITHUB, LIBREOFFICE, PHONE_NOTIFY]
 
 
 def integration(integration_id: str) -> Integration | None:

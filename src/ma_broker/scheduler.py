@@ -38,8 +38,10 @@ from ma_broker.scheduling.branch_cleanup import BranchCleanupMixin
 from ma_broker.scheduling.explore import ExplorationMixin
 from ma_broker.scheduling.conversations import ConversationsMixin
 from ma_broker.scheduling.inbox import InboxMixin
+from ma_broker.scheduling.operator_notify import OperatorNotifyMixin
 from ma_broker.scheduling.timer_rules import TimerRulesMixin
 from ma_broker.scheduling.env_locks import EnvLocksMixin
+from ma_broker.scheduling.memory import MemoryMixin
 from ma_broker.scheduling.common import (  # noqa: F401  (re-exported)
     PolicyViolationError,
     ACTIONABLE_EVENT_TYPES,
@@ -53,6 +55,7 @@ class BrokerScheduler(
     EventsMixin, BrainsMixin, BrainTurnsMixin, BrainStallMixin, ProjectsMixin, RunsMixin, DispatchMixin, ReviewMixin, RecoveryMixin, NodesMixin, NodeImportsMixin,
     LifecycleMixin, MergeChecksMixin, RunChecksMixin, PullRequestsMixin, BranchCleanupMixin, ExplorationMixin, ConversationsMixin, InboxMixin, QuotaRoutingMixin,
     ProjectDeletionMixin, UpstreamMixin, BaselineSyncMixin, TimerRulesMixin, EnvLocksMixin,
+    OperatorNotifyMixin, MemoryMixin,
 ):
     """Core state machine coordinating Runs, DAG Tasks, Worker Leases, Git Merges, and Circuit Breakers."""
 

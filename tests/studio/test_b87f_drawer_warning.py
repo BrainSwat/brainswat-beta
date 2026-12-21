@@ -17,6 +17,7 @@ FILES = [str(JS_DIR / n) for n in (
     "run-mode.js",
 )]
 WARNING = "unit-tests: skipped 4 -> 84 (last accepted: t-base); a tool may be missing on <desk>"
+OUTSIDE = ["tools/debug_<1>.py", "notes/scratch.md"]  # B162: files outside the task's scope
 
 
 def _render(lang: str) -> dict:
@@ -74,7 +75,8 @@ const out = vm.runInContext(`
     openTaskDrawer("r1", taskId);
     return document.getElementById("task-drawer-content").innerHTML;
   }};
-  ({{ jump: open("t-jump", {{ verification_warnings: [{json.dumps(WARNING)}] }}), calm: open("t-calm", {{}}) }});
+  ({{ jump: open("t-jump", {{ verification_warnings: [{json.dumps(WARNING)}] }}), calm: open("t-calm", {{}}),
+     outside: open("t-jump", {{ scope_outside: {json.dumps(OUTSIDE)} }}) }});
 `, ctx);
 process.stdout.write(JSON.stringify(out));
 """

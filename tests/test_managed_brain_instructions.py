@@ -1,4 +1,4 @@
-"""Managed Brain instructions through the Studio and Worker claim APIs."""
+"""A managed Brain's instructions, from the Studio canvases to the prompt of the turn its Worker claims."""
 
 import json
 import tempfile
@@ -8,11 +8,14 @@ import httpx
 import pytest
 
 from helpers import sample_project_cfg
-from ma_core.config import BrokerConfig, utc_now_iso
+from ma_core.config import BrokerConfig, WorkerConfig, utc_now_iso
+from ma_core.instruction_files import INSTRUCTIONS_CLEANUP_CAPABILITY, render_topology_block
 from ma_core.serve import create_unified_app
 from ma_core.serve_routes._support import brain_projects_from_canvases
 from ma_studio.compiler import compile_agent_prompt
-from ma_studio.sync_engine import compile_brain_file
+from ma_studio.sync_engine import compile_brain_instructions
+from ma_worker.daemon import WorkerDaemon
+from ma_worker.diagnostics import DiagnosticResult
 
 
 BRAIN = "planner-a"
@@ -88,50 +91,32 @@ async def claim(client, headers):
     return response.json()["pending_diagnostics"]
 
 
-async def test_managed_instructions_claimed_before_start(studio, tmp_path):
+async def test_a_managed_brain_gets_its_instructions_in_the_first_turn_and_nothing_is_written(studio, tmp_path):
     client, sched, store, worker_headers = studio
-    manual = await client.post("/api/prompts/sync", json={"agent_ids": [AGENT]})
-    assert manual.status_code == 200, manual.text
-    manual_delivery = manual.json()["results"][0]
-    assert manual_delivery["outcome"] == "SENT"
-    manual_write, = await claim(client, worker_headers)
-    assert manual_write["diag_id"] == manual_delivery["diag_id"]
-    sched.record_diagnostic_result(diag_id=manual_write["diag_id"], result={"status": "PASSED"})
-
     workdir = str(tmp_path / "managed-brain")
     sched.post_operator_message(BRAIN, "demo", "There is work to do")
     enabled = await client.put(MANAGE, json={"enabled": True, "workdir": f"  {workdir}  "})
     assert enabled.status_code == 200, enabled.text
     started = enabled.json()
-    write, = await claim(client, worker_headers)
-    assert write["kind"] == "write_instructions"
-    assert write["agent_id"] == AGENT
-    assert write["payload"] == {**manual_write["payload"], "directory": workdir}
-    assert "Broker project ID `demo`" in write["payload"]["markdown"]
-    assert "`python -m pytest tests/test_example.py`" in write["payload"]["markdown"]
-    assert "`git diff --check`" in write["payload"]["markdown"]
-    assert "`shell: true`" in write["payload"]["markdown"]
-    assert "interpreters given by absolute path" not in write["payload"]["markdown"]
-    instructions = started["instructions"]
-    assert instructions == {"outcome": "SENT", "diag_id": write["diag_id"], "path": f"{workdir}/CLAUDE.local.md"}
-    agent, = store.get_state()["inventory"]["agents"]
-    assert agent["sync_state"]["last_sent"] == {
-        "prompt_hash": manual_delivery["prompt_hash"], "diag_id": write["diag_id"], "node_id": NODE,
-        "path": instructions["path"], "sent_at": write["created_at"],
-    }
-    assert await claim(client, worker_headers) == []
-    sched.record_diagnostic_result(diag_id=write["diag_id"], result={"status": "PASSED"})
+    assert started["instructions_published"] is True
     start, = await claim(client, worker_headers)
-    assert (started["kind"], start["kind"]) == ("brain_turns", "brain_turn")
+    assert (started["kind"], start["kind"]) == ("brain_turns", "brain_turn"), "no file write comes before the turn"
     assert (start["payload"]["cli"], start["payload"]["workdir"]) == ("claude_code", workdir)
+    prompt = start["payload"]["prompt"]
+    published = sched.brain_instructions(BRAIN)["markdown"]
+    assert f"<brain-instructions>\n{published.strip()}\n</brain-instructions>" in prompt
+    assert "Broker project ID `demo`" in published
+    assert "`python -m pytest tests/test_example.py`" in published
+    assert "`git diff --check`" in published
+    assert "`shell: true`" in published
+    assert "interpreters given by absolute path" not in published
+    assert "sync_state" not in store.get_state()["inventory"]["agents"][0], "Studio records no file: none was written"
     sched.record_diagnostic_result(diag_id=start["diag_id"], result={"status": "PASSED", "turn_state": "IDLE"})
 
     repeated = await client.put(MANAGE, json={"enabled": True, "workdir": workdir})
     assert repeated.status_code == 200, repeated.text
     assert repeated.json()["driver_state"] == "IDLE"
-    assert "instructions" not in repeated.json()
     assert await claim(client, worker_headers) == []
-    assert store.get_state()["inventory"]["agents"][0]["sync_state"] == agent["sync_state"]
 
 
 async def test_rejected_managed_request_does_not_queue_instructions(studio):
@@ -142,35 +127,12 @@ async def test_rejected_managed_request_does_not_queue_instructions(studio):
     missing = await client.put("/api/live/brains/missing-brain/managed", json={"enabled": True})
     assert missing.status_code == 404, missing.text
     assert await claim(client, worker_headers) == []
-    assert "last_sent" not in store.get_state()["inventory"]["agents"][0].get("sync_state", {})
 
 
-async def test_managed_write_failure_is_reported_before_start(studio):
+async def test_a_brains_instructions_hold_a_section_per_canvas_whichever_canvas_studio_shows(studio):
+    """F61: one text for all the Brain's canvases, the same from any canvas; with one canvas it is that block."""
     client, sched, store, worker_headers = studio
-    state = store.get_state()
-    del state["inventory"]["agents"][0]["brain_dir"]
-    store.replace_state(state)
-    enabled = await client.put(MANAGE, json={"enabled": True})
-    assert enabled.status_code == 200, enabled.text
-    instructions = enabled.json()["instructions"]
-    assert instructions["outcome"] == "SENT"
-    write, = await claim(client, worker_headers)
-    assert write["diag_id"] == instructions["diag_id"]
-    reason = "Working directory does not exist on the node"
-    sched.record_diagnostic_result(diag_id=write["diag_id"], result={"status": "FAILED", "summary": reason})
-    sched.post_operator_message(BRAIN, "demo", "Does the Brain still start?")
-    diagnostic = (await client.get(f"/api/live/diagnostics/{write['diag_id']}")).json()
-    assert diagnostic["status"] == "FAILED"
-    assert diagnostic["result"]["summary"] == reason
-    start, = await claim(client, worker_headers)
-    assert start["kind"] == "brain_turn"
-    assert start["payload"]["workdir"] == write["payload"]["directory"]
-
-
-async def test_a_brain_file_holds_a_section_per_canvas_whichever_canvas_studio_shows(studio):
-    """F61: one file for all the Brain's canvases, the same from any canvas; one canvas keeps the old block."""
-    client, sched, store, worker_headers = studio
-    single, block = compile_brain_file(store.get_state(), AGENT), compile_agent_prompt(store.get_state(), AGENT)
+    single, block = compile_brain_instructions(store.get_state(), AGENT), compile_agent_prompt(store.get_state(), AGENT)
     assert (single.markdown, single.prompt_hash) == (block.markdown, block.prompt_hash)
     sched.register_project(sample_project_cfg("other"))
     state = store.get_state()
@@ -187,12 +149,12 @@ async def test_a_brain_file_holds_a_section_per_canvas_whichever_canvas_studio_s
     store.replace_state(state)
 
     enabled = await client.put(MANAGE, json={"enabled": True})
-    assert enabled.json()["instructions"]["outcome"] == "SENT", enabled.text
-    write, = await claim(client, worker_headers)
-    first, second = write["payload"]["markdown"].split("## Multi-Agent Topology (canvas: Second)")
+    assert enabled.json()["instructions_published"] is True, enabled.text
+    published = sched.brain_instructions(BRAIN)
+    first, second = published["markdown"].split("## Multi-Agent Topology (canvas: Second)")
     assert first.startswith("> You are a Brain on 2 canvases") and "Broker project ID `demo`" in first
     assert "Broker project ID `other`" in second and "`demo`" not in second
-    sent = store.get_state()["inventory"]["agents"][0]["sync_state"]["last_sent"]["prompt_hash"]
+    sent = published["prompt_hash"]
     for canvas_id in (state["canvases"][0]["id"], "canvas-b"):
         shown = (await client.get("/api/state")).json()
         shown.update(active_canvas_id=canvas_id, base_revision=shown["_computed"]["revision"])
@@ -216,13 +178,22 @@ async def test_a_canvas_that_does_not_govern_a_project_keeps_it_out_of_the_brain
         "demo": {"canvas_ids": [state["canvases"][0]["id"], "canvas-copy"], "governing_canvas_id": state["canvases"][0]["id"]},
         "other": {"canvas_ids": ["canvas-copy"], "governing_canvas_id": "canvas-copy"},
     }
-    first, second = compile_brain_file(store.get_state(), AGENT).markdown.split("## Multi-Agent Topology (canvas: Copy)")
+    first, second = compile_brain_instructions(store.get_state(), AGENT).markdown.split("## Multi-Agent Topology (canvas: Copy)")
     assert "Broker project ID `demo`" in first and "Broker project ID `other`" in second
     assert first.rstrip().endswith(
         "> Canvas `canvas-copy` does not currently govern these of its projects: `demo`. They are left out of the "
         "section below: do not plan, dispatch or review their work with this canvas's teammates and rules."
     )
     assert "demo" not in second
+    # The role text and the duties do not depend on the canvas: the first section carries them, the second points to
+    # it and keeps what is its own (its teammates, its projects, its rules).
+    assert "You own the batch" in first and "Plan before dispatching" in first
+    assert "You own the batch" not in second and "Plan before dispatching" not in second
+    assert "(Your role text is in the section of canvas `" in second
+    assert "The Brain duties in the section of canvas `" in second
+    assert "### 2. Direct Access" in second and "**off limits**" in second
+    duty_lines = [line for line in first.splitlines() if line.startswith("- ") and len(line) > 200]
+    assert duty_lines and not [line for line in duty_lines if line in second]
 
     # A Brain placed only on the copy does not get the project the original governs.
     only_on_copy = store.get_state()
@@ -232,7 +203,7 @@ async def test_a_canvas_that_does_not_govern_a_project_keeps_it_out_of_the_brain
 
 async def test_switching_the_governing_canvas_waits_for_runs_and_turns_then_takes_effect_at_once(studio):
     """F61 ⑤: "use this canvas for this project" is refused while the project is busy; then permissions, the
-    Brain's file and one event follow the new canvas."""
+    Brain's instructions and one event follow the new canvas."""
     client, sched, store, worker_headers = studio
     state = store.get_state()
     main_id = state["canvases"][0]["id"]
@@ -262,9 +233,7 @@ async def test_switching_the_governing_canvas_waits_for_runs_and_turns_then_take
     sched.cancel_run(project_id="demo", run_id=run_id)
 
     sched.post_operator_message(BRAIN, "demo", "There is work to do")
-    assert (await client.put(MANAGE, json={"enabled": True})).json()["instructions"]["outcome"] == "SENT"
-    write, = await claim(client, worker_headers)
-    sched.record_diagnostic_result(diag_id=write["diag_id"], result={"status": "PASSED"})
+    assert (await client.put(MANAGE, json={"enabled": True})).json()["instructions_published"] is True
     turn, = await claim(client, worker_headers)
     assert turn["kind"] == "brain_turn"
     status, body = await switch()
@@ -278,10 +247,10 @@ async def test_switching_the_governing_canvas_waits_for_runs_and_turns_then_take
     assert body["state"]["_computed"]["project_canvases"]["demo"]["governing_canvas_id"] == "canvas-copy"
     policy = sched.get_topology_policy("demo")
     assert (policy["canvas_id"], policy["brain_dispatch"]) == ("canvas-copy", {BRAIN: ["exec-b"]})
-    sent, = body["brain_files"]
-    assert (sent["agent_id"], sent["outcome"]) == (AGENT, "SENT")
-    rewrite = next(d for d in await claim(client, worker_headers) if d["diag_id"] == sent["diag_id"])
-    assert f"> Canvas `{main_id}` does not currently govern these of its projects: `demo`." in rewrite["payload"]["markdown"]
+    assert body["brains_updated"] == [{"agent_id": AGENT, "agent_name": "Claude Agent"}]
+    assert await claim(client, worker_headers) == [], "nothing is sent to a node: the next turn carries the new text"
+    assert f"> Canvas `{main_id}` does not currently govern these of its projects: `demo`." in \
+        sched.brain_instructions(BRAIN)["markdown"]
     assert (await switch())[1]["changed"] is False
     events = sched.storage.query_all("SELECT event_json FROM events WHERE event_type = 'project.canvas_switched'")
     assert [sched.storage.loads(e["event_json"])["payload"] for e in events] == [
@@ -323,25 +292,68 @@ async def test_a_brains_projects_follow_its_canvases_but_wait_for_its_open_runs(
     assert await save(lambda state: None) == ["demo"]
 
 
-@pytest.mark.parametrize("problem", ["unplaced", "unsupported-cli", "no-canvases"])
-async def test_managed_start_reports_when_instructions_cannot_be_planned(studio, problem):
+@pytest.mark.parametrize("problem", ["unplaced", "no-canvases"])
+async def test_managed_start_says_when_no_canvas_gives_the_brain_instructions(studio, problem):
     client, sched, store, worker_headers = studio
     state = store.get_state()
     if problem == "unplaced":
         state["canvases"][0]["cards"].clear()
-        reason = f"No canvas has Agent '{AGENT}' as its Brain"
-    elif problem == "unsupported-cli":
-        state["inventory"]["agents"][0]["provider"]["type"] = "custom"
-        reason = "This CLI has no known instruction file; nothing can be written"
     else:
         state["canvases"].clear()
-        reason = f"No canvas has Agent '{AGENT}' as its Brain"
     store.replace_state(state)
 
     enabled = await client.put(MANAGE, json={"enabled": True})
     assert enabled.status_code == 200, enabled.text
-    assert enabled.json()["instructions"] == {"outcome": "NOT_SENT", "reason": reason}
+    assert enabled.json()["instructions_published"] is False
     sched.post_operator_message(BRAIN, "demo", "There is work to do")
     start, = await claim(client, worker_headers)
     assert (enabled.json()["kind"], start["kind"]) == ("brain_turns", "brain_turn")
-    assert start["payload"]["cli"] == "claude_code"
+    assert "No canvas has your Agent as a Brain" in start["payload"]["prompt"]
+
+
+async def test_an_old_instruction_file_is_removed_where_studio_recorded_it_and_then_forgotten(studio, tmp_path):
+    """A version before session delivery wrote the Brain's block into its working directory and recorded where."""
+    client, sched, store, worker_headers = studio
+    path = str(tmp_path / "brain-home" / "CLAUDE.local.md")
+    state = store.get_state()
+    state["inventory"]["agents"][0]["sync_state"] = {
+        "last_sent": {"prompt_hash": "h", "diag_id": "d-old", "node_id": NODE, "path": path},
+    }
+    store.replace_state(state)
+    preview, = (await client.post("/api/prompts/preview", json={"agent_ids": [AGENT]})).json()["previews"]
+    assert preview["old_file"] == {"path": path, "node_id": NODE, "cleanup": None}
+
+    too_old, = (await client.post("/api/prompts/cleanup", json={"agent_ids": [AGENT, "ignored"]})).json()["results"]
+    assert (too_old["outcome"], too_old["reason"], too_old["node_id"]) == ("NOT_SENT", "node_too_old", NODE)
+    assert await claim(client, worker_headers) == []
+
+    registration = sched.storage.loads(sched.storage.query_one(
+        "SELECT registration_json FROM worker_nodes WHERE node_id = ?", (NODE,))["registration_json"])
+    sched.register_worker({**registration, "worker_capabilities": [INSTRUCTIONS_CLEANUP_CAPABILITY]})
+    sent, = (await client.post("/api/prompts/cleanup", json={})).json()["results"]
+    assert (sent["outcome"], sent["path"]) == ("SENT", path)
+    removal, = await claim(client, worker_headers)
+    assert (removal["kind"], removal["agent_id"], removal["payload"]) == ("remove_instructions", AGENT, {"path": path})
+    assert (await client.post("/api/prompts/cleanup/settle")).json()["changed"] is False, "the node has not answered"
+
+    sched.record_diagnostic_result(diag_id=removal["diag_id"], result={
+        "status": "FAILED", "checks": [{"name": "remove_instructions", "passed": False, "detail": "is checked in"}],
+    })
+    failed = (await client.post("/api/prompts/cleanup/settle")).json()
+    kept = failed["state"]["inventory"]["agents"][0]["sync_state"]
+    assert (failed["changed"], kept["last_sent"]["path"], kept["cleanup"]["status"], kept["cleanup"]["detail"]) == \
+        (True, path, "FAILED", "is checked in")
+
+    # The node's own handler takes exactly what the Broker queued.
+    await client.post("/api/prompts/cleanup", json={})
+    queued, = await claim(client, worker_headers)
+    Path(path).parent.mkdir()
+    Path(path).write_text(f"my notes\n{render_topology_block('old Brain duties')}", encoding="utf-8")
+    daemon = WorkerDaemon(WorkerConfig(node_id=NODE, local_root=tmp_path / "w"), adapters={})
+    answer = DiagnosticResult()
+    assert await daemon._diag_remove_instructions(queued, answer), answer.checks
+    assert Path(path).read_text(encoding="utf-8") == "my notes\n"
+    sched.record_diagnostic_result(diag_id=queued["diag_id"], result={"status": "PASSED", "checks": answer.checks})
+    settled = (await client.post("/api/prompts/cleanup/settle")).json()
+    assert settled["state"]["inventory"]["agents"][0]["sync_state"] == {}
+    assert (await client.post("/api/prompts/cleanup", json={})).json()["results"] == []

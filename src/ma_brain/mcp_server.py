@@ -21,7 +21,7 @@ from ma_brain.handoff_policy import (
     compact_report,
     compact_workers,
 )
-from ma_broker.scheduler import BrokerScheduler, StateConflictError
+from ma_broker.scheduler import BrokerScheduler, PolicyViolationError, StateConflictError
 from ma_broker.scheduling.common import BRAIN_AWAIT_MAX_COALESCE_SEC, BRAIN_AWAIT_MAX_SEC
 from ma_core.security import SecretResolutionError, resolve_secret_ref
 
@@ -44,6 +44,7 @@ ALLOWED_TASKSPEC_KEYS = {
     "depends_on",
     "scope",
     "base_commit",
+    "reasoning_effort",
     "explore",
     "base_from_task",
     "sandbox_mode",
@@ -207,6 +208,8 @@ def normalize_task_spec(raw: dict[str, Any], *, project_id: str, run_id: str) ->
     for opt in ("routing_rationale", "base_commit", "context_pack", "execution_limits", "review_of"):
         if opt in src and src[opt] is not None:
             normalized[opt] = src[opt]
+    if src.get("reasoning_effort"):
+        normalized["reasoning_effort"] = str(src["reasoning_effort"]).strip().lower()
     if src.get("explore") is True or str(src.get("explore")).strip().lower() == "true":
         normalized["explore"] = True
     if src.get("base_from_task"):
@@ -292,6 +295,7 @@ class BrokerBrainClient:
         feedback: str | None = None,
         fresh: bool = False,
         spec_patch: dict[str, Any] | None = None,
+        from_base: bool = False,
     ) -> dict[str, Any]:
         try:
             return await self.call(
@@ -304,6 +308,7 @@ class BrokerBrainClient:
                     "resume_from_attempt": resume_from_attempt,
                     "feedback": feedback,
                     "fresh": fresh,
+                    "from_base": from_base,
                     "spec_patch": spec_patch,
                 },
             )
@@ -329,8 +334,28 @@ class BrokerBrainClient:
 
         if path == "/api/v1/brain/projects" and method == "GET":
             return {"projects": s.list_projects()}
+        if path == "/api/v1/brain/instructions":
+            brain = self._resolve_in_process_brain(s)
+            return s.read_brain_instructions(brain["brain_id"] if brain else None)
         if len(parts) == 6 and parts[:4] == ["api", "v1", "brain", "projects"] and parts[5] == "snapshot":
             return s.get_project_snapshot(parts[4], run_id=params.get("run_id"))
+        if len(parts) in (6, 8) and parts[:4] == ["api", "v1", "brain", "projects"] and parts[5] == "notes":
+            brain = self._resolve_in_process_brain(s, parts[4])
+            if brain is None:
+                raise _BrokerHTTPError(403, "A Brain token is required to record or delete a note")
+            try:
+                if len(parts) == 8 and parts[7] == "forget":
+                    return s.brain_forget(brain["brain_id"], parts[4], parts[6])
+                return s.brain_remember(
+                    brain["brain_id"], parts[4], body["text"],
+                    applies_everywhere=bool(body.get("applies_everywhere", False)), replaces=body.get("replaces"),
+                )
+            except PolicyViolationError as exc:
+                raise _BrokerHTTPError(403, str(exc)) from exc
+            except StateConflictError as exc:
+                raise _BrokerHTTPError(409, str(exc)) from exc
+            except ValueError as exc:
+                raise _BrokerHTTPError(400, str(exc)) from exc
         if path == "/api/v1/brain/capacity":
             brain = self._resolve_in_process_brain(s)
             return await s.get_capacity(
@@ -388,6 +413,7 @@ class BrokerBrainClient:
                     resume_from_attempt=body.get("resume_from_attempt"),
                     feedback=body.get("feedback"),
                     fresh=body.get("fresh", False),
+                    from_base=body.get("from_base", False),
                     spec_patch=body.get("spec_patch"),
                 )
             except ValueError as exc:
@@ -455,11 +481,20 @@ def create_mcp_server(client: BrokerBrainClient) -> MCPServer:
     mcp = MCPServer(
         name="ma-broker",
         instructions=(
-            "BrainSwat Broker MCP Server. "
-            "In Mode A (Claude personal subscription), call get_project_snapshot to recover state, "
-            "submit_task_dag to dispatch tasks dynamically to Codex/AGY, and await_events to wait cleanly for completion."
+            "BrainSwat Broker tools for a Brain: the planner that dispatches tasks to executors and reviews their work. "
+            "When the operator has you act as the Brain in this session, call get_brain_instructions once before any "
+            "other tool and work as its result says; a managed turn's prompt says when that call is needed. In any "
+            "other session these tools give you no role: use them only when the operator asks."
         ),
     )
+
+    @mcp.tool(description=(
+        "Your instructions as the Brain: your duties and the canvas topology (teammates, projects, access rules). "
+        "An interactive session calls it once before any other tool; call it again when they are no longer in your "
+        "context."
+    ))
+    async def get_brain_instructions() -> dict[str, Any]:
+        return await client.call("GET", "/api/v1/brain/instructions")
 
     @mcp.tool(description="List all registered projects and their active run / circuit breaker states.")
     async def list_projects(status: str | None = None) -> dict[str, Any]:
@@ -471,7 +506,7 @@ def create_mcp_server(client: BrokerBrainClient) -> MCPServer:
 
     @mcp.tool(description=(
         "Get a compact <=4KB snapshot of project state, active run, DAG summary, "
-        "runs awaiting planning, and tasks awaiting review."
+        "runs awaiting planning, and tasks awaiting review, plus the notes in `memory`."
     ))
     async def get_project_snapshot(project_id: str, run_id: str | None = None, compact: bool = True) -> dict[str, Any]:
         params = {"run_id": run_id} if run_id else None
@@ -503,7 +538,12 @@ def create_mcp_server(client: BrokerBrainClient) -> MCPServer:
         resp = await client.call("GET", "/api/v1/brain/capacity", params={"refresh_quota": refresh_quota})
         return resp if verbose else compact_capacity(resp)
 
-    @mcp.tool(description="Create or update an orchestrated Run for a project.")
+    @mcp.tool(description=(
+        "Create a run for a project, or update the title and goal of one you own (pass its `run_id`). `autonomy` sets "
+        "a new run's level (`suggest`, `semi` or `full`; `semi` when omitted); only the operator may change an "
+        "existing run's level. `auto_merge_low_risk=true` lets the Broker accept small, in-scope changes whose checks "
+        "passed without waiting for your review; pass it again when you update such a run."
+    ))
     async def create_or_update_run(
         project_id: str,
         goal: str,
@@ -655,7 +695,9 @@ def create_mcp_server(client: BrokerBrainClient) -> MCPServer:
         )
 
     @mcp.tool(description=(
-        "Reject a task with feedback and optionally reassign via `next_target_agent`."
+        "Reject a task and send it back for rework: `review_feedback` goes to the executor. Optionally reassign via "
+        "`next_target_agent`. `fresh=true` redoes it from the task's base in a new executor session instead of "
+        "continuing the rejected attempt's branch and session. The result's `start` says where the rework begins."
     ))
     async def reject_and_requeue_task(
         project_id: str,
@@ -677,7 +719,12 @@ def create_mcp_server(client: BrokerBrainClient) -> MCPServer:
 
     @mcp.tool(description=(
         "Re-queue a failed, cancelled, or merge-conflicted task with an additional attempt. "
-        "Also revise unclaimed queued tasks in place. Optionally reassign via `next_target_agent`."
+        "Optionally reassign via `next_target_agent`; `feedback` goes to the executor. By default the attempt "
+        "continues the last one's pushed code and session. `fresh=true` starts a new executor session and keeps "
+        "that code; `from_base=true` drops it too and redoes the task from its base (the old branch "
+        "stays). `resume_from_attempt` continues from that attempt, which must have been claimed or have "
+        "reported. The result's `start` says where the attempt begins. A queued task nobody has claimed is "
+        "revised in place instead (`next_target_agent`, `spec_patch` or `feedback` only)."
     ))
     async def retry_task(
         project_id: str,
@@ -688,6 +735,7 @@ def create_mcp_server(client: BrokerBrainClient) -> MCPServer:
         feedback: str | None = None,
         fresh: bool = False,
         spec_patch: dict[str, Any] | None = None,
+        from_base: bool = False,
     ) -> dict[str, Any]:
         return await client.retry_task(
             project_id=project_id,
@@ -698,6 +746,7 @@ def create_mcp_server(client: BrokerBrainClient) -> MCPServer:
             feedback=feedback,
             fresh=fresh,
             spec_patch=spec_patch,
+            from_base=from_base,
         )
 
     @mcp.tool(description=(
@@ -713,6 +762,23 @@ def create_mcp_server(client: BrokerBrainClient) -> MCPServer:
             project_id, text, in_reply_to=in_reply_to, run_id=run_id, notify_only=notify_only,
             propose_run=propose_run,
         )
+
+    @mcp.tool(description=(
+        "Record a rule or a lesson of a project (one or two sentences) so that every later session reads it in the "
+        "snapshot's `memory`. `replaces` is the id of a note to put this one in place of. `applies_everywhere` also "
+        "asks the operator to make it one of their preferences for all projects."
+    ))
+    async def remember_note(
+        project_id: str, text: str, applies_everywhere: bool = False, replaces: str | None = None,
+    ) -> dict[str, Any]:
+        return await client.call(
+            "POST", f"/api/v1/brain/projects/{project_id}/notes",
+            json_body={"text": text, "applies_everywhere": applies_everywhere, "replaces": replaces},
+        )
+
+    @mcp.tool(description="Delete a project note from the snapshot's `memory` that a Brain recorded and that no longer holds.")
+    async def forget_note(project_id: str, note_id: str) -> dict[str, Any]:
+        return await client.call("POST", f"/api/v1/brain/projects/{project_id}/notes/{note_id}/forget")
 
     @mcp.tool(description="Store a milestone report in the Broker for display to the operator.")
     async def write_milestone_report(

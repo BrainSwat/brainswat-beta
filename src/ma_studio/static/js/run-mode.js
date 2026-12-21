@@ -48,7 +48,8 @@ function formatRunTimeMeta(run, now = new Date()) {
   const endMs = Number.isFinite(parsedFinish) ? parsedFinish : (now instanceof Date ? now.getTime() : Date.now());
   const dur = formatElapsedHuman((endMs - startMs) / 1000);
   const elapsed = Number.isFinite(parsedFinish) ? t("run.timeTook", { elapsed: dur }) : t("run.timeElapsed", { elapsed: dur });
-  return startLabel ? t("run.timeStartedAt", { start: startLabel, elapsed }) : elapsed;
+  const deadline = run.deadline_at && startLabel ? t("run.timeDeadline", { time: formatWaitingLocalTime(run.deadline_at, now) }) : "";
+  return [startLabel ? t("run.timeStartedAt", { start: startLabel, elapsed }) : elapsed, deadline].filter(Boolean).join(" · ");
 }
 
 function resolveActiveRunForRunMode(runs) {
@@ -280,6 +281,7 @@ function renderRunDetailPane(runs, activeRun, opts = {}) {
               <span class="task-status-dot ts-dot-${esc(tk.status)}" aria-hidden="true"></span>
               <span class="run-task-row-title">${esc(tk.title)}</span>
               ${explorePillHtml(tk)}
+              ${taskEffortPillHtml(tk)}
               <span class="run-task-row-assignee">${agentIcon}${esc(agentName)}</span>
               <span class="pill pill-tone-${esc(statusInfo.tone)}" title="${esc(rawStatus)}">${esc(phaseLabel)}</span>
             </div>
@@ -308,7 +310,7 @@ function renderRunDetailPane(runs, activeRun, opts = {}) {
           </div>
         </div>
       </div>
-      <div class="run-detail-meta"><span>${ownerMeta.ownerBrainId && typeof agentIconForAgent === "function" ? agentIconForAgent(ownerMeta.ownerBrainId) : ""}${esc(metaParts.join(" · "))}</span>${usagePillHtml(activeRun.usage)}</div>
+      <div class="run-detail-meta"><span>${ownerMeta.ownerBrainId && typeof agentIconForAgent === "function" ? agentIconForAgent(ownerMeta.ownerBrainId) : ""}${esc(metaParts.join(" · "))}</span>${usagePillHtml(activeRun.usage)}${usagePillHtml(activeRun.brain_usage, t("core.brainUsageLabel"))}</div>
     </div>
     ${ownerMeta.pendingPlanDisconnectedHint ? `<div class="info-card text-xs" style="border-color:var(--warn-line);background:var(--warn-bg);color:var(--warn-ink)">${esc(ownerMeta.pendingPlanDisconnectedHint)}</div>` : ""}
     ${approvalHtml}

@@ -14,7 +14,10 @@ from pathlib import Path
 from typing import Any
 
 from ma_core.config import WorkerConfig
-from ma_core.instruction_files import inject_topology_block, render_topology_block, valid_instruction_filename
+from ma_core.instruction_files import (
+    INSTRUCTION_FILE_BY_CLI, inject_topology_block, render_topology_block, strip_topology_block,
+    valid_instruction_filename,
+)
 from ma_core.task_scope import scope_matches
 from ma_git.worktree_manager import MAX_HYGIENE_FINDINGS, HygieneResult, WorktreeManager, _git
 
@@ -102,6 +105,30 @@ def write_instruction_file(directory: Path, filename: str, markdown: str, *, git
     current = target.read_text(encoding="utf-8") if target.is_file() else ""
     target.write_text(inject_topology_block(current, render_topology_block(markdown)), encoding="utf-8")
     return InstructionDelivery(True, target, f"written to {filename}")
+
+
+def remove_instruction_block(path: str) -> tuple[bool, str]:
+    """Remove the managed topology block from the instruction file at `path`; (done, what happened).
+
+    Only a file a CLI reads its instructions from, and only the text between the markers: the rest of the file is
+    kept, and a file that held nothing else is deleted. Done also when there is nothing of ours to remove.
+    """
+    target = Path(path)
+    if not target.is_absolute() or target.name not in INSTRUCTION_FILE_BY_CLI.values():
+        return False, f"{path!r} is not an instruction file path"
+    if not target.is_file():
+        return True, f"{target}: no such file, nothing to remove"
+    tracked = _git(target.parent, "ls-files", "-z", "--", f":(icase){target.name}") if target.parent.is_dir() else None
+    if tracked is not None and tracked.returncode == 0 and tracked.stdout.strip("\0"):
+        return False, f"{target} is checked into its repository; not modified"
+    remaining = strip_topology_block(target.read_text(encoding="utf-8"))
+    if remaining is None:
+        return True, f"{target}: no BrainSwat block in the file, left as it is"
+    if remaining.strip():
+        target.write_text(remaining, encoding="utf-8")
+        return True, f"{target}: block removed, the rest of the file kept"
+    target.unlink()
+    return True, f"{target}: file removed (it held only the block)"
 
 
 class GitWorkspace:
@@ -303,6 +330,7 @@ class GitWorkspace:
             allowed_paths=ctx.get("allowed_paths"),
             forbidden_paths=ctx.get("forbidden_paths"),
             max_diff_lines=max_diff,
+            scope_paths=spec.get("scope", {}).get("paths"),
             require_clean_git_diff=bool(ver_cfg.get("require_clean_git_diff", spec["sandbox_mode"] == "read-only")),
         )
 

@@ -59,7 +59,9 @@ Then open a new PowerShell window. BrainSwat and its own Python go into `C:\bswa
 2. Copy the command and run it on that machine. The pairing code works once, within 10 minutes. **Keep it out of screenshots and shared screens.**
 3. Leave that window open: the Worker stops when you close it. From then on, `bswat-worker` starts it.
 
-CLIs already installed on the machine are enabled automatically. To install others, choose the machine under "Node Hub → Agent". Sign in on that machine, with your own account.
+CLIs already installed on the machine are enabled automatically. To install others, choose the machine under "Node Hub → Agents". Sign in on that machine, with your own account. Other agents that support ACP, such as DeepSeek Harness, are added as in [Connect an ACP agent](acp-agents.md), not with a custom command template.
+
+Before the first task, open "Node Hub → Diagnostics", choose the machine, and run "Ping" or "Probe Env". The `worktree_rewrite` check rewrites and replaces an existing file in the directory where task worktrees are placed: some shared or mounted paths let a new file be created but not an existing one changed. If it fails, move the Worker's work directory to a local disk. A CLI added with a custom command template shows as ready as soon as its program is found; whether its credentials work cannot be checked, so run it once in a terminal on that machine after adding it.
 
 ## 4. Give it work
 

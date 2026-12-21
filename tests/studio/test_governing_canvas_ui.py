@@ -172,24 +172,22 @@ replies.push({ status: 422, body: { detail: { code: "unfinished_runs", projects:
 await assert.rejects(saveNow(), /^Error: demo \\(run-1\\) 还有未结束的批次/);
 """)
 
-    def test_a_switch_adopts_the_returned_state_so_the_next_save_does_not_conflict_and_reports_the_brain_files(self) -> None:
+    def test_a_switch_adopts_the_returned_state_so_the_next_save_does_not_conflict_and_names_the_updated_brains(self) -> None:
         run_studio("""
 const switched = JSON.parse(JSON.stringify(appState.data));
 switched.active_canvas_id = "main";  // what the server has stored; the operator is looking at "copy"
 switched._computed = { revision: 9, project_canvases: { ...switched._computed.project_canvases, demo: { canvas_ids: ["main", "copy"], governing_canvas_id: "copy" } } };
 replies.push({ status: 200, body: {
   changed: true, project_id: "demo", canvas_id: "copy", from_canvas_id: "main", state: switched,
-  brain_files: [{ agent_id: "a1", agent_name: "Planner", outcome: "SENT" }, { agent_id: "a2", agent_name: "Lead", outcome: "NEEDS_UPDATE" },
-                { agent_id: "a3", agent_name: "Far", outcome: "NOT_SENT", reason: "SERVER REASON" }],
+  brains_updated: [{ agent_id: "a1", agent_name: "Planner" }, { agent_id: "a2", agent_name: null }],
 } });
 assert.equal(await switchGoverningCanvas("demo", "copy"), true);
 assert.deepEqual(plain(calls[0]), { url: "/api/projects/demo/governing-canvas", method: "POST", body: { canvas_id: "copy" } });
 assert.equal(projectGoverningOn("demo", "copy").status, "governing");
 assert.equal(appState.data.active_canvas_id, "copy");
 const [text, kind] = toasts[0];
-assert.equal(kind, "warn");
-for (const part of ["项目 demo 现在由画布「Copy」管", "已发给 Planner 所在的节点", "Far 的说明文件没能发出", "Lead 的说明文件需要更新"]) assert.ok(text.includes(part), part);
-assert.ok(!text.includes("SERVER REASON"));
+assert.equal(kind, "success");
+for (const part of ["项目 demo 现在由画布「Copy」管", "Planner、a2 的 Brain 说明已更新，下一回合生效"]) assert.ok(text.includes(part), text);
 replies.push({ status: 200, body: { _computed: { ...appState.data._computed, revision: 10 } } });
 await saveNow();
 assert.equal(calls[calls.length - 1].body.base_revision, 9);

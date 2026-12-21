@@ -12,7 +12,7 @@ from ma_core.file_preview import KINDS, PAGE_MODES
 from tests.studio.test_theme_tokens import NODE_BIN
 
 JS_DIR = Path(ma_studio.__file__).resolve().parent / "static" / "js"
-FILES = [str(JS_DIR / name) for name in ("i18n.js", "core.js", "markdown.js", "file-viewer.js", "integrations.js", "github-panel.js", "office-panel.js")]
+FILES = [str(JS_DIR / name) for name in ("i18n.js", "core.js", "markdown.js", "file-viewer.js", "integrations.js", "github-panel.js", "office-panel.js", "notify-panel.js")]
 
 
 def _run(expression: str):
@@ -107,3 +107,15 @@ def test_the_office_window_follows_the_install_and_every_failure_has_its_own_wor
     codes = set(re.findall(r'OfficeError\(\s*"(\w+)"', source)) - {"busy", "not_connected"}  # those two never end an install
     for lang in ("zh", "en"):
         assert not [code for code in sorted(codes) if not _run(f"I18N_MESSAGES.{lang}")[f"libreoffice.reason.{code}"]]
+
+
+def test_phone_notify_window_asks_for_an_address_and_never_shows_a_saved_one():
+    def panel(status, **state):
+        item = {"id": "phone_notify", "enabled": True, "status": status}
+        return _run(f"notifyPanelHtml({json.dumps({'item': item, 'error': '', 'provider': 'feishu', **state})})")
+
+    form = panel({"state": "not_connected"})
+    assert 'type="password"' in form and 'name="secret"' in form
+    assert 'name="secret"' not in panel({"state": "not_connected"}, provider="wecom")
+    failed = panel({"state": "error", "provider": "wecom", "reason": "not_delivered", "message": "HTTP 404"})
+    assert "HTTP 404" in failed and "<input" not in failed and 'data-notify-action="test"' in failed

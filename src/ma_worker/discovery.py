@@ -19,6 +19,7 @@ from threading import Lock
 from time import monotonic
 from typing import Any
 
+from ma_core.instruction_files import INSTRUCTIONS_CLEANUP_CAPABILITY
 from ma_core.version import build_id, package_version
 from ma_worker.win_job import spawn_managed_process
 
@@ -426,10 +427,10 @@ def verification_programs_digest(programs: list[str]) -> str:
 # Worker handles the `upgrade_worker` diagnostic (F58); older Workers must be upgraded by hand once.
 # `worker.upgrade_when_idle`: an upgrade asked for while work is in flight waits for the Worker to be idle (B126).
 # `node.baseline_sync`: `sync_from_node` takes `merge` and `plain` (B136: merge a diverged repository, snapshot a
-# plain folder).
+# plain folder). `brain.instructions_cleanup`: the `remove_instructions` diagnostic.
 WORKER_CAPABILITIES: tuple[str, ...] = (
     "verification.direct_exec", "worker.self_upgrade", "project.prepare_commands", "worker.upgrade_when_idle",
-    "node.baseline_sync", "brain.review_fetch",
+    "node.baseline_sync", "brain.review_fetch", "task.model_choice", INSTRUCTIONS_CLEANUP_CAPABILITY,
 )
 
 
@@ -481,6 +482,62 @@ def _login_state(cli: str, path: str | None) -> str:
     except (OSError, subprocess.TimeoutExpired, ValueError):
         pass
     return "unknown"
+
+
+# ACP agents found by their launcher (F43). `binaries` in order of preference; a name in `distinct` is trusted as is,
+# any other counts only when the launcher's resolved path or contents mention `marker`.
+_ACP_AGENTS: tuple[dict[str, Any], ...] = (
+    # DeepSeek Harness (packages/acp README). `dsh` is also an older distributed shell: the npm package's launcher.
+    {"name": "DeepSeek Harness (ACP)", "binaries": ("dsh",), "distinct": (), "marker": "@deepseek-ai",
+     "args": ("--profile", "acp"), "agent_id": "local-dsh-1"},
+    # Cursor's Agent CLI (its docs: `agent acp`). The installer links `cursor-agent` and `agent` to the same program;
+    # `agent` is a common name, so it counts only when it resolves into Cursor's install. B51: never `cursor`, the
+    # editor's launcher.
+    {"name": "Cursor Agent CLI (ACP)", "binaries": ("cursor-agent", "agent"), "distinct": ("cursor-agent",),
+     "marker": "cursor-agent", "args": ("acp",), "agent_id": "local-cursor-1"},
+    # Grok Build (xai-org/grok-build, user guide "agent mode"). The community grok-cli installs a `grok` too; the
+    # official program is built from the `xai-grok-pager` crate. No `--always-approve`: permission requests come to
+    # the Worker, which answers them from the task scope.
+    {"name": "Grok Build (ACP)", "binaries": ("grok",), "distinct": (), "marker": "xai-grok",
+     "args": ("agent", "stdio"), "agent_id": "local-grok-1"},
+    # WorkBuddy / CodeBuddy Code (its ACP docs: `codebuddy --acp`). The copy inside the desktop app exits under
+    # `--acp`; the npm package `@tencent-ai/codebuddy-code` is the one that serves it.
+    {"name": "WorkBuddy (ACP)", "binaries": ("codebuddy",), "distinct": (), "marker": "@tencent-ai",
+     "args": ("--acp",), "agent_id": "local-codebuddy-1"},
+)
+_LAUNCHER_SCAN_LIMIT = 256 * 1024 * 1024
+# Discovery runs with every registration: a program is read again only when it changed.
+_launcher_marks: dict[tuple[str, str, int, int], bool] = {}
+
+
+def _launcher_mentions(path: str, marker: str) -> bool:
+    """Whether a launcher's resolved path, or the program or shim itself, names `marker` (read, never run)."""
+    try:
+        real = os.path.realpath(path)
+        if marker.lower() in real.lower():
+            return True
+        st = os.stat(real)
+        key = (real, marker, st.st_size, st.st_mtime_ns)
+        if key not in _launcher_marks:
+            if len(_launcher_marks) > 64:
+                _launcher_marks.clear()
+            _launcher_marks[key] = _file_mentions(real, marker.lower().encode())
+        return _launcher_marks[key]
+    except OSError:
+        return False
+
+
+def _file_mentions(path: str, needle: bytes) -> bool:
+    tail = b""
+    with open(path, "rb") as launcher:
+        for _ in range(_LAUNCHER_SCAN_LIMIT // (1 << 20)):
+            chunk = launcher.read(1 << 20)
+            if not chunk:
+                return False
+            if needle in (tail + chunk).lower():
+                return True
+            tail = chunk[-len(needle):]
+    return False
 
 
 def discover_host_tools(*, include_mock: bool | None = None) -> list[dict[str, Any]]:
@@ -571,7 +628,7 @@ def discover_host_tools(*, include_mock: bool | None = None) -> list[dict[str, A
             tool["login_command"] = _LOGIN_COMMANDS[cli][0]
             tool["login_state"] = _login_state(cli, tool["binary_path"])
 
-    # ACP agents (F43): verified with OpenCode. Other ACP agents are added by hand with their launch command.
+    # ACP agents (F43): OpenCode is verified; DeepSeek Harness follows. Others are added by hand with their launch command.
     opencode_path = shutil.which("opencode")
     tools.append(
         {
@@ -588,12 +645,42 @@ def discover_host_tools(*, include_mock: bool | None = None) -> list[dict[str, A
             "detail": f"Found at {opencode_path}" if opencode_path else "Not found in PATH (`opencode`)",
         }
     )
+    # Other ACP agents with an ACP mode in their own docs, not yet run end to end here. Several share a binary name
+    # with an unrelated program, so each counts only when its launcher shows where it came from (`marker`), and none
+    # is run to read a version: an unknown option may start a UI or a session.
+    for spec in _ACP_AGENTS:
+        found_path, found_bin = None, spec["binaries"][0]
+        for name in spec["binaries"]:
+            found_path = shutil.which(name)
+            if found_path:
+                found_bin = name
+                break
+        trusted = bool(found_path) and (
+            (found_bin in spec["distinct"]) or _launcher_mentions(found_path, spec["marker"])
+        )
+        tools.append(
+            {
+                "name": spec["name"],
+                "executor_type": "acp",
+                "adapter_mode": "cli_exec",
+                "binary": found_bin,
+                "binary_path": found_path if trusted else None,
+                "version": None,
+                "available": trusted,
+                "recommended_agent_id": spec["agent_id"],
+                "command_template": None,
+                "command": [found_bin, *spec["args"]],
+                "detail": (
+                    f"Found at {found_path}" if trusted
+                    else f"{found_path} is not {spec['name'].removesuffix(' (ACP)')}" if found_path
+                    else f"Not found in PATH (`{' / '.join(spec['binaries'])}`)"
+                ),
+            }
+        )
 
-    # Generic custom CLIs (Aider, Cursor Agent)
+    # Generic custom CLIs (Aider). Cursor's Agent CLI is an ACP agent above.
     custom_specs = [
         ("Aider CLI", ["aider"], "local-aider-1", "aider --yes --message-file {prompt_file}"),
-        # B51: not `cursor`, which is the Cursor editor's launcher (cursor.CMD on Windows), not the Agent CLI.
-        ("Cursor Agent CLI", ["cursor-agent", "agent"], "local-cursor-1", "{binary} -p --trust --force --output-format text \"$(cat '{prompt_file}')\""),
     ]
     for label, binaries, rec_id, tpl in custom_specs:
         # Custom templates run through the system shell; `$(cat …)` needs a POSIX shell, not cmd.exe.
@@ -629,8 +716,50 @@ def discover_host_tools(*, include_mock: bool | None = None) -> list[dict[str, A
     return tools
 
 
-def probe_host_environment(local_root: Path) -> dict[str, Any]:
-    """Check OS, git, python, disk space, and local_root writability for UI diagnostics."""
+def _rewrite_in_place(path: Path) -> None:
+    with open(path, "r+", encoding="utf-8") as existing:
+        existing.write("two")
+        existing.truncate()
+
+
+def _replace_over(source: Path, existing: Path) -> None:
+    os.replace(source, existing)
+
+
+def probe_rewrite(directory: Path) -> tuple[bool, str]:
+    """B164: whether a file that already exists in `directory` can be changed, in both ways tools change files.
+
+    Creating a file is not enough. On some shared or mounted paths a new file can be written while an existing one
+    cannot be rewritten or replaced, and then an executor's first edit of a checked-out file fails. Returns
+    (ok, what failed and why). Touches only its own probe directory and removes it.
+    """
+    probe_dir = directory / f".ma_rewrite_probe-{os.getpid()}"
+    step = "create a file"
+    try:
+        probe_dir.mkdir(parents=True, exist_ok=True)
+        target = probe_dir / "existing.txt"
+        target.write_text("one", encoding="utf-8")
+        step = "rewrite an existing file in place"
+        _rewrite_in_place(target)
+        if target.read_text(encoding="utf-8") != "two":
+            return False, f"Could not {step} in {directory}: the file kept its old content"
+        step = "replace an existing file"
+        replacement = probe_dir / "replacement.txt"
+        replacement.write_text("three", encoding="utf-8")
+        _replace_over(replacement, target)
+        if target.read_text(encoding="utf-8") != "three":
+            return False, f"Could not {step} in {directory}: the file kept its old content"
+        step = "delete a file"
+        target.unlink()
+        return True, str(directory)
+    except OSError as exc:
+        return False, f"Could not {step} in {directory}: {exc}"
+    finally:
+        shutil.rmtree(probe_dir, ignore_errors=True)
+
+
+def probe_host_environment(local_root: Path, worktrees_dir: Path | None = None) -> dict[str, Any]:
+    """Check OS, git, python, disk space, local_root writability and worktree rewriting for UI diagnostics."""
     git_path = shutil.which("git")
     git_ver = _probe_version(git_path) if git_path else None
     local_root_writable = False
@@ -646,6 +775,8 @@ def probe_host_environment(local_root: Path) -> dict[str, Any]:
         disk_free_mb = int(usage.free // (1024 * 1024))
     except OSError as exc:
         error_detail = str(exc)
+    # B164: where task worktrees are checked out; an executor's work is changing files that already exist there.
+    rewrite_ok, rewrite_detail = probe_rewrite(worktrees_dir or local_root / "wt")
 
     return {
         "host_os": _host_os_name(),
@@ -657,4 +788,6 @@ def probe_host_environment(local_root: Path) -> dict[str, Any]:
         "local_root_writable": local_root_writable,
         "disk_free_mb": disk_free_mb,
         "error_detail": error_detail,
+        "worktree_rewrite": rewrite_ok,
+        "worktree_rewrite_detail": rewrite_detail,
     }

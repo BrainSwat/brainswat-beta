@@ -236,8 +236,8 @@ class AgyCliOrSdkAdapter(ExecutorAdapter):
             cmd.extend(["--add-dir", str(invocation.output_summary_path.parent)])
         if self.model_hint:
             cmd.extend(["--model", self.model_hint])
-        if self.reasoning_effort:
-            cmd.extend(["--effort", self.reasoning_effort])
+        if effort := self.effort_for(invocation):
+            cmd.extend(["--effort", effort])
         return cmd
 
     async def start(self, invocation: ExecutionInvocation) -> ExecutionHandle:
@@ -521,7 +521,7 @@ class AgyCliOrSdkAdapter(ExecutorAdapter):
         else:
             summary = _read_summary_or_fallback(handle, handle.backend_ref.get("last_line") or "AGY CLI completed.")
         summary.model = self.model_hint
-        summary.reasoning_effort = self.reasoning_effort
+        summary.reasoning_effort = self.effort_for(handle.invocation)
         return summary
 
 

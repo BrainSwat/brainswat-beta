@@ -17,6 +17,8 @@ const INBOX_ACTION_LABELS = {
   get wake_brain() { return t("inbox.action.wake_brain"); },
   get retry_pr() { return t("chat.action.retryPr"); },
   get enable_rule() { return t("inbox.action.enable_rule"); },
+  get promote_note() { return t("inbox.action.promote_note"); },
+  get keep_note() { return t("inbox.action.keep_note"); },
   get run_rule_now() { return t("inbox.action.run_rule_now"); },
   get dismiss_fire() { return t("inbox.action.dismiss_fire"); },
 };
@@ -88,6 +90,7 @@ function formatInboxItem(item, ctx = {}) {
     desc = [
       agentId ? t("inbox.review.agentDone", { agent: agentId }) : "",
       runTitle ? t("inbox.runPrefix", { run: runTitle }) : "",
+      scopeOutsideText(it.scope_outside?.count, it.scope_outside?.files),
       escReasons.length ? escReasons.join(semiSep) : "",
     ].filter(Boolean).join(" · ");
   } else if (kind === "needs_decision") {
@@ -143,7 +146,7 @@ function formatInboxItem(item, ctx = {}) {
       : pauseKind === "environment"
       ? t("inbox.runPaused.env")
       : t("inbox.runPaused.generic");
-    const pausedReason = _clipInboxText(it.paused_reason, 120);
+    const pausedReason = _clipInboxText(runPauseReasonText(it.paused_reason), 120);
     desc = [
       runTitle ? t("inbox.runQuoted", { run: runTitle }) : "",
       pausedReason,
@@ -191,6 +194,10 @@ function formatInboxItem(item, ctx = {}) {
   } else if (kind === "timer_rule_blocked") {
     title = t("inbox.timerBlocked.title", { name: String(it.rule_name || "") });
     desc = [t(`timer.outcome.${String(reason.code || "error")}`), _clipInboxText(reason.summary, 120)].filter(Boolean).join(" · ");
+  } else if (kind === "memory_suggestion") {
+    // F76: only the operator writes preferences; a Brain's note is shown as it wrote it.
+    title = t("inbox.memorySuggestion.title");
+    desc = _clipInboxText(it.text, 200);
   } else if (kind === "brain_stalled") {
     title = typeof formatBrainStalledStatus === "function"
       ? formatBrainStalledStatus(it, { now: nowDate })
@@ -395,6 +402,19 @@ async function executeInboxAction(item, action) {
       return { ok: true };
     } catch (err) {
       if (typeof showToast === "function") showToast(t("inbox.toastQuotaRefreshFailed", { message: err.message }), "error");
+      return null;
+    }
+  }
+
+  if ((aid === "promote_note" || aid === "keep_note") && action.path) {
+    try {
+      await apiFetch(action.path, { method: "POST", body: "{}" });
+      if (typeof showToast === "function") showToast(t(aid === "promote_note" ? "memory.promoted" : "memory.kept"), "success");
+      if (typeof refreshOpenMemory === "function") refreshOpenMemory();
+      if (typeof refreshLiveSnapshot === "function") await refreshLiveSnapshot({ silent: true });
+      return { ok: true };
+    } catch (err) {
+      if (typeof showToast === "function") showToast(t("inbox.toastActionFailed", { message: err.message }), "error");
       return null;
     }
   }

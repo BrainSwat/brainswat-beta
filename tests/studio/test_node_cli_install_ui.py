@@ -289,3 +289,36 @@ class NodeCliInstallUiTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class AgentIdTypeConflictTests(unittest.TestCase):
+    def test_enabling_refuses_an_id_held_by_another_type(self) -> None:
+        # A node paired before Cursor moved to ACP still holds a custom local-cursor-1.
+        res = _run_node("""
+const configured = [{ agent_id: "local-cursor-1", executor_type: "custom" }];
+const live = [{ agent_id: "local-codex-1", executor_type: "codex" }];
+return {
+  other: agentIdTypeConflict("local-cursor-1", "acp", configured, live),
+  same: agentIdTypeConflict("local-codex-1", "codex", configured, live),
+  free: agentIdTypeConflict("local-cursor-2", "acp", configured, live),
+  text: t("nh.agentIdTakenOtherType", { id: "local-cursor-1", type: "custom" }),
+};
+""")
+        self.assertEqual((res["other"], res["same"], res["free"]), ("custom", "", ""))
+        self.assertIn("local-cursor-1", res["text"])
+
+    def test_every_studio_path_that_creates_an_executor_checks_the_id_first(self) -> None:
+        # Each click handler that POSTs a new executor (enable a discovered tool, add a CLI, rename) refuses an ID
+        # another executor holds. The Agent card's own save updates its executor in place and is not one of these.
+        handlers = 0
+        for name in ("node-hub.js", "inspector-infra.js"):
+            source = (JS_DIR / name).read_text(encoding="utf-8")
+            for chunk in source.split('addEventListener("click"')[1:]:
+                chunk = chunk.split("addEventListener(")[0]
+                if '/executors`, {' in chunk and 'method: "POST"' in chunk:
+                    handlers += 1
+                    self.assertTrue(
+                        "agentIdTypeConflict(" in chunk or "agentIdTakenOtherType" in chunk,
+                        f"{name}: a handler creates an executor without checking its Agent ID",
+                    )
+        self.assertEqual(handlers, 4)

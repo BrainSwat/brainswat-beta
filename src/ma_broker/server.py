@@ -13,7 +13,7 @@ from fastapi import FastAPI, Header, HTTPException, Request
 from fastapi.responses import JSONResponse
 
 from ma_broker.routes.brain import MAX_EVENTS_PER_AWAIT as MAX_EVENTS_PER_AWAIT
-from ma_broker.routes.brain import BrainPrincipal, register_brain
+from ma_broker.routes.brain import BRAIN_INSTRUCTIONS_PATH, BrainPrincipal, register_brain
 from ma_broker.routes.dashboard import register_dashboard
 from ma_broker.routes.git import register_git
 from ma_broker.routes.worker import register_worker
@@ -122,6 +122,10 @@ def create_broker_app(
                     await sched.reap_pull_requests()
                 except Exception:
                     logger.exception("Broker pull request tick failed")
+                try:
+                    await asyncio.to_thread(sched.notify_operator)  # OBS-08
+                except Exception:
+                    logger.exception("Broker phone notification tick failed")
                 await asyncio.sleep(cfg.lease_reap_interval_sec)
 
         async def _timer_loop() -> None:
@@ -211,8 +215,9 @@ def create_broker_app(
         if scheme.lower() == "bearer" and (token := credential.strip()):
             brain = sched.resolve_brain_token(token)
             if brain is not None:
-                # An activation probe authenticates like the Brain but leaves its online state alone (U30).
-                if request.headers.get("x-ma-brain-probe") != "1":
+                # An activation probe authenticates like the Brain but leaves its online state alone (U30). So does
+                # reading the instructions: a session that only reads them has not taken over the Brain's events.
+                if request.headers.get("x-ma-brain-probe") != "1" and request.url.path != BRAIN_INSTRUCTIONS_PATH:
                     if not sched.touch_brain(brain["brain_id"]):
                         raise HTTPException(status_code=401, detail="Brain token has been revoked")
                     app.state.brain_last_seen_at = datetime.now(timezone.utc)

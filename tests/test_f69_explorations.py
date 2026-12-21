@@ -280,6 +280,8 @@ class ExplorationTests(InvariantTestCase):
             "SELECT event_json FROM events WHERE event_type = 'run.completed' AND run_id = ?", (self.run_id,),
         )["event_json"])
         self.assertEqual(completed["payload"]["closing_check_skipped"], "no_merged_commits")
+        (card,) = self.sched._feed_cards([{**completed, "seq": 1}], can_start=False)
+        self.assertTrue(card["check_skipped"])  # B131 ②: the conversation says so too
 
     # --- conflict redo ------------------------------------------------------------------------------------------
 

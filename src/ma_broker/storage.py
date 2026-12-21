@@ -36,6 +36,7 @@ CREATE TABLE IF NOT EXISTS brains (
     project_ids_json TEXT NOT NULL,
     allow_self_edit INTEGER NOT NULL DEFAULT 0,
     allow_self_approve INTEGER NOT NULL DEFAULT 0,
+    allow_effort_choice INTEGER NOT NULL DEFAULT 0,
     created_at TEXT,
     revoked_at TEXT,
     last_seen_at REAL,
@@ -63,7 +64,10 @@ CREATE TABLE IF NOT EXISTS brains (
     stall_woken_at REAL,
     quota_detail TEXT,
     quota_resume_at REAL,
-    turn_conversation_id TEXT
+    turn_conversation_id TEXT,
+    instructions_hash TEXT,
+    turn_instructions_hash TEXT,
+    context_tokens INTEGER
 );
 
 CREATE TABLE IF NOT EXISTS brain_messages (
@@ -202,6 +206,7 @@ CREATE TABLE IF NOT EXISTS tasks (
     base_commit TEXT,
     current_lease_id TEXT,
     retry_context_json TEXT,
+    restart_attempt INTEGER,
     dag_approval_required INTEGER NOT NULL DEFAULT 0,
     needs_operator INTEGER NOT NULL DEFAULT 0,
     escalation_reasons_json TEXT NOT NULL DEFAULT '[]',
@@ -231,6 +236,7 @@ CREATE TABLE IF NOT EXISTS attempts (
     report_json TEXT,
     started_at TEXT NOT NULL,
     finished_at TEXT,
+    model_choice_json TEXT,
     FOREIGN KEY(task_id) REFERENCES tasks(task_id) ON DELETE CASCADE
 );
 
@@ -495,6 +501,23 @@ CREATE INDEX IF NOT EXISTS idx_timer_rule_fires_rule ON timer_rule_fires (rule_i
 -- Env lock: one row per `exec_on_env` call that holds (HELD) or waits for (WAITING) an Env, in a reader-writer
 -- lock per Env (shared or exclusive). `seq` orders the queue. Every row is leased (`expires_at`, refreshed by the
 -- caller's polls and heartbeats) and belongs to an ACTIVE task lease; expired rows are reclaimed.
+-- F76: what should outlast a session. `service`: the operator's preferences, for every project (no project_id; only
+-- the operator writes them). `project`: the rules and lessons of one project, by the operator or one of its Brains
+-- (`author`: 'operator' or a brain_id). `suggestion`: a Brain thinks its note holds everywhere ('pending'); the
+-- operator moves it up or keeps it in the project ('declined').
+CREATE TABLE IF NOT EXISTS memory_notes (
+    note_id TEXT PRIMARY KEY,
+    scope TEXT NOT NULL CHECK (scope IN ('service', 'project')),
+    project_id TEXT,
+    text TEXT NOT NULL,
+    author TEXT NOT NULL,
+    source_conversation_id TEXT,
+    suggestion TEXT CHECK (suggestion IN ('pending', 'declined')),
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_memory_notes_layer ON memory_notes(scope, project_id);
+
 CREATE TABLE IF NOT EXISTS env_locks (
     seq INTEGER PRIMARY KEY AUTOINCREMENT,
     hold_id TEXT NOT NULL UNIQUE,
@@ -511,6 +534,28 @@ CREATE TABLE IF NOT EXISTS env_locks (
 );
 
 CREATE INDEX IF NOT EXISTS idx_env_locks_env ON env_locks (env_id, seq);
+
+-- F72: what each managed Brain turn used, as its CLI reported it. `run_id`: the run the turn worked on, if one.
+CREATE TABLE IF NOT EXISTS brain_turn_usage (
+    diag_id TEXT PRIMARY KEY,
+    brain_id TEXT NOT NULL,
+    run_id TEXT,
+    conversation_id TEXT,
+    usage_json TEXT NOT NULL,
+    context_tokens INTEGER,
+    finished_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_brain_turn_usage_run ON brain_turn_usage (run_id);
+
+-- A Brain's instructions (its duties and the canvas topology), compiled by Studio at every canvas publish and keyed
+-- by its Agent. The Broker hands them to the Brain's sessions; nothing writes them into a working directory.
+CREATE TABLE IF NOT EXISTS brain_instructions (
+    agent_id TEXT PRIMARY KEY,
+    markdown TEXT NOT NULL,
+    prompt_hash TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
 """
 
 
@@ -536,6 +581,9 @@ class BrokerStorage:
                     conn.execute("ALTER TABLE tasks ADD COLUMN not_before REAL")
                 if "retry_context_json" not in columns:
                     conn.execute("ALTER TABLE tasks ADD COLUMN retry_context_json TEXT")
+                if "restart_attempt" not in columns:
+                    # B163: attempts below this number were given up; a later attempt never continues their branches.
+                    conn.execute("ALTER TABLE tasks ADD COLUMN restart_attempt INTEGER")
                 if "dispatcher" not in columns:
                     conn.execute("ALTER TABLE tasks ADD COLUMN dispatcher TEXT")
                 # Keep the approval requirement if an unapproved task is cancelled or dropped.
@@ -578,6 +626,8 @@ class BrokerStorage:
                     ("stall_woken_at", "REAL"),
                     ("quota_detail", "TEXT"),
                     ("quota_resume_at", "REAL"),
+                    # Managed turns in a row that ended on a used-up provider limit (bounded, invariant 7).
+                    ("turn_quota_waits", "INTEGER NOT NULL DEFAULT 0"),
                     # F54: the conversation the running managed turn handles (none: the Brain's other events).
                     ("turn_conversation_id", "TEXT"),
                     # F55: the running managed turn's latest steps, reported by its Worker while it runs.
@@ -624,6 +674,9 @@ class BrokerStorage:
                 # F49: the timer rule that opened a conversation (NULL: the operator opened it).
                 if "rule_id" not in conversation_columns:
                     conn.execute("ALTER TABLE conversations ADD COLUMN rule_id TEXT")
+                # F72: how large the context of the conversation's CLI session was at its last request.
+                if "context_tokens" not in conversation_columns:
+                    conn.execute("ALTER TABLE conversations ADD COLUMN context_tokens INTEGER")
                 # Archived rows are hidden from default listings and kept otherwise (F8).
                 for table in ("projects", "runs", "tasks"):
                     if "archived_at" not in {row["name"] for row in conn.execute(f"PRAGMA table_info({table})")}:
@@ -677,6 +730,28 @@ class BrokerStorage:
                 executor_columns = {row["name"] for row in conn.execute("PRAGMA table_info(node_executor_configs)")}
                 if "account_label" not in executor_columns:
                     conn.execute("ALTER TABLE node_executor_configs ADD COLUMN account_label TEXT")
+                # F72: whether a Brain may lower a task's effort, and what an attempt was given.
+                brain_columns = {row["name"] for row in conn.execute("PRAGMA table_info(brains)")}
+                if "allow_effort_choice" not in brain_columns:
+                    conn.execute("ALTER TABLE brains ADD COLUMN allow_effort_choice INTEGER NOT NULL DEFAULT 0")
+                    # An unreleased build stored `difficulty` in specs; a retry would now refuse such a spec.
+                    conn.execute(
+                        "UPDATE tasks SET spec_json = json_remove(spec_json, '$.difficulty')"
+                        " WHERE json_extract(spec_json, '$.difficulty') IS NOT NULL"
+                    )
+                # The instructions version a session has read: the Brain's own session and each conversation's are
+                # separate slots. `turn_instructions_hash`: what the turn in flight was given.
+                for column in ("instructions_hash", "turn_instructions_hash"):
+                    if column not in brain_columns:
+                        conn.execute(f"ALTER TABLE brains ADD COLUMN {column} TEXT")
+                if "instructions_hash" not in conversation_columns:
+                    conn.execute("ALTER TABLE conversations ADD COLUMN instructions_hash TEXT")
+                # How large the Brain's own session was at its last turn (a conversation's is on its row).
+                if "context_tokens" not in brain_columns:
+                    conn.execute("ALTER TABLE brains ADD COLUMN context_tokens INTEGER")
+                attempt_columns = {row["name"] for row in conn.execute("PRAGMA table_info(attempts)")}
+                if "model_choice_json" not in attempt_columns:
+                    conn.execute("ALTER TABLE attempts ADD COLUMN model_choice_json TEXT")
                 conn.execute(
                     "INSERT OR IGNORE INTO node_admin (node_id, executors_managed) "
                     "SELECT DISTINCT node_id, 1 FROM node_executor_configs"

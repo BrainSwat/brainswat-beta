@@ -7,11 +7,15 @@
 > 4. **Observer / 未来 Web UI ↔ Broker（预留只读看板 REST & SSE 协议）**
 
 
-> **与当前实现的对照（2026-12-06 按代码核对）**：本文是最初的目标设计，大部分已实现。下列各点以代码为准：
+> **与当前实现的对照（2026-12-21 按代码核对）**：本文是最初的目标设计，大部分已实现。下列各点以代码为准：
 > - Worker 连接（§4）：Worker 每 3 秒经 HTTP(S) 调用 `/claim` 拉取任务；`/api/v1/worker/stream` 是 SSE（GET），目前 Worker 不使用；没有 WebSocket。
-> - MCP 工具（§2）另有 `retry_task`（从头重做）与 `reply_to_operator`（回复 Studio「Brain 对话」；F54 起可带 `propose_run` 在对话里提议开工，见 docs/14 §5）。任务字段名以 [09](09-concepts.md) 为准：`target_agent`（旧名 `target_worker` 已移除）。
-> - Studio 与操作员使用 `/api/live/*`（`ma serve` 提供，鉴权见 README「网络模式与鉴权」）；§5 的只读看板接口已实现，另有节点、配对与诊断接口。
+> - MCP 工具（§2）另有 `retry_task`（重试：默认接着上一轮的代码改，`from_base` 才是从任务的起始提交重做）与 `reply_to_operator`（回复 Studio「Brain 对话」；F54 起可带 `propose_run` 在对话里提议开工，见 docs/14 §5）。任务字段名以 [09](09-concepts.md) 为准：`target_agent`（旧名 `target_worker` 已移除）。
+> - Studio 与操作员使用 `/api/live/*`（`bswat serve` 提供，本机模式只接受回环地址，其他网络模式每个请求都要操作员令牌）；§5 的只读看板接口已实现，另有节点、配对与诊断接口。
 > - Mode B（Event Driver）已实现但默认关闭；无人值守改由 Worker 托管的后台常驻 Brain 承担，见 docs/12。
+> - MCP 工具（§2）到 2026-12-21 另有：`get_capacity`（各执行者的额度窗口与能否领任务）、`finish_run`、`remember_note` / `forget_note`（项目笔记，见 [06](06-context-and-memory-protocol.md) 的对照说明）、`get_brain_instructions`（交互式会话取自己的说明）。任务可以带 `explore: true` 与 `base_from_task`（探索任务）。工具的返回默认是精简视图。
+> - 只有需要 Brain 做决定的事件才会唤醒它，其余事件在 Broker 里过滤掉；等待本身不消耗 Brain 的调用。
+> - 报告（§3）：只读类任务可以另交一份完整报告 `details`（最多 2 万字符），只在取任务报告和打开任务详情时返回。这是「控制面只传摘要」的唯一例外，有上限。
+> - 操作员一侧另有本文没有的接口组：对话、定时规则、记忆、文件预览、项目来源与 GitHub 登录、集成、节点升级，都在 `/api/live/*` 下，同一套鉴权。定时规则和偏好只有操作员能写，没有对应的 Brain 工具。
 ---
 
 ## 1. 双模控制面运作机制
@@ -73,7 +77,7 @@ MCP Server 运行于远端 PC（仅绑定 `127.0.0.1` 或由 Claude Code CLI 以
 | `await_events` | `project_id`, `after_event_seq`, `timeout_sec`（默认 120，上限 300）, `event_types?`（默认仅可决策事件；`["*"]` 为全部）, `verbose?` | 精简 `events[]`（提交/失败事件附带 `digest`）、`last_event_seq`（已扫描到的最大序号，含被过滤事件）、`timed_out` | 仅供 Mode A 常驻会话低开销等待回调；过滤在 Broker 端等待期间完成，记账事件（created/leased/progress）不会结束等待；超时返回空列表，不报错 |
 | `get_task_report` | `project_id`, `task_id`, `attempt_no?` | 符合 [task-report.schema.json](../src/ma_core/schemas/task-report.schema.json) 的结构化报告（含客观测试退出码、变更文件表、Commit SHA、日志尾部与 Artifact 索引） | Claude 审查执行器交付结果的标准入口 |
 | `accept_and_merge_task` | `project_id`, `task_id`, `attempt_no`, `review_summary`, `merge_strategy`（`squash` / `merge-no-ff`）, `trigger_post_merge_verify?` | `merged: bool`, `integration_commit`, `conflict_files?` | 由 Broker 执行受控 Git 合并至 `agent/integration`；若无冲突则推进状态为 `ACCEPTED` 并解锁下游 DAG；若冲突则返回冲突文件清单并置为 `MERGE_CONFLICT` |
-| `reject_and_requeue_task` | `project_id`, `task_id`, `review_feedback`, `next_target_agent?`, `updated_verification?` | `new_attempt_no`, `status`（`QUEUED` 或 `FAILED_EXHAUSTED`） | 审查未通过时打回重试，支持 Claude **动态改派给另一执行器**（例如 Codex 失败后改派 AGY，或反之） |
+| `reject_and_requeue_task` | `project_id`, `task_id`, `review_feedback`, `next_target_agent?`, `fresh?` | `new_attempt_no`, `status`（`QUEUED` 或 `FAILED_EXHAUSTED`）, `start`（重排时：下一轮从哪里开始） | 审查未通过时打回重试，支持 Claude **动态改派给另一执行器**（例如 Codex 失败后改派 AGY，或反之） |
 | `write_milestone_report` | `project_id`, `run_id`, `title`, `summary_md`, `notify_webhook?` | `report_path`, `notified: bool` | 将阶段战报写入 `.collab/reports/` 并按需触发 Webhook 通知 |
 | `trip_circuit_breaker` | `project_id`, `run_id`, `reason`, `severity` | `circuit_state: OPEN` | 当 Claude 主动判断需求有歧义、环境损坏或持续死循环时，主动触发安全熔断暂停并通知用户 |
 

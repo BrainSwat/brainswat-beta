@@ -267,6 +267,8 @@ function renderCoordinationRulesForm(slot, projectId, previousForm) {
   const data = projectMergeChecks(projectId);
   const policy = data?.scope_overlap_policy === "reject" ? "reject" : "queue";
   const pathsText = (data?.cross_review?.paths || []).join("\n");
+  const guardrails = (appState.live.projects || []).find((p) => p.project_id === projectId)?.config?.guardrails || {};
+  const runHours = (guardrails.max_run_duration_sec || 28800) / 3600;
   slot.innerHTML = `
     <form id="coordination-rules-form" class="info-card" data-project-id="${esc(projectId)}">
       <div class="form-label">${esc(t("inspCard.coordTitle"))}</div>
@@ -282,6 +284,10 @@ function renderCoordinationRulesForm(slot, projectId, previousForm) {
           <textarea class="textarea" name="cross_review_paths" rows="3" placeholder="src/ma_broker/**">${esc(pathsText)}</textarea>
         </label>
         <div class="muted text-xs" style="margin:-2px 0 6px">${esc(t("inspCard.coordCrossReviewHint"))}</div>
+        <label>${esc(t("inspCard.runHoursLabel"))}
+          <input class="input" type="number" name="max_run_hours" min="0.5" max="48" step="0.5" value="${esc(runHours)}" />
+        </label>
+        <div class="muted text-xs" style="margin:-2px 0 6px">${esc(t("inspCard.runHoursHint"))}</div>
         <button type="submit" class="btn btn-primary btn-xs">${esc(t("inspCard.saveCoord"))}</button>
       </fieldset>
       <div class="text-xs post-merge-error coordination-error" role="alert"></div>
@@ -311,6 +317,13 @@ function renderCoordinationRulesForm(slot, projectId, previousForm) {
         method: "PUT",
         body: JSON.stringify({ paths }),
       });
+      const hours = Number(form.elements.namedItem("max_run_hours")?.value);
+      if (hours && hours !== runHours) {
+        await apiFetch(`/api/live/projects/${encodeURIComponent(projectId)}/run-duration-limit`, {
+          method: "PUT",
+          body: JSON.stringify({ seconds: Math.round(hours * 3600) }),
+        });
+      }
       showToast(t("inspCard.coordSaved"), "success");
       await refreshLiveSnapshot({ silent: true });
       delete form.dataset.dirty;
@@ -472,6 +485,7 @@ function renderProjectInspector(titleEl, bodyEl, entity, placed, canvas) {
   const previousLandVerifyForm = bodyEl.querySelector("#land-verification-form");
   const previousPrepareForm = bodyEl.querySelector("#prepare-commands-form");
   const previousTimerRules = bodyEl.querySelector("#timer-rules");
+  const previousMemory = bodyEl.querySelector("#memory-block");
   const liveProject = (appState.live.projects || []).find((p) => p.project_id === entity.project_id);
   const branch = String(liveProject?.config?.git?.protected_branches?.[0] || "main").replace(/^refs\/heads\//, "");
   const canIntegrationOps = Boolean(appState.live.connected && liveProject);
@@ -541,6 +555,10 @@ function renderProjectInspector(titleEl, bodyEl, entity, placed, canvas) {
         <button type="button" class="inspector-row" id="btn-row-timer">
           <span class="inspector-row-label">${esc(t("inspCard.row.timer"))}</span>
           <span class="inspector-row-value" id="project-timer-row">${typeof timerRowText === "function" ? esc(timerRowText(entity.project_id)) : ""}</span>
+        </button>
+        <button type="button" class="inspector-row" id="btn-row-memory">
+          <span class="inspector-row-label">${esc(t("inspCard.row.memory"))}</span>
+          <span class="inspector-row-value" id="project-memory-row">${typeof memoryRowText === "function" ? esc(memoryRowText(entity.project_id)) : ""}</span>
         </button>` : ""}
         <div class="inspector-row is-field" title="${esc(t("inspCard.taskLanguageHint"))}">
           <label class="inspector-row-label" for="inp-dir-task-lang">${esc(t("inspCard.taskLanguageLabel"))}</label>
@@ -571,7 +589,7 @@ function renderProjectInspector(titleEl, bodyEl, entity, placed, canvas) {
         </div>` : ""}
         ${upstream ? upstreamTokenHtml(entity.project_id, canIntegrationOps) : ""}
         ${upstream ? upstreamPushHtml(entity.project_id, canIntegrationOps && Boolean(liveProject.integration_commit)) : ""}
-        ${liveProject ? '<div id="timer-rules-settings"></div>' : ""}
+        ${liveProject ? '<div id="timer-rules-settings"></div><div id="memory-settings"></div>' : ""}
       </div>
     </details>
 
@@ -589,7 +607,7 @@ function renderProjectInspector(titleEl, bodyEl, entity, placed, canvas) {
         <div class="form-group">
           <label class="form-label" for="inp-dir-path">${esc(t("inspCard.sourceDirLabel"))}</label>
           <div style="display:flex;gap:6px;align-items:center">
-            <input id="inp-dir-path" class="input" value="${esc(entity.path)}" style="flex:1" />
+            <input id="inp-dir-path" class="input" value="${esc(nodeSource ? nodeSource.path : entity.path)}" style="flex:1"${nodeSource ? ` readonly title="${esc(t("inspCard.nodeSourceNote", { node: nodeSource.node_id, path: nodeSource.path }))}"` : ""} />
             ${!nodeSource
               ? `<button id="btn-open-dir-explorer" type="button" class="btn btn-primary btn-xs" style="flex-shrink:0" title="${esc(t("inspCard.openDirTitle"))}">${esc(t("inspCard.openDirBtn"))}</button>`
               : ""}
@@ -672,8 +690,17 @@ function renderProjectInspector(titleEl, bodyEl, entity, placed, canvas) {
   if (typeof renderTimerRules === "function") {
     renderTimerRules(document.getElementById("timer-rules-settings"), entity.project_id || "", previousTimerRules);
   }
+  // F76: memory, with the project's other settings: the preferences are the same in every project's block.
+  if (typeof renderMemory === "function") {
+    renderMemory(document.getElementById("memory-settings"), entity.project_id || "", previousMemory);
+  }
   bindPromptSummary(entity);
   document.getElementById("btn-row-verify")?.addEventListener("click", () => focusQuickVerifyInput());
+  document.getElementById("btn-row-memory")?.addEventListener("click", () => {
+    const settings = document.getElementById("project-settings");
+    if (settings) settings.open = true;
+    document.getElementById("memory-settings")?.scrollIntoView?.({ behavior: "smooth", block: "start" });
+  });
   document.getElementById("btn-row-timer")?.addEventListener("click", () => {
     const settings = document.getElementById("project-settings");
     if (settings) settings.open = true;
@@ -893,7 +920,8 @@ function renderProjectInspector(titleEl, bodyEl, entity, placed, canvas) {
     }
   });
   bindTextInput("inp-dir-name", (v) => (entity.name = v), { redraw: true });
-  bindTextInput("inp-dir-path", (v) => (entity.path = v), { redraw: true });
+  // A project imported from a node keeps its source there: the field only shows it (B131 ③).
+  if (!nodeSource) bindTextInput("inp-dir-path", (v) => (entity.path = v), { redraw: true });
   bindTextInput("inp-dir-branch", (v) => (entity.integration_branch = v));
   bindTextInput("inp-dir-hint", (v) => (entity.summary_hint = v), { redraw: true });
   document.getElementById("btn-open-dir-explorer")?.addEventListener("click", async () => {

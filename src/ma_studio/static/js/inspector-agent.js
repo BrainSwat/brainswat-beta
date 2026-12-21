@@ -41,7 +41,8 @@ function _renderAgentQuotaBarHtml(agentId) {
   const nextReset = (windows || []).filter((w) => w.resets_at && Date.parse(w.resets_at) > nowMs).sort((a, b) => Date.parse(a.resets_at) - Date.parse(b.resets_at))[0];
   const resetHint = nextReset && typeof formatRelativeFuture === "function" ? t("inspAgent.resetHint", { rel: formatRelativeFuture(nextReset.resets_at, nowMs) }) : "";
   const barHtml = minPercent !== null ? `<div class="inspector-quota-bar" role="progressbar" aria-valuenow="${Math.round(minPercent)}" aria-valuemin="0" aria-valuemax="100"><div class="inspector-quota-fill ${esc(colorClass)}" style="width:${Math.max(0, Math.min(100, Math.round(minPercent)))}%"></div></div>` : "";
-  return `<div id="agent-quota-summary" class="inspector-quota-box"><div class="inspector-quota-head"><span>${esc(t("inspAgent.quotaRemaining"))}</span><strong>${esc(labelText)}</strong></div>${barHtml}${resetHint ? `<div class="muted text-xs">${esc(resetHint)}</div>` : ""}</div>`;
+  const hints = [resetHint, sharedAccountNote(executor)].filter(Boolean);
+  return `<div id="agent-quota-summary" class="inspector-quota-box"><div class="inspector-quota-head"><span>${esc(t("inspAgent.quotaRemaining"))}</span><strong>${esc(labelText)}</strong></div>${barHtml}${hints.map((hint) => `<div class="muted text-xs">${esc(hint)}</div>`).join("")}</div>`;
 }
 
 async function revokeLiveBrain(brainId, agent) {
@@ -295,7 +296,7 @@ function renderAgentInspector(titleEl, bodyEl, agent, placed, canvas) {
     <div class="form-group">
       <label class="form-label">${esc(t("inspAgent.deliveryLabel"))}</label>
       <div class="muted text-xs" style="line-height:1.6">${esc(topologyDeliveryText(agent))}</div>
-      ${roleInfo.isBrain ? `<div class="action-row" style="margin-top:6px"><button id="btn-sync-single" type="button" class="btn btn-secondary btn-xs">${esc(t("inspAgent.viewDiffAndSync"))}</button></div>` : ""}
+      ${roleInfo.isBrain ? `<div class="action-row" style="margin-top:6px"><button id="btn-sync-single" type="button" class="btn btn-secondary btn-xs">${esc(t("inspAgent.previewInstructions"))}</button></div>` : ""}
     </div>
 
     <div class="form-group">

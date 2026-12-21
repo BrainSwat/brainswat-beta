@@ -148,6 +148,20 @@ function syncDispatchExploreField() {
   if (!applies && _dmEl("dm-explore")) _dmEl("dm-explore").checked = false;
 }
 
+/** F72: less effort for this task alone; only the levels below the chosen Agent's own, so none without one. */
+function syncDispatchEffortField() {
+  const worker = getDispatchAgentEntries().find((e) => e.agentId === _dispatchState.selectedAgentId)?.worker;
+  const own = worker?.reasoning_effort || "";
+  const lower = own ? EFFORT_OPTIONS.slice(1, Math.max(1, EFFORT_OPTIONS.findIndex((o) => o.value === own))) : [];
+  const sel = _dmEl("dm-effort");
+  _dmEl("dm-effort-wrap")?.classList.toggle("hidden", !lower.length);
+  if (!sel) return;
+  const current = lower.some((o) => o.value === sel.value) ? sel.value : "";
+  sel.innerHTML = `<option value="">${esc(t("taskEffort.asCard", { effort: own }))}</option>` +
+    lower.map((o) => `<option value="${o.value}">${esc(o.label)}</option>`).join("");
+  sel.value = current;
+}
+
 function renderDispatchBaseFromTask() {
   const base = _dispatchState.baseFromTask;
   const el = _dmEl("dm-base-from");
@@ -223,10 +237,12 @@ function renderDispatchAgentList() {
         radio.addEventListener("change", () => {
           _dispatchState.selectedAgentId = radio.value;
           listEl.querySelectorAll(".dm-agent-item").forEach((item) => item.classList.toggle("is-selected", item.dataset.agentOption === _dispatchState.selectedAgentId));
+          syncDispatchEffortField();
           updateDispatchSubmitState();
         });
       });
     }
+    syncDispatchEffortField();
   }
   agentPanel?.classList.toggle("hidden", _dispatchState.assigneeType !== "agent");
 }
@@ -411,6 +427,7 @@ function openDispatchModal({ run = null, preselectedAgentId = null, mode = "disp
   if (_dmEl("dm-sandbox")) _dmEl("dm-sandbox").value = "workspace-write";
   for (const id of ["dm-review-task", "dm-review-head", "dm-scope-paths"]) if (_dmEl(id)) _dmEl(id).value = "";
   if (_dmEl("dm-explore")) _dmEl("dm-explore").checked = false;
+  if (_dmEl("dm-effort")) _dmEl("dm-effort").value = "";
   if (baseFromTask?.scopePaths?.length && _dmEl("dm-scope-paths")) _dmEl("dm-scope-paths").value = baseFromTask.scopePaths.join(", ");
   renderDispatchBaseFromTask();
   syncDispatchReviewFields();
@@ -597,6 +614,7 @@ async function submitDispatchModal() {
   if (reviewOf) taskPayload.review_of = reviewOf;
   if (_dmEl("dm-explore")?.checked && DISPATCH_EXPLORE_TYPES.includes(taskType) && sandboxMode !== "read-only") taskPayload.explore = true;
   if (_dispatchState.baseFromTask) taskPayload.base_from_task = _dispatchState.baseFromTask.id;
+  if (_dmEl("dm-effort")?.value) taskPayload.reasoning_effort = _dmEl("dm-effort").value;
   if (timeoutSec !== null) taskPayload.execution_limits = { timeout_sec: timeoutSec };
   if (allowEmptyVerification) taskPayload.allow_empty_verification = true;
 

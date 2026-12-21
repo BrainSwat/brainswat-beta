@@ -353,6 +353,9 @@ class ExecutionInvocation:
     # F59: the project's prepared environment (cache variables, and its python once it exists), as the Harness uses.
     project_env: dict[str, str] = field(default_factory=dict)
     project_python: str = ""
+    # F72: this task's own effort, when the Broker sent one. It travels with the invocation, since one
+    # adapter runs several tasks at once; empty means the adapter's own (`effort_for`).
+    reasoning_effort: str = ""
 
 
 def fresh_followup_prompt(invocation: "ExecutionInvocation", feedback: str) -> str:
@@ -526,6 +529,11 @@ class ExecutorAdapter(ABC):
         self.agent_id = agent_id
         self.max_concurrency = max_concurrency
         self.current_load = 0
+        self.model_hint = ""
+        self.reasoning_effort = ""
+
+    def effort_for(self, invocation: ExecutionInvocation) -> str:
+        return invocation.reasoning_effort or self.reasoning_effort
 
     def _launch_env(self, invocation: ExecutionInvocation | None = None) -> dict[str, str]:
         env = prepend_worker_python({**os.environ, "MA_AGENT_ID": self.agent_id})

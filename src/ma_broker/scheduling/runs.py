@@ -12,6 +12,7 @@ from typing import Any
 from ma_core.config import utc_now_iso
 from ma_core.messages import tr
 
+from ma_broker.scheduling.brain_stall import epoch_iso
 from ma_broker.scheduling.brains import BrainOwnershipError
 from ma_broker.scheduling.common import (
     TERMINAL_TASK_STATUSES, PolicyViolationError, StateConflictError, decode_task_escalation,
@@ -23,6 +24,7 @@ from ma_broker.scheduling.explore import check_explore_spec_in_tx
 from ma_broker.scheduling.task_scope import (
     check_brain_guardrails_in_tx, cross_run_conflicts, dispatch_scope_overlaps,
 )
+from ma_broker.scheduling.task_effort import EFFORT_GUIDANCE
 from ma_broker.scheduling.verification import validate_task_spec, validate_task_verification
 
 
@@ -444,8 +446,11 @@ class RunsMixin:
             self.storage.loads(run["verification_json"] if run else None, None)
             or proj["config"].get("default_verification_commands") or []
         )
+        effort_choice = brain_id is None or self.get_brain_config(brain_id)["allow_effort_choice"]  # F72
         for raw_spec in tasks:
             fill_default_verification(raw_spec, defaults)
+            if not effort_choice:
+                raw_spec.pop("reasoning_effort", None)
             validate_task_spec(raw_spec)
             if raw_spec["project_id"] != project_id or raw_spec["run_id"] != run_id:
                 raise ValueError(f"Task '{raw_spec['task_id']}' project_id/run_id mismatch")
@@ -674,7 +679,8 @@ class RunsMixin:
             tasks = self.storage.query_all(
                 "SELECT task_id, title, task_type, target_agent, status, attempt_no, max_retries, updated_at,"
                 " not_before, needs_operator, escalation_reasons_json,"
-                " json_extract(spec_json, '$.explore') AS explore, json_extract(spec_json, '$.base_from_task') AS base_from_task"
+                " json_extract(spec_json, '$.explore') AS explore, json_extract(spec_json, '$.base_from_task') AS base_from_task,"
+                " json_extract(spec_json, '$.reasoning_effort') AS reasoning_effort"
                 " FROM tasks WHERE run_id = ?" + ("" if include_archived else " AND archived_at IS NULL") + " ORDER BY created_at ASC",
                 (run["run_id"],),
             )
@@ -683,7 +689,7 @@ class RunsMixin:
             for task in tasks:
                 task.pop("not_before", None)
                 decode_task_escalation(task)
-                for key in ("explore", "base_from_task"):  # F69: only present when set
+                for key in ("explore", "base_from_task", "reasoning_effort"):  # only present when set
                     if not task[key]:
                         task.pop(key)
                 if "explore" in task:
@@ -741,6 +747,21 @@ class RunsMixin:
             snapshot["dispatch_targets"] = self._brain_dispatch_targets(
                 policy, brain_id, self._brain_agent_id(brain_id), brain_config["allow_self_edit"],
             )
+            memory = self.memory_for_brain(project_id)  # F76
+            if memory:
+                snapshot["memory"] = memory
+            # B158: who could take work now, so a turn looks at the whole run and not only at its events.
+            snapshot["agents_now"] = self.dispatch_target_states(snapshot["dispatch_targets"])
+            if policy.get("envs"):
+                # A lock exists only while a command runs: an Env not listed has no command of a task running on it
+                # now, which is all the Broker knows about that machine.
+                snapshot["env_running"] = {
+                    env_id: {"tasks": sorted({holder["task_id"] for holder in lock["holders"]}),
+                             **({"waiting": len(lock["waiting"])} if lock["waiting"] else {})}
+                    for env_id, lock in self.env_lock_view().items() if env_id in policy["envs"]
+                }
+            if brain_config.pop("allow_effort_choice"):  # F72: while it is off, the Brain is not told about it
+                snapshot["effort_choice"] = EFFORT_GUIDANCE
             snapshot.update(brain_config)
         return snapshot
 
@@ -838,6 +859,8 @@ class RunsMixin:
             if spec.get("explore"):  # F69: tried on its own branch, never merged
                 task["explore"] = True
                 task["branch_deleted"] = (task["task_id"], task["worktree_branch"]) in deleted_branches
+            if spec.get("reasoning_effort"):  # F72
+                task["reasoning_effort"] = spec["reasoning_effort"]
             if spec.get("base_from_task"):
                 task["base_from_task"] = spec["base_from_task"]
             task["stage"] = lease.get("stage") if lease else None
@@ -852,17 +875,27 @@ class RunsMixin:
             }
             tasks_by_run.setdefault(task["run_id"], []).append(task)
 
+        brain_usage_by_run: dict[str, dict[str, Any]] = {}
+        for row in self.storage.query_all(
+            "SELECT u.run_id, u.usage_json FROM brain_turn_usage u JOIN runs r ON r.run_id = u.run_id WHERE r.project_id = ?",
+            (project_id,),
+        ):
+            add_usage(brain_usage_by_run.setdefault(row["run_id"], {}), self.storage.loads(row["usage_json"]))
+
         runs_out = []
         closing_by_run = self.latest_run_checks([run["run_id"] for run in runs])
         for run in runs:
             run_dict = _run_view(run)
             if run["run_id"] in closing_by_run:
                 run_dict["closing_check"] = closing_by_run[run["run_id"]]
+            if run["status"] in ("ACTIVE", "PLANNING"):  # the only states the duration limit applies to
+                run_dict["deadline_at"] = epoch_iso(self.run_deadline(run, proj["config"]))
             run_dict["tasks"] = tasks_by_run.get(run["run_id"], [])
             run_usage: dict[str, Any] = {}
             for task in run_dict["tasks"]:
                 add_usage(run_usage, task["usage"])
             run_dict["usage"] = run_usage
+            run_dict["brain_usage"] = brain_usage_by_run.get(run["run_id"], {})
             runs_out.append(run_dict)
 
         recent_rows = self.storage.query_all(

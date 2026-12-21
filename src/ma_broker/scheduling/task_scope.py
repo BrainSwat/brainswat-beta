@@ -176,3 +176,17 @@ def earlier_scope_overlap(
         if patterns:
             return {"other_task_id": other["task_id"], "other_run_id": other["run_id"], "patterns": patterns}
     return None
+
+
+def review_blocks_queued_in_tx(conn: Connection, task_ids: list[str]) -> bool:
+    """Whether a queued task of the same project can start only once one of these submitted tasks is merged."""
+    marks = ", ".join("?" for _ in task_ids)
+    submitted = [json.loads(row["paths"] or "[]") for row in conn.execute(
+        f"SELECT json_extract(spec_json, '$.scope.paths') AS paths FROM tasks WHERE task_id IN ({marks})"
+        " AND COALESCE(json_extract(spec_json, '$.sandbox_mode'), '') != 'read-only'"
+        " AND COALESCE(json_extract(spec_json, '$.explore'), 0) = 0", task_ids)]
+    queued = [json.loads(row["paths"] or "[]") for row in conn.execute(
+        "SELECT json_extract(spec_json, '$.scope.paths') AS paths FROM tasks WHERE status = 'QUEUED'"
+        " AND COALESCE(json_extract(spec_json, '$.explore'), 0) = 0"
+        f" AND project_id IN (SELECT project_id FROM tasks WHERE task_id IN ({marks}))", task_ids)]
+    return any(overlapping_patterns(wanted, held) for wanted in queued for held in submitted if wanted and held)

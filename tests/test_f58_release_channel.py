@@ -304,7 +304,15 @@ async def test_nodes_view_tracks_the_latest_upgrade_until_the_worker_reports(bro
         "requested_at": node["latest_upgrade"]["requested_at"], "finished_at": None, "detail": "",
     }
 
+    # Work on the node comes first, and Studio says so (B131).
     register(sched)
+    with sched.storage.transaction() as conn:
+        conn.execute("PRAGMA defer_foreign_keys = ON")
+        conn.execute("INSERT INTO leases (lease_id, task_id, attempt_no, agent_id, node_id, status, expires_at, last_heartbeat_at)"
+                     " VALUES ('lease-1', 't-1', 1, 'agent-1', ?, 'ACTIVE', 9e12, 9e12)", (NODE,))
+        assert sched.latest_worker_upgrade(NODE, node_status="ONLINE")["waiting_idle"] is True
+        conn.execute("DELETE FROM leases WHERE lease_id = 'lease-1'")
+
     result_path = f"/api/v1/worker/diagnostics/{diag_id}/result"
     body = json.dumps({"status": status, "summary": "Summary", "detail": "Rolled\n back  to the old version"}).encode()
     assert (await client.post(result_path, content=body, headers=signed(creds, "POST", result_path, body))).is_success

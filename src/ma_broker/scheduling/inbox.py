@@ -39,11 +39,13 @@ INBOX_KIND_EVENTS: dict[str, tuple[str, ...]] = {
     "brain_stalled": (),  # B65: the Brain itself stopped waiting for events; only the operator can wake it
     "timer_rule_disabled": (),  # F49: a timer rule stopped at its failure limit; only the operator switches it on
     "timer_rule_blocked": (),  # F49: a timer rule's fire opened no run (sync conflict, no Brain, an error)
+    "memory_suggestion": (),  # F76: a Brain thinks a project note holds everywhere; only the operator writes preferences
 }
 
 BRAIN_RUN_ESCALATED_KINDS = frozenset(
     {"awaiting_approval", "brain_message", "run_paused", "agent_quota", "node_offline", "task_stalled",
-     "brain_stalled", "executor_paused", "pr_failed", "timer_rule_disabled", "timer_rule_blocked"}
+     "brain_stalled", "executor_paused", "pr_failed", "timer_rule_disabled", "timer_rule_blocked",
+     "memory_suggestion"}
 )
 
 _MAX_ACTIONS = 2
@@ -129,6 +131,7 @@ class InboxMixin:
         items += self._inbox_brain_messages(project_id, runs)
         items += self._inbox_brain_stalled_items(project_id, runs, current)
         items += self.timer_rule_inbox_items(project_id)
+        items += self.memory_inbox_items(project_id)
 
         visible = []
         for item in items:
@@ -173,6 +176,12 @@ class InboxMixin:
             }
             pid_body = {"project_id": project_id}
             if status == "IN_REVIEW":
+                # B162: files outside the task's scope, named before the operator accepts.
+                digest = ((self._latest_task_event(tid, "task.submitted") or {}).get("payload") or {}).get("digest") or {}
+                if digest.get("attempt_no") == task["attempt_no"] and digest.get("scope_outside_files"):
+                    base["scope_outside"] = {
+                        "count": digest.get("scope_outside_count"), "files": list(digest["scope_outside_files"]),
+                    }
                 out.append({**base, "kind": "review", "actions": [
                     _action("accept", "POST", f"/api/live/tasks/{_q(tid)}/accept", body=pid_body),
                     _action("view_diff", "GET", f"/api/live/tasks/{_q(tid)}/diff", query=pid_body),

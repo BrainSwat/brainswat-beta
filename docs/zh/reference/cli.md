@@ -12,6 +12,9 @@
 | `bswat login` | 给出登录 Studio 的链接和令牌；自动找到用 `bswat service install` 装的服务，手动启动的服务端要加上它用的 `--data-dir` 和 `--port` |
 | `bswat diagnostics --data-dir <目录>` | 生成诊断包 |
 | `bswat-worker` | 在其他机器上启动 Worker；第一次用 Studio 给出的配对命令 |
+| `bswat-doctor check` | 检查这台机器的 Tailscale 设置是否符合分流要求（不用出口节点、不接管 DNS、不接受子网路由）；`gen-acl` 生成 Tailscale 的访问规则 |
+| `bswat-mcp` | Brain 用的 MCP 服务，由 Brain 的 CLI 启动；激活 Brain 时配置会自动写好，不用自己运行 |
+| `bswat-broker` | 只启动 Broker，不带 Studio 和内置 Worker；一般用 `bswat serve` |
 
 ## `bswat serve` 的常用参数
 
@@ -27,7 +30,7 @@
 
 ## 接入其他 ACP Agent
 
-ACP Agent 是类型为 `acp` 的执行者，配置的是它的启动命令。Worker 的 `PATH` 里有 `opencode` 时，Studio 的节点窗口会列出「OpenCode (ACP)」，点一下即可启用。其他 Agent 在同一窗口展开「添加其他 CLI（高级）」，填启动命令并勾选 ACP。保存下来的执行者条目是这样的：
+ACP Agent 是类型为 `acp` 的执行者，配置的是它的启动命令。Worker 的 `PATH` 里有 `opencode` 时，Studio 的节点窗口会列出「OpenCode (ACP)」，点一下即可启用；DeepSeek Harness、Cursor、Grok Build、WorkBuddy 也会这样列出，见[接入 ACP Agent](../guides/acp-agents.md#已知的-acp-agent)。其他 Agent 在同一窗口展开「添加其他 CLI（高级）」，填启动命令并勾选 ACP，详细步骤见[接入 ACP Agent](../guides/acp-agents.md)。保存下来的执行者条目是这样的：
 
 ```json
 {

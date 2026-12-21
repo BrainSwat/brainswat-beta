@@ -9,7 +9,6 @@ import secrets
 import shlex
 import time
 import uuid
-from collections.abc import Callable
 from pathlib import PureWindowsPath
 from sqlite3 import Connection
 from typing import Any
@@ -62,10 +61,10 @@ class BrainsMixin:
     def list_brains(self) -> list[dict[str, Any]]:
         rows = self.storage.query_all(
             """
-            SELECT brain_id, name, project_ids_json, allow_self_edit, allow_self_approve,
+            SELECT brain_id, name, project_ids_json, allow_self_edit, allow_self_approve, allow_effort_choice,
                    created_at, revoked_at, last_seen_at, managed, managed_workdir, driver_state,
                    driver_detail, driver_detail_i18n, session_id, short_id, driver_updated_at, turn_executor, turn_failures,
-                   lease_holder, lease_expires_at, last_await_at, stalled_since,
+                   lease_holder, lease_expires_at, last_await_at, stalled_since, quota_resume_at,
                    driver_diag_id IS NOT NULL AND driver_state != 'STOPPED' AS legacy_driver
             FROM brains ORDER BY brain_id
             """
@@ -73,13 +72,15 @@ class BrainsMixin:
         cutoff = time.time() - 600
         for row in rows:
             # B65: set by the watchdog sweep (`brain_stall.py`); times as ISO like the rest of the Studio views.
+            resume_at = row.pop("quota_resume_at")
+            row["quota_resume_at"] = epoch_iso(resume_at) if row["turn_executor"] and row["driver_state"] == "FAILED" else None
             row["stalled"] = row["stalled_since"] is not None
             row["stalled_since"] = epoch_iso(row["stalled_since"])
             row["last_await_at"] = epoch_iso(row["last_await_at"])
             row["project_ids"] = self.storage.loads(row.pop("project_ids_json"))
             row["driver_detail"] = stored(row["driver_detail"], row.pop("driver_detail_i18n"))  # F39
-            row["allow_self_edit"] = bool(row["allow_self_edit"])
-            row["allow_self_approve"] = bool(row["allow_self_approve"])
+            for flag in ("allow_self_edit", "allow_self_approve", "allow_effort_choice"):
+                row[flag] = bool(row[flag])
             row["managed"] = bool(row["managed"])
             # Background mode is kept visible until a legacy Claude process is stopped.
             row["driver_mode"] = "background" if row.pop("legacy_driver") else "turns"
@@ -132,7 +133,7 @@ class BrainsMixin:
 
     def get_brain_config(self, brain_id: str) -> dict[str, bool]:
         row = self.storage.query_one(
-            "SELECT allow_self_edit, allow_self_approve FROM brains WHERE brain_id = ?", (brain_id,),
+            "SELECT allow_self_edit, allow_self_approve, allow_effort_choice FROM brains WHERE brain_id = ?", (brain_id,),
         )
         if row is None:
             raise LookupError(f"Brain '{brain_id}' not found")
@@ -153,28 +154,49 @@ class BrainsMixin:
         activation = self._brain_activation(brain_id)
         return (activation and activation["agent_id"]) or brain_id
 
-    def enqueue_brain_instructions(
-        self, node_id: str, plan: dict[str, Any], *, conn: Connection | None = None, now: str | None = None,
-    ) -> dict[str, Any]:
-        payload = {key: plan[key] for key in ("directory", "filename", "markdown")}
-        if conn is None:
-            diag = self.enqueue_node_diagnostic(
-                node_id=node_id, kind="write_instructions", agent_id=plan["agent_id"], payload=payload,
-            )
-        else:
-            diag = self._insert_node_diagnostic(
-                conn, node_id, "write_instructions", plan["agent_id"], payload, now or utc_now_iso(),
-            )
-        return {
-            "prompt_hash": plan["prompt_hash"], "diag_id": diag["diag_id"], "node_id": node_id,
-            "path": f"{plan['directory']}/{plan['filename']}", "sent_at": now or utc_now_iso(),
-        }
+    def set_brain_instructions(self, compiled: dict[str, dict[str, str] | None]) -> list[str]:
+        """Store what Studio compiled for each Agent: `{"markdown", "prompt_hash"}`, or None for an Agent that is a
+        Brain on no canvas. An Agent that is not named keeps its row (its canvas did not compile). Returns the
+        Agents whose instructions changed; their sessions get the new text with their next turn.
+        """
+        changed: list[str] = []
+        with self.storage.transaction() as conn:
+            stored_hashes = {
+                row["agent_id"]: row["prompt_hash"]
+                for row in conn.execute("SELECT agent_id, prompt_hash FROM brain_instructions")
+            }
+            for agent_id, item in compiled.items():
+                if item is None:
+                    if agent_id in stored_hashes:
+                        conn.execute("DELETE FROM brain_instructions WHERE agent_id = ?", (agent_id,))
+                        changed.append(agent_id)
+                elif stored_hashes.get(agent_id) != item["prompt_hash"]:
+                    conn.execute(
+                        "INSERT INTO brain_instructions (agent_id, markdown, prompt_hash, updated_at) VALUES (?, ?, ?, ?)"
+                        " ON CONFLICT(agent_id) DO UPDATE SET markdown = excluded.markdown,"
+                        " prompt_hash = excluded.prompt_hash, updated_at = excluded.updated_at",
+                        (agent_id, item["markdown"], item["prompt_hash"], utc_now_iso()),
+                    )
+                    changed.append(agent_id)
+        return changed
 
-    def set_brain_managed(
-        self, brain_id: str, *, enabled: bool, workdir: str | None,
-        plan_instructions: Callable[[str, str], dict[str, Any]] | None = None,
-    ) -> dict[str, Any]:
-        instructions = None
+    def brain_instructions(self, brain_id: str, *, conn: Connection | None = None) -> dict[str, str] | None:
+        """The current instructions of the Brain's Agent, or None when no canvas has that Agent as a Brain."""
+        query = "SELECT markdown, prompt_hash FROM brain_instructions WHERE agent_id = ?"
+        agent_id = self._brain_agent_id(brain_id)
+        row = conn.execute(query, (agent_id,)).fetchone() if conn is not None else self.storage.query_one(query, (agent_id,))
+        return {"markdown": row["markdown"], "prompt_hash": row["prompt_hash"]} if row else None
+
+    def read_brain_instructions(self, brain_id: str | None) -> dict[str, Any]:
+        """What a caller of `get_brain_instructions` gets: its own instructions, or why it has none."""
+        if brain_id is None:
+            return {"instructions": None, "reason": "This caller has no Brain identity, so it has no Brain instructions"}
+        found = self.brain_instructions(brain_id)
+        if found is None:
+            return {"instructions": None, "reason": "No canvas has this Brain's Agent as a Brain"}
+        return {"instructions": found["markdown"], "prompt_hash": found["prompt_hash"]}
+
+    def set_brain_managed(self, brain_id: str, *, enabled: bool, workdir: str | None) -> dict[str, Any]:
         with self.storage.transaction() as conn:
             conn.execute("BEGIN IMMEDIATE")
             brain = conn.execute("SELECT * FROM brains WHERE brain_id = ?", (brain_id,)).fetchone()
@@ -223,26 +245,13 @@ class BrainsMixin:
             )
             if (running or brain["lease_holder"]) and current_dir and chosen_dir != current_dir:
                 raise StateConflictError("Stop the managed Brain before changing its working directory")
-            result = self._enable_turn_brain(
+            return self._enable_turn_brain(
                 conn, dict(brain), enabled=True, node_id=node_id, agent_id=agent_id, executor_type=executor_type,
                 workdir=chosen_dir, same_location=(
                     node_id == brain["managed_node_id"] and chosen_dir == current_dir
                     and (brain["turn_executor"] or "claude_code") == executor_type
                 ),
             )
-            if plan_instructions is not None and not running:
-                plan = plan_instructions(agent_id, chosen_dir)
-                if plan["problem"]:
-                    instructions = {"outcome": "NOT_SENT", "reason": plan["problem"]}
-                else:
-                    instructions = {"outcome": "SENT", **self.enqueue_brain_instructions(node_id, plan, conn=conn)}
-        if instructions is not None:
-            result["instructions"] = instructions
-            if instructions["outcome"] == "SENT":
-                self._push_worker_signal(node_id, {
-                    "type": "diagnostic.run", "diag_id": instructions["diag_id"], "kind": "write_instructions",
-                })
-        return result
 
     def _queue_legacy_brain_stop(
         self, conn: Connection, brain: dict[str, Any], *, agent_id: str, migrate: bool,
@@ -295,20 +304,22 @@ class BrainsMixin:
 
     def update_brain_config(
         self, brain_id: str, *, allow_self_edit: bool | None = None, allow_self_approve: bool | None = None,
+        allow_effort_choice: bool | None = None,
     ) -> dict[str, Any]:
         with self.storage.transaction() as conn:
             conn.execute("BEGIN IMMEDIATE")
             current = self.get_brain_config(brain_id)
-            updated = {
-                "allow_self_edit": current["allow_self_edit"] if allow_self_edit is None else allow_self_edit,
-                "allow_self_approve": current["allow_self_approve"] if allow_self_approve is None else allow_self_approve,
+            changes = {
+                "allow_self_edit": allow_self_edit, "allow_self_approve": allow_self_approve,
+                "allow_effort_choice": allow_effort_choice,
             }
+            updated = {**current, **{key: value for key, value in changes.items() if value is not None}}
             result = {"brain_id": brain_id, **updated}
             if updated == current:
                 return result
             conn.execute(
-                "UPDATE brains SET allow_self_edit = ?, allow_self_approve = ? WHERE brain_id = ?",
-                (updated["allow_self_edit"], updated["allow_self_approve"], brain_id),
+                "UPDATE brains SET allow_self_edit = ?, allow_self_approve = ?, allow_effort_choice = ? WHERE brain_id = ?",
+                (updated["allow_self_edit"], updated["allow_self_approve"], updated["allow_effort_choice"], brain_id),
             )
             event = self._emit_event(
                 conn=conn, event_type="brain.config_updated", severity="INFO", project_id="_global",

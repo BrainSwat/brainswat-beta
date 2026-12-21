@@ -50,6 +50,7 @@ from ma_core.serve_routes.live_nodes import register_live_node_routes
 from ma_core.serve_routes.live_runs import register_live_run_routes
 from ma_core.serve_routes.live_upstream import register_live_upstream_routes
 from ma_core.serve_routes.live_sync import register_live_sync_routes
+from ma_core.serve_routes.live_memory import register_live_memory_routes
 from ma_core.serve_routes.live_timer_rules import register_live_timer_rule_routes
 from ma_core.serve_routes.studio import register_studio_routes
 from ma_core.upgrade_backup import backup_before_upgrade, current_build
@@ -166,6 +167,7 @@ def create_unified_app(
     register_live_sync_routes(app, cfg=cfg, store=store, sched=sched, get_embedded_node_id=get_embedded_node_id)
     register_live_conversation_routes(app, store=store, sched=sched)
     register_live_timer_rule_routes(app, store=store, sched=sched)  # F49
+    register_live_memory_routes(app, sched=sched)  # F76
     register_live_file_routes(app, cfg=cfg)  # F64: file previews
     register_live_integration_routes(app, cfg=cfg)  # F67: also registers each integration's own routes
 
