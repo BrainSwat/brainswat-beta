@@ -5,6 +5,7 @@ import json
 import os
 import time
 from datetime import datetime, timedelta, timezone
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import httpx
 import pytest
@@ -290,6 +291,15 @@ async def test_wake_refused_leaves_the_session_alone(fake_claude, entries, attem
 LOCAL_9AM = datetime(2026, 12, 4, 9, 0, tzinfo=timezone(timedelta(hours=9)))
 
 
+def _knows_zone(name: str) -> bool:
+    """Windows has no time zone database of its own, and the package does not bring one."""
+    try:
+        ZoneInfo(name)
+    except ZoneInfoNotFoundError:
+        return False
+    return True
+
+
 @pytest.mark.parametrize(("text", "synthetic", "resets_at"), [
     ("You've hit your 5-hour limit · resets 3pm (Asia/Tokyo)", True, "2026-12-04T06:00:00Z"),
     ("5-hour limit reached ∙ resets 3:30am", True, "2026-12-04T18:30:00Z"),  # already past today: tomorrow
@@ -299,11 +309,24 @@ LOCAL_9AM = datetime(2026, 12, 4, 9, 0, tzinfo=timezone(timedelta(hours=9)))
     ("You've hit your limit", True, None),
     # A limit that lifts on another day, with and without a zone other than the machine's.
     ("You've hit your weekly limit · resets Dec 20, 6pm", True, "2026-12-20T09:00:00Z"),
-    ("You've hit your weekly limit · resets Dec 20 at 6:30pm (Asia/Shanghai)", True, "2026-12-20T10:30:00Z"),
+    pytest.param(
+        "You've hit your weekly limit · resets Dec 20 at 6:30pm (Asia/Shanghai)", True, "2026-12-20T10:30:00Z",
+        marks=pytest.mark.skipif(not _knows_zone("Asia/Shanghai"), reason="no time zone database on this machine"),
+    ),
     ("You've hit your weekly limit · resets Jan 2, 9am", True, "2027-01-02T00:00:00Z"),
 ])
 def test_quota_reset_time_from_the_last_message(text, synthetic, resets_at):
     assert brain_supervisor.quota_from_text(text, synthetic, LOCAL_9AM) == {"detail": text, "resets_at": resets_at}
+
+
+def test_a_named_zone_is_read_as_the_machines_time_without_a_zone_database(monkeypatch):
+    """The CLI prints the machine's own zone, so local time is the right reading where the name cannot be resolved."""
+    def unknown(name):
+        raise ZoneInfoNotFoundError(name)
+
+    monkeypatch.setattr(brain_supervisor, "ZoneInfo", unknown)
+    text = "You've hit your weekly limit · resets Dec 20 at 6:30pm (Asia/Shanghai)"
+    assert brain_supervisor.quota_from_text(text, True, LOCAL_9AM) == {"detail": text, "resets_at": "2026-12-20T09:30:00Z"}
 
 
 @pytest.mark.parametrize(("text", "synthetic"), [
