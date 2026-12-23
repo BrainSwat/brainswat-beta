@@ -26,6 +26,7 @@ from ma_worker.brain_provision import (
     ma_source_root,
     mcp_handshake,
     provision_brain,
+    remove_brain_registration,
     store_brain_token,
 )
 
@@ -207,3 +208,102 @@ def test_registration_with_the_real_claude_cli(tmp_path):
     assert brain_provision.register_claude(launch, "project", result), result.checks
     server = json.loads((tmp_path / ".mcp.json").read_text(encoding="utf-8"))["mcpServers"]["ma-broker"]
     assert server["args"] == launch.args and server["env"] == launch.env
+
+
+@pytest.fixture
+def activated(tmp_path):
+    """A machine on which `old` was activated for every CLI, in the user's and in a project's configuration."""
+    home, repo, root = tmp_path / "home", tmp_path / "repo", tmp_path / "worker"
+    for directory in (home / ".gemini" / "config", repo):
+        directory.mkdir(parents=True)
+    subprocess.run(["git", "init", "-q", str(repo)], check=True)
+    token = store_brain_token(root, "old", "dead")
+
+    def write(token_file):
+        launch = build_launch(broker_url="http://b:1", token_file=token_file)
+        entry = {"command": launch.command, "args": launch.args, "env": launch.env}
+        for base in (home, repo):
+            brain_provision.upsert_codex_server(base / ".codex" / "config.toml", launch)
+            brain_provision.register_cursor(launch, "user", brain_provision.ProvisionResult(), home=base)
+        for path in (home / ".claude.json", home / ".gemini" / "config" / "mcp_config.json", repo / ".mcp.json"):
+            path.write_text(json.dumps({"mcpServers": {"ma-broker": entry}}), encoding="utf-8")
+
+    write(token)
+    brain_provision.install_gateway_credential(repo, "http://10.0.0.1:1", token)
+    calls: list[list[str]] = []
+
+    def remove(**fields):
+        return remove_brain_registration(
+            brain_id="old", local_root=root, home=home, runner=fake_cli(calls), registrations=[
+                {"cli_type": "", "scope": scope, "project_dir": str(repo)} for scope in ("user", "project")
+            ], **fields,
+        )
+
+    return home, repo, root, write, remove, calls
+
+
+def test_revoking_removes_only_what_points_at_that_brains_token(activated, monkeypatch):
+    """B178."""
+    monkeypatch.setattr(brain_provision.shutil, "which", lambda name: f"/usr/bin/{name}")
+    home, repo, root, write, remove, calls = activated
+    user_config = home / ".codex" / "config.toml"
+    user_config.write_text('model = "x"\n\n' + user_config.read_text(encoding="utf-8") + '\n[mcp_servers.mine]\ncommand = "m"\n',
+                           encoding="utf-8")
+    result = remove()
+    assert result.passed, result.checks
+    assert tomllib.loads(user_config.read_text(encoding="utf-8")) == {"model": "x", "mcp_servers": {"mine": {"command": "m"}}}
+    for gone in (repo / ".codex" / "config.toml", repo / ".mcp.json", root / "brain_tokens" / "old"):
+        assert not gone.exists()  # they held nothing else
+    # Files the CLI keeps writing to are left to the CLI.
+    assert sorted(call[1:] for call in calls) == [
+        ["mcp", "remove", "--scope", "user", "ma-broker"], ["mcp", "remove", "ma-broker"],
+    ]
+    config = subprocess.run(["git", "-C", str(repo), "config", "--local", "--list"], capture_output=True, text=True).stdout
+    assert "credential" not in config
+
+
+def test_revoking_leaves_a_later_brains_entry_and_reports_what_it_could_not_edit(activated, monkeypatch):
+    monkeypatch.setattr(brain_provision.shutil, "which", lambda name: f"/usr/bin/{name}")
+    home, repo, root, write, remove, calls = activated
+    write(store_brain_token(root, "new", "live"))
+    before = (home / ".codex" / "config.toml").read_text(encoding="utf-8")
+    assert remove().passed and calls == []
+    assert (home / ".codex" / "config.toml").read_text(encoding="utf-8") == before
+    assert (repo / ".mcp.json").is_file() and (root / "brain_tokens" / "new").is_file()
+    (home / ".codex" / "config.toml").write_text("not toml [", encoding="utf-8")
+    result = remove()
+    assert not result.passed and (home / ".codex" / "config.toml").read_text(encoding="utf-8") == "not toml ["
+    assert [c["name"] for c in result.checks if not c["passed"]] == ["codex_removed"]
+
+
+def test_revoking_asks_every_machine_the_brain_was_activated_on(tmp_path):
+    from fastapi.testclient import TestClient
+    from helpers import sample_project_cfg
+
+    from ma_core.serve import create_unified_app
+
+    app = create_unified_app(BrokerConfig(data_dir=tmp_path / "b"), auto_seed_project=False)
+    sched = app.state.scheduler
+    sched.register_project(sample_project_cfg("shop"))
+    body = {"project_ids": ["shop"], "node_id": "node-1", "agent_id": "codex-1", "cli_type": "codex"}
+    try:
+        with TestClient(app) as client:
+            with sched.storage.transaction() as conn:
+                conn.execute(
+                    "INSERT INTO worker_nodes (node_id, registration_json, last_seen_at) VALUES ('node-1', '{}', 0)",
+                )
+            for fields in ({"scope": "user"}, {"scope": "project", "project_dir": "/w"}, {"scope": "user"}):
+                assert client.post("/api/live/brains/planner/activate", json={**body, **fields}).status_code == 200
+            client.post("/api/live/brains/planner/activate", json={**body, "node_id": "deleted-node"})
+            revoked = client.post("/api/live/brains/planner/revoke").json()
+            (cleanup,) = revoked["cleanups"]
+            assert revoked["revoked"] and cleanup["node_id"] == "node-1"
+            diag = client.get(f"/api/live/diagnostics/{cleanup['diag_id']}").json()
+            assert (diag["kind"], diag["status"], diag["agent_id"]) == ("unprovision_brain", "PENDING", "codex-1")
+            assert diag["payload"] == {"brain_id": "planner", "registrations": [
+                {"cli_type": "codex", "scope": "user", "project_dir": None},
+                {"cli_type": "codex", "scope": "project", "project_dir": "/w"},
+            ]}
+            assert client.post("/api/live/brains/planner/revoke").json()["cleanups"] == []
+    finally:
+        app.state.storage.close()

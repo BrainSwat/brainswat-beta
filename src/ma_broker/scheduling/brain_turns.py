@@ -15,12 +15,16 @@ docs/12-brain.md §3.3. One session is driven by one party at a time:
   Brain's session (`brains.session_id`, with the B92 fresh session per new batch) serves the other events only.
 - F72, fewer tokens: every request reads the session's whole context again, so a turn is worth saving. Reviews wait
   for each other while more work of their run is under way (`_holds_reviews_in_tx`), a run whose report is written
-  does not wake the Brain when it completes, and a conversation starts a new batch in a fresh session once its
-  context is large (`SESSION_CONTEXT_LIMIT`), with what was said carried over.
+  does not wake the Brain when it completes. A conversation switches sessions above `SESSION_CONTEXT_LIMIT` at
+  batch start or `RUN_SESSION_CONTEXT_LIMIT` during a batch. A fresh session gets recent messages, the last report
+  and the running batch's progress.
 - The Brain's instructions (its duties and the canvas topology, `brain_instructions`) travel with the session, not
   in a file in its working directory: a turn's prompt carries them when its session has not read the current
   version. The Brain's own session and each conversation's are separate slots (`instructions_hash`); a fresh
   session always gets them, and only a turn that succeeded records them as read.
+- The code: the turn's payload pins the integration commit of each project the turn is about (`code`), the Worker
+  checks those out before the CLI starts and reports the ones that are ready (`code_ready`). While the turn runs, the
+  Brain can add new tasks only to those projects (`_require_turn_code_in_tx`), so it never plans from old code.
 """
 
 from __future__ import annotations
@@ -41,7 +45,7 @@ from ma_broker.scheduling.events import matches_awaited_event
 from ma_broker.scheduling.lifecycle import OPEN_RUN_STATUSES
 from ma_broker.scheduling.task_scope import review_blocks_queued_in_tx
 from ma_core.config import utc_now_iso
-from ma_core.messages import columns, english, msg
+from ma_core.messages import columns, english, msg, received_json, text as message_text
 from ma_core.usage import CONTEXT_DROP_RATIO, add_usage
 
 
@@ -74,10 +78,19 @@ TURN_REVIEW_LIMIT = 20
 REVIEW_HOLD_SEC = 600
 # F72: a conversation's new batch gets a fresh session when the old one's context is larger than this.
 SESSION_CONTEXT_LIMIT = 100_000
+RUN_SESSION_CONTEXT_LIMIT = 200_000
+CARRIED_CONTEXT_CHARS = 14_000
+CARRIED_GOAL_CHARS = 6000
+CARRIED_TASKS = 30
+CARRIED_REVIEWS = 8
+CARRIED_REVIEW_CHARS = 400
 CARRIED_MESSAGES = 12
-CARRIED_MESSAGE_CHARS = 500
+CARRIED_MESSAGE_CHARS = 500  # at least; more when CARRIED_CONTEXT_CHARS leaves room
 CARRIED_REPORT_CHARS = 1500
 REVIEW_FETCH_CAPABILITY = "brain.review_fetch"
+CODE_COPY_CAPABILITY = "brain.code_copy"
+# How many of a node's latest turns are searched for the commit a session last got.
+SESSION_TURNS_SEARCHED = 500
 # How a turn's prompt gives the Brain its instructions: the whole text ("inline"), a pointer to the tool that returns
 # it ("tool": AGY takes its prompt as a command-line argument, which Windows limits), or nothing new ("read").
 INSTRUCTIONS_TOOL_EXECUTORS = frozenset({"agy"})
@@ -105,6 +118,26 @@ def _turn_quota(raw: Any) -> tuple[str, float | None] | None:
     return (detail, resume_at) if detail else None
 
 
+def _turn_steps(raw: Any, messages: Any, limit: int) -> dict[str, Any]:
+    """A Worker's step lines, cut, with the messages (`msg()`) of those that are its own notes."""
+    steps = [
+        " ".join(step.split())[:TURN_STEP_CHARS] for step in (raw if isinstance(raw, list) else [])
+        if isinstance(step, str) and step.strip()
+    ][-limit:]
+    notes = {step: messages[step] for step in steps if received_json(messages.get(step))} \
+        if isinstance(messages, dict) else {}
+    return {"steps": steps, **({"messages": notes} if notes else {})}
+
+
+def shown_turn_steps(stored: dict[str, Any] | None) -> dict[str, Any] | None:
+    """Stored turn steps for Studio, the Worker's own notes in the language of the request."""
+    if not stored or "messages" not in stored:
+        return stored
+    notes = stored["messages"]
+    return {**{key: value for key, value in stored.items() if key != "messages"},
+            "steps": [message_text(notes.get(step), fallback=step) for step in stored["steps"]]}
+
+
 @dataclass
 class _TurnQuotaRefresh:
     brain_id: str
@@ -119,6 +152,7 @@ def brain_turn_prompt(
     project_ids: list[str], events: list[dict[str, Any]], last_event_seq: int, *, wake: bool,
     conversation_id: str | None = None, chat: str | None = None, carried: str = "",
     instructions: str | None = None, instructions_delivery: str = "read", turn_project: str | None = None,
+    code_missing: dict[str, str] | None = None,
 ) -> str:
     """Build a managed turn prompt with pending event summaries, decision details, and the cursor.
 
@@ -129,6 +163,7 @@ def brain_turn_prompt(
     full-auto conversation, answering an operator message), otherwise "propose". `carried`: what a fresh session
     needs to know of its conversation. `instructions_delivery`: "inline" (with the text in `instructions`), "tool",
     "read" (this session has the current version) or "none" (no canvas has the Brain's Agent as a Brain).
+    `code_missing`: the projects whose code the Worker is not asked to prepare, and why. The Worker adds the others.
     """
     lines = ["BrainSwat managed Brain turn. You are the Brain here: work as your Brain instructions say."]
     if instructions_delivery == "inline":
@@ -149,6 +184,14 @@ def brain_turn_prompt(
             "get_brain_instructions."
         )
     lines.append(f"Broker project IDs: {', '.join(project_ids)}.")
+    if code_missing:
+        lines.append(
+            "No code copy is prepared in this turn for the projects below, and the Broker refuses new tasks for them in "
+            "it. Do not plan from code you remember or find elsewhere; when one of them needs new work, tell the "
+            "operator with reply_to_operator."
+        )
+        for reason in dict.fromkeys(code_missing.values()):
+            lines.append(f"- {', '.join(pid for pid in code_missing if code_missing[pid] == reason)}: {reason}.")
     if conversation_id:
         lines.append(
             f"This turn belongs to operator conversation {conversation_id}; answer its messages with reply_to_operator."
@@ -318,8 +361,17 @@ class BrainTurnsMixin:
             f" AND t.run_id IN ({', '.join('?' for _ in runs)}) LIMIT 1", runs,
         ).fetchone() is not None
 
-    def _carried_context_in_tx(self, conn: Connection, conversation_id: str) -> str:
-        """F72: what a fresh session of a conversation starts from: its latest messages and its last run's report."""
+    def _carried_context_in_tx(
+        self, conn: Connection, conversation_id: str, *, planning_goal: str | None = None,
+    ) -> str:
+        """Give a fresh session the current batch and as much recent history as fits."""
+        from ma_broker.scheduling.common import TERMINAL_TASK_STATUSES
+
+        run = conn.execute(
+            "SELECT run_id, goal FROM runs WHERE conversation_id = ?"
+            f" AND status IN ({', '.join('?' for _ in OPEN_RUN_STATUSES)})"
+            " LIMIT 1", (conversation_id, *OPEN_RUN_STATUSES),
+        ).fetchone()
         rows = conn.execute(
             "SELECT direction, text FROM brain_messages WHERE conversation_id = ? AND text != ''"
             " ORDER BY created_at DESC, rowid DESC LIMIT ?", (conversation_id, CARRIED_MESSAGES),
@@ -328,21 +380,87 @@ class BrainTurnsMixin:
             "SELECT m.title, m.summary_md, m.run_id FROM milestone_reports m JOIN runs r ON r.run_id = m.run_id"
             " WHERE r.conversation_id = ? ORDER BY m.report_id DESC LIMIT 1", (conversation_id,),
         ).fetchone()
-        if not rows and not report:
+        if not rows and not report and not run:
             return ""
         lines = [
-            "This is a fresh session: you do not remember the earlier part of this conversation. Its latest messages, "
-            "oldest first and shortened, are below; the Broker has the runs and tasks. If something you need was said "
-            "earlier, ask the operator instead of guessing."
+            "This is a fresh session. Earlier messages may be missing or shortened. If you need more information, "
+            "ask the operator instead of guessing."
         ]
-        for row in reversed(rows):
-            text = " ".join(row["text"].split())
-            cut = text if len(text) <= CARRIED_MESSAGE_CHARS else text[: CARRIED_MESSAGE_CHARS - 1] + "…"
-            lines.append(f"- {'Operator' if row['direction'] == 'to_brain' else 'You'}: {cut}")
+        reviews = []
+        if run:
+            run_id = run["run_id"]
+            lines.append(f"Run {run_id} at turn start. Call get_project_snapshot first to check its current state.")
+            if planning_goal is None and run["goal"]:
+                lines.extend(["\n## Run goal", run["goal"][:CARRIED_GOAL_CHARS]])
+            if len(run["goal"]) > (len(planning_goal) if planning_goal is not None else CARRIED_GOAL_CHARS):
+                lines.append(f"Goal truncated. Read the full goal with get_project_snapshot(run_id={run_id}, compact=false).")
+            tasks = conn.execute(
+                "SELECT task_id, title, status, target_agent, attempt_no, COUNT(*) OVER () AS total"
+                " FROM tasks WHERE run_id = ?"
+                f" ORDER BY status IN ({', '.join('?' for _ in TERMINAL_TASK_STATUSES)}), rowid LIMIT ?",
+                (run_id, *TERMINAL_TASK_STATUSES, CARRIED_TASKS),
+            ).fetchall()
+            if tasks:
+                lines.append("\n## Task status")
+            remaining = CARRIED_CONTEXT_CHARS - len("\n".join(lines)) - 80  # leave room for the omitted count
+            omitted = tasks[0]["total"] if tasks else 0
+            for task in tasks:
+                title = " ".join(task["title"].split())[:120]
+                line = (f"- {task['task_id']} {task['status']} ({task['target_agent']}, "
+                        f"attempt {task['attempt_no']}): {title}")
+                remaining -= len(line) + 1
+                if remaining < 0:
+                    break
+                lines.append(line)
+                omitted -= 1
+            if omitted:
+                lines.append(f"{omitted} more tasks omitted.")
+            for event in conn.execute(
+                "SELECT task_id, event_type, CASE event_type WHEN 'task.accepted' THEN"
+                " json_extract(event_json, '$.payload.review_summary') ELSE json_extract(event_json, '$.payload.feedback')"
+                " END AS reason FROM events WHERE run_id = ? AND event_type IN ('task.accepted', 'task.rejected')"
+                " AND trim(reason) != '' ORDER BY seq DESC LIMIT ?", (run_id, CARRIED_REVIEWS),
+            ):
+                reason = " ".join(event["reason"].split())[:CARRIED_REVIEW_CHARS]
+                reviews.append(f"- {event['task_id']} {event['event_type']}: {reason}")
+        last_report = ""
         if report:
-            lines.append(f"Your last report ({report['run_id']}): {report['title']}\n"
-                         f"{report['summary_md'][:CARRIED_REPORT_CHARS]}")
-        return "\n".join(lines)
+            last_report = (f"## Last report\n{report['run_id']}: {report['title'][:200]}\n"
+                           f"{report['summary_md'][:CARRIED_REPORT_CHARS]}")
+        messages = [
+            ("Operator" if row["direction"] == "to_brain" else "You", " ".join(row["text"].split())) for row in rows
+        ]
+
+        # Select newest first, but show both histories in chronological order. Count headings and separators too.
+        progress = "\n".join(lines)
+
+        def carried(message_chars: int) -> str:
+            sections = [progress]
+            if reviews:
+                sections.append("## Recent acceptances and rejections (oldest first)\n" + "\n".join(reversed(reviews)))
+            if last_report:
+                sections.append(last_report)
+            if messages:
+                sections.append("## Recent messages (oldest first)\n" + "\n".join(
+                    f"- {who}: {text if len(text) <= message_chars else text[:message_chars - 1] + '…'}"
+                    for who, text in reversed(messages)
+                ))
+            return "\n\n".join(sections)
+
+        while len(shortest := carried(CARRIED_MESSAGE_CHARS)) > CARRIED_CONTEXT_CHARS:
+            if not messages and not reviews:
+                # Only the report can overflow the space left by the goal and complete task lines.
+                return shortest[:CARRIED_CONTEXT_CHARS]
+            (messages if len(messages) >= len(reviews) else reviews).pop()
+        # B175: what is left of the limit goes to the long messages, shared evenly: a promise is often at the end.
+        fits, over = CARRIED_MESSAGE_CHARS, CARRIED_CONTEXT_CHARS + 1
+        while over - fits > 1:
+            middle = (fits + over) // 2
+            if len(carried(middle)) <= CARRIED_CONTEXT_CHARS:
+                fits = middle
+            else:
+                over = middle
+        return carried(fits)
 
     @staticmethod
     def _event_conversation(conn: Connection, evt: dict[str, Any], runs: dict[str, str | None]) -> str | None:
@@ -518,16 +636,21 @@ class BrainTurnsMixin:
             ).fetchone()
             session_id = row["session_id"] if row else None
             read_hash = row["instructions_hash"] if row else None
-            if session_id and (row["context_tokens"] or 0) > SESSION_CONTEXT_LIMIT and not brain["turn_failures"] \
-                    and any(evt["event_type"] == "run.planning_requested" for evt in shown):
-                session_id = None  # F72: the new session replaces the old one when the Worker reports it
-            if session_id is None:
-                carried = self._carried_context_in_tx(conn, conversation_id)
-            brain_session = brain["session_id"]
             open_run = conn.execute(
                 f"SELECT 1 FROM runs WHERE conversation_id = ? AND status IN ({', '.join('?' for _ in OPEN_RUN_STATUSES)})"
                 " LIMIT 1", (conversation_id, *OPEN_RUN_STATUSES),
             ).fetchone()
+            if session_id and (row["context_tokens"] or 0) > SESSION_CONTEXT_LIMIT and not brain["turn_failures"] \
+                    and any(evt["event_type"] == "run.planning_requested" for evt in shown):
+                session_id = None  # F72: the new session replaces the old one when the Worker reports it
+            elif (session_id and open_run and (row["context_tokens"] or 0) > RUN_SESSION_CONTEXT_LIMIT
+                  and not brain["turn_failures"] and brain["driver_state"] != "FAILED" and not brain["turn_quota_waits"]):
+                session_id = None
+            if session_id is None:
+                planning_goal = next((event_decision_fields(evt)["goal"] for evt in shown
+                                      if evt["event_type"] == "run.planning_requested"), None)
+                carried = self._carried_context_in_tx(conn, conversation_id, planning_goal=planning_goal)
+            brain_session = brain["session_id"]
             asked = any(evt["event_type"] == "brain.message" for evt in shown)
             chat = None if open_run else ("full" if asked and row and row["autonomy"] == "full" else "propose")
         else:
@@ -546,6 +669,14 @@ class BrainTurnsMixin:
         else:
             delivery = "tool" if brain["turn_executor"] in INSTRUCTIONS_TOOL_EXECUTORS else "inline"
         delivered_hash = current["prompt_hash"] if current and delivery != "read" else None
+        worker = conn.execute(
+            "SELECT registration_json FROM worker_nodes WHERE node_id = ?", (brain["managed_node_id"],),
+        ).fetchone()
+        registration = self.storage.loads(worker["registration_json"], {}) if worker else {}
+        capabilities = registration.get("worker_capabilities") or []
+        code, code_missing = self._turn_code_in_tx(
+            conn, brain, conversation_id, shown, session_id, capable=CODE_COPY_CAPABILITY in capabilities,
+        )
         activation = self._brain_activation(brain["brain_id"]) or {}
         settings = self.storage.loads(activation.get("payload_json"), {})
         payload = {
@@ -558,15 +689,16 @@ class BrainTurnsMixin:
                 project_ids, shown, cursor, wake=bool(brain["turn_wake"]), conversation_id=conversation_id, chat=chat,
                 carried=carried, instructions=current["markdown"] if delivery == "inline" else None,
                 instructions_delivery=delivery, turn_project=self._turn_project_in_tx(conn, conversation_id, shown),
+                code_missing=code_missing,
             ),
+            # The projects whose code copy the Worker reported as ready. A turn without this field started before the
+            # upgrade that added it.
+            "code_ready": {}, "code_missing": code_missing,
         }
-        worker = conn.execute(
-            "SELECT registration_json FROM worker_nodes WHERE node_id = ?", (brain["managed_node_id"],),
-        ).fetchone()
+        if CODE_COPY_CAPABILITY in capabilities:
+            payload.update(code=code, project_ids=project_ids)
         # Without it (a Worker older than B149, during an upgrade) the turn reviews as it did before.
-        if worker and REVIEW_FETCH_CAPABILITY in (
-            self.storage.loads(worker["registration_json"], {}).get("worker_capabilities") or []
-        ):
+        if REVIEW_FETCH_CAPABILITY in capabilities:
             payload["review"] = self._review_items_in_tx(conn, brain["brain_id"], project_ids)
         agent_id = activation.get("agent_id") or brain["brain_id"]
         if brain_session != brain["session_id"]:
@@ -582,6 +714,82 @@ class BrainTurnsMixin:
              utc_now_iso(), brain_session, conversation_id, delivered_hash, brain["brain_id"]),
         )
         return diag
+
+    def _turn_code_in_tx(
+        self, conn: Connection, brain: dict[str, Any], conversation_id: str | None, shown: list[dict[str, Any]],
+        session_id: str | None, *, capable: bool,
+    ) -> tuple[list[dict[str, Any]], dict[str, str]]:
+        """What the Worker checks out for the turn, commits only, and why the Brain's other projects are not in it."""
+        project_ids = self.storage.loads(brain["project_ids_json"], [])
+        if conversation_id is not None:
+            about = {self._turn_project_in_tx(conn, conversation_id, shown)}
+        elif shown:
+            about = {evt.get("project_id") for evt in shown}
+        else:
+            about = set(project_ids)
+        items: list[dict[str, Any]] = []
+        missing: dict[str, str] = {}
+        for project_id in project_ids:
+            row = conn.execute(
+                "SELECT config_json, integration_commit FROM projects WHERE project_id = ?", (project_id,),
+            ).fetchone()
+            if project_id not in about:
+                missing[project_id] = "this turn is not about it"
+            elif row is None or not row["integration_commit"]:
+                missing[project_id] = "it has no code yet (no integration commit)"
+            elif not capable:
+                missing[project_id] = (
+                    "the Worker on this machine is too old to prepare code; it must be upgraded, tell the operator"
+                )
+            else:
+                git_cfg = self.storage.loads(row["config_json"], {}).get("git") or {}
+                previous = self._session_commit_in_tx(conn, brain["managed_node_id"], session_id, project_id)
+                items.append({
+                    "project_id": project_id,
+                    "integration_branch": git_cfg.get("integration_branch", "agent/integration").removeprefix("refs/heads/"),
+                    "integration_commit": row["integration_commit"], "git_remote_path": f"/git/{project_id}.git",
+                    **({"previous_commit": previous} if previous else {}),
+                })
+        return items, missing
+
+    @staticmethod
+    def _session_commit_in_tx(conn: Connection, node_id: str, session_id: str | None, project_id: str) -> str | None:
+        """The commit of the project that this CLI session was last given, from the turns the session ran.
+
+        None when it is not known: no turn found, or that turn failed, so the session may not have read its prompt.
+        """
+        if session_id is None:
+            return None
+        row = conn.execute(
+            """SELECT status, json_extract(payload_json, ?) AS given FROM (
+                   SELECT rowid AS n, status, payload_json, result_json FROM node_diagnostics
+                   WHERE kind = 'brain_turn' AND node_id = ? ORDER BY rowid DESC LIMIT ?)
+               WHERE COALESCE(json_extract(result_json, '$.session_id'), json_extract(payload_json, '$.session_id')) = ?
+                 AND given IS NOT NULL ORDER BY n DESC LIMIT 1""",
+            (f'$.code_ready."{project_id}"', node_id, SESSION_TURNS_SEARCHED, session_id),
+        ).fetchone()
+        return row["given"] if row and row["status"] == "PASSED" else None
+
+    def _require_turn_code_in_tx(self, conn: Connection, brain_id: str | None, project_id: str) -> None:
+        """Refuse new tasks from a Brain's managed turn for a project whose current code the turn does not have.
+
+        Nothing is refused without a running turn (the operator, an interactive Brain)."""
+        if brain_id is None:
+            return
+        row = conn.execute(
+            "SELECT d.payload_json FROM brains b JOIN node_diagnostics d ON d.diag_id = b.lease_holder"
+            " WHERE b.brain_id = ?", (brain_id,),
+        ).fetchone()
+        payload = self.storage.loads(row["payload_json"], {}) if row else {}
+        if "code_ready" not in payload or project_id in payload["code_ready"]:
+            return
+        reason = payload["code_missing"].get(project_id) or (
+            "the Worker did not report a copy of it as ready; your turn's prompt says why"
+        )
+        raise StateConflictError(
+            f"No new tasks for project '{project_id}' in this turn: its current code is not on this machine ({reason}). "
+            "Tell the operator with reply_to_operator, then end the turn."
+        )
 
     def _review_items_in_tx(self, conn: Connection, brain_id: str, project_ids: list[str]) -> list[dict[str, Any]]:
         """B149: the changes this Brain may review in the turn, which its Worker fetches before the CLI starts:
@@ -828,7 +1036,8 @@ class BrainTurnsMixin:
         conversation_id = brain["turn_conversation_id"]
         context = result.get("context_tokens")
         context = context if type(context) is int and context > 0 else None
-        if conversation_id is not None and context is not None:
+        # A fresh session cannot inherit the previous session's size if the Worker reports none.
+        if conversation_id is not None and (context is not None or not payload.get("session_id")):
             conn.execute(
                 "UPDATE conversations SET context_tokens = ? WHERE conversation_id = ?", (context, conversation_id),
             )
@@ -860,36 +1069,52 @@ class BrainTurnsMixin:
     ) -> dict[str, Any]:
         """F55: the running turn's latest steps, which its conversation shows until the turn ends.
 
-        Raises LookupError for an unknown turn, PermissionError for another node's, and StateConflictError once the
-        turn is over (its lease was released or reclaimed), which tells the Worker to stop reporting.
+        Before the CLI starts the Worker reports here what it really has, together or one by one: `review_ready`
+        (B149, commits) and `code_ready` (project ID to the commit checked out, which must be the pinned one).
+
+        Raises LookupError for an unknown turn, PermissionError for another node's, ValueError for a copy at another
+        commit than the turn's, and StateConflictError once the turn is over (its lease was released or reclaimed),
+        which tells the Worker to stop reporting.
         """
-        raw = progress.get("steps") if isinstance(progress, dict) else None
-        steps = [
-            " ".join(step.split())[:TURN_STEP_CHARS] for step in (raw if isinstance(raw, list) else [])
-            if isinstance(step, str) and step.strip()
-        ][-TURN_LIVE_STEPS:]
-        count = progress.get("count") if isinstance(progress, dict) else None
-        live = {"steps": steps, "count": count if type(count) is int and count >= len(steps) else len(steps),
+        progress = progress if isinstance(progress, dict) else {}
+        kept = _turn_steps(progress.get("steps"), progress.get("messages"), TURN_LIVE_STEPS)
+        steps = kept["steps"]
+        count = progress.get("count")
+        live = {**kept, "count": count if type(count) is int and count >= len(steps) else len(steps),
                 "at": utc_now_iso()}
         with self.storage.transaction() as conn:
             conn.execute("BEGIN IMMEDIATE")
-            row = conn.execute("SELECT node_id, kind FROM node_diagnostics WHERE diag_id = ?", (diag_id,)).fetchone()
+            row = conn.execute(
+                "SELECT node_id, kind, payload_json FROM node_diagnostics WHERE diag_id = ?", (diag_id,),
+            ).fetchone()
             if row is None or row["kind"] != "brain_turn":
                 raise LookupError(f"Brain turn '{diag_id}' not found")
             if reporting_node_id is not None and reporting_node_id != row["node_id"]:
                 raise PermissionError("Brain turn progress must come from its assigned Worker node")
-            if isinstance(progress, dict) and "review_ready" in progress:
-                # B149: sent once, before the CLI starts: the commits the Worker really has.
+            found: dict[str, Any] = {}
+            if "review_ready" in progress:
                 ready = progress["review_ready"]
-                ready = [sha for sha in ready if isinstance(sha, str)][:TURN_REVIEW_LIMIT] if isinstance(ready, list) else []
+                found["review_ready"] = [sha for sha in ready if isinstance(sha, str)][:TURN_REVIEW_LIMIT] \
+                    if isinstance(ready, list) else []
+            if "code_ready" in progress:
+                copies = progress["code_ready"]
+                pinned = {item["project_id"]: item["integration_commit"]
+                          for item in self.storage.loads(row["payload_json"], {}).get("code") or []}
+                if not isinstance(copies, dict) or any(
+                    project_id not in pinned or pinned[project_id] != commit for project_id, commit in copies.items()
+                ):
+                    raise ValueError("code_ready must name the commits this turn was given")
+                found["code_ready"] = copies
+            for field, value in found.items():
                 updated = conn.execute(
-                    "UPDATE node_diagnostics SET payload_json = json_set(payload_json, '$.review_ready', json(?))"
+                    "UPDATE node_diagnostics SET payload_json = json_set(payload_json, ?, json(?))"
                     " WHERE diag_id = ? AND EXISTS (SELECT 1 FROM brains WHERE lease_holder = ?)",
-                    (self.storage.dumps(ready), diag_id, diag_id),
+                    (f"$.{field}", self.storage.dumps(value), diag_id, diag_id),
                 ).rowcount
                 if not updated:
                     raise StateConflictError(f"Brain turn '{diag_id}' is over")
-                return {"diag_id": diag_id, "review_ready": len(ready)}
+            if found:
+                return {"diag_id": diag_id, **{field: len(value) for field, value in found.items()}}
             updated = conn.execute(
                 "UPDATE brains SET turn_steps_json = ? WHERE lease_holder = ?", (self.storage.dumps(live), diag_id),
             ).rowcount
@@ -941,11 +1166,8 @@ class BrainTurnsMixin:
             " AND m.notify_only = 0 AND m.conversation_id IS ? AND (? IS NOT NULL OR m.run_id IS ?) LIMIT 1",
             (mark, brain["brain_id"], project_id, conversation_id, conversation_id, run_id),
         ).fetchone() is not None
-        raw_steps = result.get("turn_steps")
-        steps = [
-            " ".join(step.split())[:TURN_STEP_CHARS] for step in (raw_steps if isinstance(raw_steps, list) else [])
-            if isinstance(step, str) and step.strip()
-        ][-TURN_STEPS_KEPT:]
+        kept = _turn_steps(result.get("turn_steps"), result.get("turn_step_messages"), TURN_STEPS_KEPT)
+        steps = kept["steps"]
         count = result.get("turn_step_count")
         count = count if type(count) is int and count >= len(steps) else len(steps)
         if conversation_id is not None:
@@ -958,7 +1180,7 @@ class BrainTurnsMixin:
             "in_reply_to": next((mid for mid in reversed(asked) if isinstance(mid, str)), None),
             "created_at": utc_now_iso(), "notify_only": 0 if asked and not replied else 1,
             "conversation_id": conversation_id, "kind": "turn_reply", "proposal_json": None,
-            "steps_json": self.storage.dumps({"steps": steps, "count": count, "after_reply": replied})
+            "steps_json": self.storage.dumps({**kept, "count": count, "after_reply": replied})
             if steps or replied else None,
         })]
 

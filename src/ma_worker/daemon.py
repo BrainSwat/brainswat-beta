@@ -201,7 +201,8 @@ def executor_role_guide(executor_type: str, task_type: str | None = None) -> str
 # Lead-in of a verification fix round; the failing commands and their output tails follow it.
 VERIFY_FIX_INTRO = (
     "Verification failed after you exited. Fix the root cause in the code; "
-    "do not weaken, skip or delete tests. Rerun the failing command yourself before you finish."
+    "do not weaken, skip or delete tests. Before you finish, rerun what failed: from a test suite only the "
+    "failing tests, not the whole suite. Every check runs again after you exit."
 )
 
 
@@ -772,6 +773,7 @@ class WorkerDaemon(WorkerDiagnostics):
             "refresh_models": self._diag_refresh_models,
             "smoke_test": self._diag_smoke_test,
             "provision_brain": self._diag_provision_brain,
+            "unprovision_brain": self._diag_unprovision_brain,
             "brain_session": self._diag_brain_session,
             "brain_turn": self._diag_brain_turn,
             "probe_env": self._diag_probe_env,
@@ -1560,7 +1562,9 @@ class WorkerDaemon(WorkerDiagnostics):
             # A resumed session gets only this text: repeat the task language after the Broker's feedback (F56).
             followup = f"{followup}\n\n{language_note}"
 
-        env_lock_context = self._env_lock_context_for(str(spec["target_agent"]), task_id=task_id, lease_id=lease_id)
+        env_lock_context = self._env_lock_context_for(
+            str(spec["target_agent"]), task_id=task_id, lease_id=lease_id, attempt_no=attempt_no,
+        )
         invocation = ExecutionInvocation(
             task_id=task_id,
             attempt_no=attempt_no,

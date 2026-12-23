@@ -16,6 +16,7 @@ from ma_worker.adapters.agy_adapter import agy_result_usage
 from ma_worker.adapters.base import ExecutionHandle, ExecutionInvocation
 from ma_worker.adapters.claude_code_adapter import claude_result_usage
 from ma_worker.adapters.codex_adapter import CodexCliAdapter, codex_turn_usage
+from ma_worker.brain_turns import TurnUsage
 from ma_worker.daemon import _take_round_usage
 
 
@@ -126,13 +127,31 @@ class UsageRollupTests(InvariantTestCase):
         self.assertEqual(run["usage"], {"input_tokens": 151, "cost_usd": 0.15, "num_turns": 3})
 
 
-def test_agy_splits_cache_out_when_its_total_says_cache_is_inside_input():
-    inside = {"num_turns": 1, "usage": {
-        "input_tokens": 100, "cache_read_tokens": 90, "output_tokens": 7, "thinking_tokens": 5, "total_tokens": 112,
+def test_agy_cache_reads_are_not_taken_out_of_the_input():
+    # A real request: input_tokens leaves the cache out, and total_tokens does not count it either.
+    result = {"num_turns": 1, "usage": {
+        "input_tokens": 12481, "cache_read_tokens": 10560, "output_tokens": 105, "thinking_tokens": 0,
+        "total_tokens": 12586,
     }}
-    assert agy_result_usage(inside)["input_tokens"] == 10
-    no_total = {"usage": {"input_tokens": 100, "cache_read_tokens": 90}}
-    assert agy_result_usage(no_total)["input_tokens"] == 100
+    assert agy_result_usage(result)["input_tokens"] == 12481
+
+
+def test_a_resumed_agy_brain_turn_counts_only_its_own_tokens():
+    # Numbers of a real resumed conversation (AGY 1.6.2, 2026-12-23): the result adds the earlier turn (B48).
+    turn = TurnUsage("agy", "conv-1")
+    for index, step in ((3, (13635, 773, 677, 0)), (5, (2887, 531, 485, 11586))):
+        turn.note({"event": "step_update", "conversation_id": "conv-1", "step_update": {
+            "step_index": index, "usage": dict(zip(
+                ("input_tokens", "output_tokens", "thinking_tokens", "cache_read_tokens"), step, strict=True,
+            )),
+        }})
+    turn.note({"event": "result", "result": {"num_turns": 2, "usage": {
+        "input_tokens": 31834, "output_tokens": 1635, "thinking_tokens": 1363, "cache_read_tokens": 22149,
+    }}})
+    assert turn.fields("conv-1") == {"turn_usage": {
+        "input_tokens": 16522, "output_tokens": 1304, "reasoning_tokens": 1162, "cache_read_tokens": 11586,
+        "num_turns": 1,
+    }}
 
 
 def _stream_codex(adapter, tmp_path, lines, backend_ref):

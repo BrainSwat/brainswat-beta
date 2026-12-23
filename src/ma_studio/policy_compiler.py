@@ -5,6 +5,7 @@ from __future__ import annotations
 from typing import Any
 
 from ma_studio.compiler import _find_canvas, compile_agent_prompt
+from ma_studio.sync_engine import is_brain_agent
 
 
 def canvas_project_cards(state: dict[str, Any], canvas: dict[str, Any]) -> list[dict[str, Any]]:
@@ -101,11 +102,12 @@ def _compile_policy(
     agent_envs: dict[str, list[dict[str, Any]]] = {}
     brain_dispatch: dict[str, set[str]] = {}
     placed_agent_ids = set(placed_agents)
+    agent_ids = {item["id"] for item in inv.get("agents", [])}
     for aid in placed_agents:
         agent = inv_map.get(aid, {})
         dispatch_targets = None
-        if agent.get("role") == "brain":
-            dispatch_targets = brain_dispatch.setdefault(agent.get("brain_id") or aid, set())
+        if agent and is_brain_agent(agent, canvas, agent_ids):  # B177: the rule Studio shows the card by
+            dispatch_targets = set()
         allowed_dispatchers: set[str] = {aid}
         can_delegate_to: set[str] = set()
         dir_perm = "none"
@@ -161,6 +163,9 @@ def _compile_policy(
                     if perm in ("inspect-only", "hosted-on") and direct_env_perms.get(neighbor_id) != "exec":
                         direct_env_perms[neighbor_id] = "inspect-only"
 
+        # An "auto" card without a delegate edge is no planner here: every Claude Code executor would be listed.
+        if dispatch_targets or (dispatch_targets is not None and agent.get("role") == "brain"):
+            brain_dispatch.setdefault(agent.get("brain_id") or aid, set()).update(dispatch_targets)
         authorized_env_list = [
             {**envs_catalog[eid], "permission": eperm}
             for eid, eperm in sorted(direct_env_perms.items())

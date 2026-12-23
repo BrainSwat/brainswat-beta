@@ -127,6 +127,27 @@ process.stdout.write(JSON.stringify(out));
         }
         self.assertEqual(res, expected)
 
+    def test_timeline_says_a_quota_wait_ended_early(self) -> None:
+        files = [str(JS_DIR / n) for n in ("i18n.js", "core.js", "task-status.js")]
+        res = _run_node(f"""
+const fs = require("fs"), vm = require("vm");
+const ctx = vm.createContext({{}});
+for (const p of {json.dumps(files)}) vm.runInContext(fs.readFileSync(p, "utf8"), ctx);
+console.log(JSON.stringify(vm.runInContext(`(() => {{
+  const type = "task.quota_wait_released";
+  const line = (lang) => {{
+    setLang(lang, {{ persist: false, rerender: false }});
+    return translateTaskEventsToTimeline([{{ event_type: type, payload: {{ agent_id: "a1", node_id: "n1" }} }}])[0]?.text;
+  }};
+  return {{ live: BROKER_SSE_EVENT_TYPES.includes(type), zh: line("zh"), en: line("en") }};
+}})()`, ctx)));
+""")
+        self.assertEqual(res, {
+            "live": True,
+            "zh": "a1 又有额度了，任务不等重置时间，提前继续",
+            "en": "a1 has quota again; the task continues without waiting for the reset",
+        })
+
 
 @unittest.skipUnless(NODE_BIN, "node binary required to execute Studio frontend scripts")
 class TaskDrawerBehaviorAndApiTests(unittest.TestCase):

@@ -150,12 +150,14 @@ def compile_agent_prompt(
     *,
     brain_repo_hint: dict[str, str] | None = None,
     duties_in: str | None = None,
+    as_brain: bool = False,
 ) -> CompiledAgentPrompt:
     """Compile the topology-aware system prompt for one Agent on the specified Canvas.
 
     `duties_in` names the canvas of an earlier section of the same text (a Brain on several canvases reads one text):
     the role text and the Brain duties, which do not depend on the canvas, are then pointed to instead of repeated.
     The canvas's own instructions, teammates, projects and rules are always written out.
+    `as_brain`: the text is a Brain's although the card's role is "auto"; an explicit Brain role needs no saying.
     """
     canvas = _find_canvas(state, canvas_id)
     inv_map = _index_inventory(state, canvas)
@@ -167,6 +169,7 @@ def compile_agent_prompt(
         raise ValueError(f"Agent '{agent_id}' is not placed on canvas '{canvas['id']}'")
 
     agent = inv_map[agent_id]
+    is_brain = as_brain or agent.get("role") == "brain"
     depth = str(agent.get("visibility_depth") or "2")
 
     direct_edges = _outgoing_edges_for(canvas, agent_id)
@@ -204,7 +207,7 @@ def compile_agent_prompt(
         "",
     ]
 
-    if agent.get("role") == "brain":
+    if is_brain:
         gateway = (brain_repo_hint or {}).get(GATEWAY_HINT_KEY)
         lines.extend([
             "#### Brain Duties",
@@ -329,7 +332,7 @@ def compile_agent_prompt(
             language = TASK_LANGUAGES.get(project.get("task_language", ""))
             # F55: a Brain turn's last words reach the operator's chat too, so the language holds for them as well.
             replies = (
-                "replies to the operator and the last words of your turn" if agent.get("role") == "brain"
+                "replies to the operator and the last words of your turn" if is_brain
                 else "and replies to the operator"
             )
             if language:

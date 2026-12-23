@@ -25,6 +25,23 @@ const EFFORT_OPTIONS = [
   { value: "max", get label() { return t("effort.max"); } },
   { value: "ultra", get label() { return t("effort.ultra"); } },
 ];
+const EFFORTS_BY_PROVIDER = {
+  claude_code: ["low", "medium", "high", "xhigh", "max"],
+  agy: ["low", "medium", "high", "xhigh", "max"],
+  codex: ["low", "medium", "high", "xhigh", "max", "ultra"],
+  acp: [],
+};
+
+function effortOptionsFor(type) {
+  const levels = EFFORTS_BY_PROVIDER[type];
+  return levels ? EFFORT_OPTIONS.filter((o) => !o.value || levels.includes(o.value)) : EFFORT_OPTIONS;
+}
+
+function effectiveEffort(type, value) {
+  const effort = (value || "").trim().toLowerCase();
+  return effortOptionsFor(type).some((o) => o.value === effort) ? effort : "";
+}
+
 const PROVIDER_MODEL_PRESETS = {
   agy: [],
   codex: [],
@@ -173,6 +190,7 @@ const BROKER_SSE_EVENT_TYPES = [
   "task.environment_retry",
   "task.quota_stuck",
   "task.quota_rerouted",
+  "task.quota_wait_released",
   "task.accepted",
   "task.rejected",
   "task.cancelled",

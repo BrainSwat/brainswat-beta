@@ -378,6 +378,22 @@ function chatRunEndText(card) {
   return lines.join("\n");
 }
 
+/** B172: why a closing check fell back to another Worker, translated from its reason code. Pure. */
+function chatClosingCheckFallbackText(card) {
+  if (!card?.preferred_node_id || !card?.fallback_reason) return "";
+  const reasonKey = {
+    offline: "chat.closingFallback.offline",
+    retired: "chat.closingFallback.retired",
+    missing: "chat.closingFallback.missing",
+    prepare_unsupported: "chat.closingFallback.prepareUnsupported",
+  }[card.fallback_reason] || "chat.closingFallback.other";
+  return t("chat.card.closingCheckFallback", {
+    preferred: card.preferred_node_id,
+    reason: t(reasonKey),
+    actual: card.node_id || "—",
+  });
+}
+
 /** One feed card as HTML. `ctx`: { feed, invMap }. Pure: the same card and context give the same markup. */
 function chatCardHtml(card, ctx = {}) {
   const invMap = ctx.invMap || null;
@@ -467,8 +483,14 @@ function chatCardHtml(card, ctx = {}) {
       return chatEventHtml(card, t("chat.card.resumed"));
     case "reopened":
       return chatEventHtml(card, t("chat.card.reopened"));
-    case "closing_check":
-      return chatEventHtml(card, t("chat.card.closingCheck"));
+    case "closing_check": {
+      const fallback = chatClosingCheckFallbackText(card);
+      return chatEventHtml(
+        card,
+        t("chat.card.closingCheck"),
+        fallback ? `<div class="chat-event-body">${esc(fallback)}</div>` : "",
+      );
+    }
     case "closing_check_failed": {
       const names = (card.failed_checks || []).map((check) => check.name).filter(Boolean).join(t("chat.listSep"));
       return chatEventHtml(card, t("chat.card.closingCheckFailed", { names: names || "—" }), "", "danger");
@@ -827,7 +849,20 @@ function chatRunOperatorBlock(summary, feed, { readOnly = false, includeApproval
   if (summary.live) {
     const awaiting = state.awaiting_approval || [];
     if (awaiting.length) {
-      waitLines.push(t("chat.pending.approval", { count: awaiting.length }));
+      const growth = state.plan_growth;
+      const growthText =
+        growth && typeof growth === "object" &&
+        Number.isInteger(Number(growth.planned)) && Number(growth.planned) >= 0 &&
+        Number.isInteger(Number(growth.added)) && Number(growth.added) >= 0 &&
+        Number.isInteger(Number(growth.waiting)) && Number(growth.waiting) >= 0
+          ? t("inbox.awaitingApproval.planGrowthReason", {
+              planned: Number(growth.planned),
+              added: Number(growth.added),
+              waiting: Number(growth.waiting),
+            })
+          : "";
+      const approvalLine = t("chat.pending.approval", { count: awaiting.length });
+      waitLines.push(growthText ? `${approvalLine} · ${growthText}` : approvalLine);
       if (includeApproval) {
         const ids = awaiting.map((tk) => tk.task_id).join(",");
         actions.push(btn("btn-success", `data-chat-approve="${esc(runId)}" data-chat-task-ids="${esc(ids)}"`, t("chat.action.approve", { count: awaiting.length })));
@@ -917,6 +952,10 @@ function chatRunCardHtml(entry, ctx = {}) {
   }
   if (runningCount > 0) metaParts.push(t("chat.runCard.running", { count: runningCount }));
   const endText = summary.endCard && !summary.isActive ? chatRunEndText(summary.endCard) : "";
+  const latestClosing = summary.status === "VERIFYING"
+    ? [...summary.cards].reverse().find((card) => card.kind === "closing_check")
+    : null;
+  const closingFallback = chatClosingCheckFallbackText(latestClosing);
   const waitHtml = waitLines.length || reviewRows.length
     ? `<div class="chat-run-card-wait">
         ${waitLines.length ? `<div class="chat-run-card-wait-line">${esc(`${t("chat.pending.title")} ${waitLines.join(t("chat.listSep"))}`)}</div>` : ""}
@@ -935,6 +974,7 @@ function chatRunCardHtml(entry, ctx = {}) {
         ${metaParts.length ? `<span>${esc(metaParts.join(" · "))}</span>` : ""}
       </div>
       ${endText ? `<div class="chat-event-body">${esc(endText)}</div>` : ""}
+      ${closingFallback ? `<div class="chat-event-body">${esc(closingFallback)}</div>` : ""}
       ${chatRunProblemsHtml(summary, closingFailure, problems)}
       ${waitHtml}
       <div data-outputs-run="${esc(summary.runId)}" data-outputs-stamp="${esc(`${summary.status}|${JSON.stringify(summary.counts || {})}`)}"></div>
@@ -1652,9 +1692,22 @@ async function chatSyncThenStart(start) {
 function chatDeliverHtml(feed, runId, readOnly, cls, tipId) {
   const projectId = feed?.conversation?.project_id || chatState.projectId;
   if (!projectId) return "";
+  const pr = feed?.state?.pull_requests?.[runId];
   const plan = deliveryPlanFor(projectId, runId, chatDeliveryLoaded);
-  return deliverButtonHtml(plan, { attrs: `data-chat-deliver="${esc(runId)}"`, cls, tipId, readOnly })
-    + deliveryPrStatusHtml(feed?.state?.pull_requests?.[runId]);
+  const entry = deliveryPlans.get(deliveryKey(projectId, runId));
+  if (entry) {
+    if (pr?.status === "OPENED") {
+      if (!entry.loading && plan && plan.details?.pull_request?.status !== "OPENED" && !entry.prOpenedRefetched) {
+        entry.prOpenedRefetched = true;
+        loadDeliveryPlan(projectId, runId, chatDeliveryLoaded);
+      }
+    } else {
+      entry.prOpenedRefetched = false;
+    }
+  }
+  const isLink = deliverIsPrLink(plan);
+  return deliverButtonHtml(plan, { attrs: isLink ? "" : `data-chat-deliver="${esc(runId)}"`, cls, tipId, readOnly })
+    + (isLink ? "" : deliveryPrStatusHtml(pr));
 }
 
 function chatDeliveryLoaded() {
@@ -1922,7 +1975,7 @@ function bindChatEvents() {
       el.disabled = true;
       return chatAfter(setLiveBrainManaged(el.dataset.chatRestartBrain, true).finally(() => { el.disabled = false; }));
     }
-    if ((el = pick("[data-chat-deliver]"))) return chatAfter(chatDeliver(el));
+    if ((el = pick("button[data-chat-deliver]"))) return chatAfter(chatDeliver(el));
     if (pick("[data-chat-sync-start]")) return chatSyncThenStart(true);
     if (pick("[data-chat-sync-only]")) return chatSyncThenStart(false);
     if ((el = pick("[data-chat-task]"))) return openChatTask(el.dataset.chatRun, el.dataset.chatTask);

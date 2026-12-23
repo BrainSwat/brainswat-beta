@@ -133,6 +133,121 @@ process.stdout.write(JSON.stringify({ initialHtml, calls, toasts, failedErrorTex
         self.assertTrue(any(t["kind"] == "success" for t in res["toasts"]))
         self.assertTrue(any(t["kind"] == "error" and "invalid glob pattern" in t["msg"] for t in res["toasts"]))
 
+    def test_coordination_rules_task_timeout_and_protected_paths_ui(self) -> None:
+        res = _run_node(
+            ["i18n.js", "core.js", "live.js", "deliver.js", "baseline-sync.js", "prompt-editor.js", "inspector-cards.js"],
+            """
+const calls = [], toasts = [];
+let failProtected = false;
+const ctx = makeCtx();
+ctx.showToast = (msg, kind) => toasts.push({ msg, kind });
+ctx.refreshLiveSnapshot = async () => {};
+ctx.apiFetch = async (url, opts) => {
+  const body = JSON.parse(opts.body);
+  calls.push({ url, method: opts.method, body });
+  if (failProtected && url.endsWith("/protected-paths")) throw new Error("invalid protected path");
+  return { ok: true };
+};
+vm.runInContext(`
+  appState.live.connected = true;
+  appState.live.projects = [{ project_id: "p1", config: { guardrails: {
+    max_run_duration_sec: 28800, default_task_timeout_sec: 90, protected_paths: ["docs/ROADMAP.md"],
+  } } }];
+  appState.live.mergeChecks = new Map([["p1", { scope_overlap_policy: "queue", cross_review: null }]]);
+`, ctx);
+const handlers = {}, fields = { disabled: false, hidden: false }, errorEl = { textContent: "" };
+const policyEl = { value: "queue" }, pathsEl = { value: "" }, hoursEl = { value: "8" };
+const timeoutEl = { value: "1.5" }, protectedEl = { value: "docs/ROADMAP.md" };
+const form = {
+  dataset: { projectId: "p1" }, isConnected: false, parentElement: null,
+  elements: { namedItem: (n) => ({
+    scope_overlap_policy: policyEl, cross_review_paths: pathsEl, max_run_hours: hoursEl,
+    default_task_timeout_min: timeoutEl, protected_paths: protectedEl,
+  }[n] || null) },
+  querySelector: (s) => ({ ".coordination-unavailable": { textContent: "" }, ".coordination-fields": fields, ".coordination-error": errorEl }[s] || null),
+  addEventListener: (ev, fn) => { handlers[ev] = fn; },
+};
+const slot = { innerHTML: "", firstElementChild: form, append: () => {} };
+ctx.renderCoordinationRulesForm(slot, "p1");
+const initialHtml = slot.innerHTML;
+
+// Submit without touching timeout (90s = 1.5m) or protected paths: neither new endpoint is called.
+policyEl.value = "reject";
+await handlers.submit({ preventDefault: () => {} });
+const callsAfterOtherSave = calls.slice();
+
+// Edit only protected paths: only /protected-paths is called.
+protectedEl.value = "  docs/** \\n\\n config.toml \\n";
+await handlers.submit({ preventDefault: () => {} });
+const callsAfterProtected = calls.slice(callsAfterOtherSave.length);
+
+// Out-of-range timeout: rejected with error, input preserved, no new requests.
+timeoutEl.value = "200";
+const beforeBadTimeout = calls.length;
+await handlers.submit({ preventDefault: () => {} });
+const badTimeoutError = errorEl.textContent;
+const badTimeoutKept = timeoutEl.value;
+const badTimeoutCallCount = calls.length - beforeBadTimeout;
+
+// Valid timeout change: only /default-task-timeout is called.
+timeoutEl.value = "45";
+const beforeGoodTimeout = calls.length;
+await handlers.submit({ preventDefault: () => {} });
+const callsAfterTimeout = calls.slice(beforeGoodTimeout);
+
+// Server 400 on /protected-paths: error shown and cleared input preserved.
+protectedEl.value = "";
+failProtected = true;
+await handlers.submit({ preventDefault: () => {} });
+const serverErrText = errorEl.textContent;
+const serverErrKept = protectedEl.value;
+failProtected = false;
+await handlers.submit({ preventDefault: () => {} });
+const clearedCall = calls[calls.length - 1];
+
+// Re-render after snapshot reflects saved values.
+vm.runInContext(`
+  appState.live.projects[0].config.guardrails.default_task_timeout_sec = 2700;
+  appState.live.projects[0].config.guardrails.protected_paths = [];
+`, ctx);
+ctx.renderCoordinationRulesForm(slot, "p1");
+const reopenedHtml = slot.innerHTML;
+
+process.stdout.write(JSON.stringify({
+  initialHtml, reopenedHtml, callsAfterOtherSave, callsAfterProtected,
+  badTimeoutError, badTimeoutKept, badTimeoutCallCount, callsAfterTimeout,
+  serverErrText, serverErrKept, clearedCall,
+}));
+""",
+        )
+        self.assertIn('name="default_task_timeout_min"', res["initialHtml"])
+        self.assertIn('step="any"', res["initialHtml"])
+        self.assertIn('value="1.5"', res["initialHtml"])
+        self.assertIn("docs/ROADMAP.md", res["initialHtml"])
+        self.assertNotIn("护栏", res["initialHtml"])
+
+        self.assertEqual(
+            [c["url"] for c in res["callsAfterOtherSave"]],
+            ["/api/live/projects/p1/scope-overlap-policy", "/api/live/projects/p1/cross-review"],
+        )
+        self.assertEqual(
+            [c for c in res["callsAfterProtected"] if "protected-paths" in c["url"] or "default-task-timeout" in c["url"]],
+            [{"url": "/api/live/projects/p1/protected-paths", "method": "PUT", "body": {"paths": ["docs/**", "config.toml"]}}],
+        )
+        self.assertIn("1", res["badTimeoutError"])
+        self.assertIn("120", res["badTimeoutError"])
+        self.assertEqual(res["badTimeoutKept"], "200")
+        self.assertEqual(res["badTimeoutCallCount"], 0)
+        self.assertEqual(
+            [c for c in res["callsAfterTimeout"] if "protected-paths" in c["url"] or "default-task-timeout" in c["url"]],
+            [{"url": "/api/live/projects/p1/default-task-timeout", "method": "PUT", "body": {"seconds": 2700}}],
+        )
+        self.assertEqual(res["serverErrText"], "invalid protected path")
+        self.assertEqual(res["serverErrKept"], "")
+        self.assertEqual(res["clearedCall"], {"url": "/api/live/projects/p1/protected-paths", "method": "PUT", "body": {"paths": []}})
+        self.assertIn('value="45"', res["reopenedHtml"])
+        self.assertNotIn("docs/ROADMAP.md", res["reopenedHtml"])
+
     def test_the_pr_card_says_where_pull_requests_go_and_asks_for_no_repository_or_token_a_login_covers(self) -> None:
         """F67: a project created from a GitHub address has its repository in that address and a token from the
         host's order, so the card names both and can be switched on as it is; another host gets no form at all."""

@@ -48,6 +48,8 @@ from ma_worker.win_job import ManagedProcess, spawn_managed_process
 
 logger = logging.getLogger(__name__)
 
+VALID_CLAUDE_EFFORTS = {"low", "medium", "high", "xhigh", "max"}
+
 DEFAULT_ALLOWED_TOOLS = (
     "Read", "Edit", "Write", "Glob", "Grep",
     "Bash(git status:*)", "Bash(git diff:*)", "Bash(git log:*)",
@@ -225,7 +227,8 @@ class ClaudeCodeCliAdapter(ExecutorAdapter):
         super().__init__(agent_id, max_concurrency=max_concurrency)
         self.claude_bin = claude_bin
         self.model_hint = model_hint.strip()
-        self.reasoning_effort = reasoning_effort.strip().lower()
+        eff = reasoning_effort.strip().lower()
+        self.reasoning_effort = eff if eff in VALID_CLAUDE_EFFORTS else ""
         if allowed_tools is not None and (
             not isinstance(allowed_tools, list)
             or any(not isinstance(tool, str) or not tool.strip() or tool.startswith("-") for tool in allowed_tools)

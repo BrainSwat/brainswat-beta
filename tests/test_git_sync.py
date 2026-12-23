@@ -9,6 +9,7 @@ import tempfile
 import threading
 import time
 import unittest
+import uuid
 from pathlib import Path
 from unittest import mock
 
@@ -346,13 +347,15 @@ class GitGatewayAndWorktreeTests(unittest.TestCase):
 
     def test_worker_git_ignores_host_credential_helpers(self) -> None:
         """A host `credential.helper store` must neither replay a stale token nor save the worker's token."""
+        # Unlike any other test's: a credential manager on the machine may still hold one for the same port.
+        token_ref = f"literal:tok-{uuid.uuid4().hex}"
         with tempfile.TemporaryDirectory() as tmp:
             tmp_path = Path(tmp)
             cfg = BrokerConfig(
                 host="127.0.0.1",
                 port=0,
                 data_dir=tmp_path / "broker",
-                worker_token_ref="literal:tok-worker",
+                worker_token_ref=token_ref,
                 hmac_secret_ref="literal:hmac-sec",
                 dashboard_token_ref="literal:tok-dash",
                 allow_loopback_dev=True,
@@ -404,7 +407,7 @@ class GitGatewayAndWorktreeTests(unittest.TestCase):
                 with mock.patch.dict(os.environ, host_env):
                     os.environ.pop("GIT_CONFIG_PARAMETERS", None)  # undo the test-session reset from conftest
                     daemon = WorkerDaemon(
-                        WorkerConfig(local_root=tmp_path / "worker", worker_token_ref="literal:tok-worker"),
+                        WorkerConfig(local_root=tmp_path / "worker", worker_token_ref=token_ref),
                         adapters={},
                     )
                     git_env = daemon._git_auth_env()

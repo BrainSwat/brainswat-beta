@@ -11,6 +11,7 @@ import asyncio
 import json
 import os
 import re
+import subprocess
 import tempfile
 import textwrap
 import unittest
@@ -29,7 +30,7 @@ from ma_broker.server import MAX_EVENTS_PER_AWAIT, create_broker_app
 from ma_broker.storage import BrokerStorage
 from ma_core.config import BrokerConfig, WorkerConfig
 from ma_worker.adapters.base import ExecutionInvocation, fresh_followup_prompt
-from ma_worker.adapters.agy_adapter import AgyCliOrSdkAdapter
+from ma_worker.adapters.agy_adapter import MAX_REFUSALS, AgyCliOrSdkAdapter
 from ma_worker.adapters.codex_adapter import CodexCliAdapter
 from ma_worker.brain_supervisor import WAKE_PROMPT
 from ma_worker.daemon import VERIFY_FIX_INTRO, WorkerDaemon, executor_role_guide
@@ -449,6 +450,14 @@ FAKE_AGY = textwrap.dedent(
     """\
     import json, os, sys
     argv = sys.argv[1:]
+    if "/config" in argv:  # real agy 1.6.2: a local command, no model call
+        if os.environ.get("FAKE_AGY_NO_SANDBOX"):
+            print(
+                "warning: --mode auto is not available: cannot create the sandbox's user namespace: "
+                "operation not permitted (EPERM); continuing in the default mode.", file=sys.stderr,
+            )
+        print("agentMode\\tauto\\nenableTerminalSandbox\\tfalse")
+        sys.exit(0)
     with open(os.environ["FAKE_AGY_LOG"], "a") as fh:
         fh.write(json.dumps({{"argv": argv}}) + "\\n")
     if "--resume" in argv and os.environ.get("FAKE_AGY_RESUME_FAILS"):
@@ -456,12 +465,28 @@ FAKE_AGY = textwrap.dedent(
         print("Error: conversation conv-round1 not found", file=sys.stderr, flush=True)
         sys.exit(1)
     print(json.dumps({{"event": "init", "conversation_id": "conv-round1"}}))
-    if os.environ.get("FAKE_AGY_DENIED"):
+    usage = {{}}
+    if os.environ.get("FAKE_AGY_USAGE"):
+        # real agy 1.6.2: each step reports its own tokens, the result the whole conversation's so far (B48)
+        step = {{"input_tokens": 100, "output_tokens": 10, "thinking_tokens": 4, "cache_read_tokens": 900}}
+        rounds = len(open(os.environ["FAKE_AGY_LOG"]).readlines())
+        usage = {{"num_turns": rounds, "usage": {{key: value * 2 * rounds for key, value in step.items()}}}}
+        for index in (1, 1, 3):  # one step reported twice
+            print(json.dumps({{"event": "step_update", "conversation_id": "conv-round1", "step_update": {{
+                "step_index": index, "step_type": "agent_response", "state": "DONE", "usage": step}}}}))
+        print(json.dumps({{"event": "result", "result": {{"response": "", "status": "SUCCESS", **usage}}}}), flush=True)
+    refused_rounds = int(os.environ.get("FAKE_AGY_DENIED_ROUNDS") or 99)
+    if os.environ.get("FAKE_AGY_DENIED") and len(open(os.environ["FAKE_AGY_LOG"]).readlines()) <= refused_rounds:
         # real agy 1.5.23 wording when a headless run hits a permission it cannot prompt for; exit code stays 0
-        print('jetski: no output produced — a tool required the "write_file" permission that headless mode '
-              'cannot prompt for, so it was auto-denied.', file=sys.stderr, flush=True)
+        denied = os.environ["FAKE_AGY_DENIED"]
+        if denied == "1":
+            denied = (
+                'jetski: no output produced — a tool required the "write_file" permission that headless mode '
+                'cannot prompt for, so it was auto-denied.'
+            )
+        print(denied, file=sys.stderr, flush=True)
         sys.exit(0)
-    print(json.dumps({{"event": "result", "result": {{"response": "done", "status": "DONE"}}}}))
+    print(json.dumps({{"event": "result", "result": {{"response": "done", "status": "DONE", **usage}}}}))
     """
 )
 
@@ -487,6 +512,8 @@ class AgyFixRoundTests(unittest.TestCase):
             output_summary_path=root / "art" / "summary.json", artifact_dir=root / "art", timeout_sec=30,
         )
         self.adapter = AgyCliOrSdkAdapter(agy_bin=str(fake))
+        # Whatever this machine runs: only the fake CLI says whether there is a sandbox.
+        self.enterContext(patch("ma_worker.adapters.agy_adapter._windows_build", lambda: None))
 
     async def _run_two_rounds(self) -> list[str]:
         kinds: list[str] = []
@@ -520,8 +547,80 @@ class AgyFixRoundTests(unittest.TestCase):
             self.assertIn("--sandbox", argv)
             self.assertEqual(argv[argv.index("--mode") + 1], "accept-edits")
             settings = json.loads(argv[argv.index("--settings") + 1])
-            self.assertEqual(settings, {"permissions": {"allow": ["command(*)", "mcp(ma-env/*)"]}})  # B73
+            # B169: with a `command(*)` rule AGY also approves commands that ask to leave the sandbox.
+            self.assertEqual(settings["toolPermission"], "proceed-in-sandbox")
+            allow = settings["permissions"]["allow"]
+            self.assertEqual(allow[:2], ["mcp(ma-env/*)", "read_url(*)"])  # B73; the sandbox's network (B189)
+            self.assertTrue(all(rule.startswith("read_file(") for rule in allow[2:]), allow)
             self.assertEqual(argv[argv.index("--add-dir") + 1], str(self.inv.artifact_dir))
+
+    def test_without_a_sandbox_commands_stay_allowed_and_the_profile_says_so(self) -> None:
+        # There AGY refuses every command under `proceed-in-sandbox`.
+        os.environ["FAKE_AGY_NO_SANDBOX"] = "1"
+        self.addCleanup(os.environ.pop, "FAKE_AGY_NO_SANDBOX", None)
+        asyncio.run(self._run_two_rounds())
+        for argv in self.calls():
+            settings = json.loads(argv[argv.index("--settings") + 1])
+            self.assertEqual(settings, {"permissions": {"allow": ["command(*)", "mcp(ma-env/*)", "read_url(*)"]}})
+        self.assertNotIn("sandbox", self.prompt_of(self.calls()[0]))
+        with patch("ma_worker.adapters.agy_adapter.shutil.which", lambda name, *a, **k: name):
+            detail = asyncio.run(self.adapter.probe()).health_detail
+        self.assertIn("without a sandbox on this machine: cannot create the sandbox's user namespace", detail)
+
+    def test_a_proxy_in_the_git_configuration_is_named_in_the_prompt(self) -> None:
+        worktree = self.inv.worktree_path
+        subprocess.run(["git", "init", "-q", "."], cwd=worktree, check=True)
+        for value, noted in (("", False), ("http://127.0.0.1:12080", True)):
+            subprocess.run(["git", "config", "http.proxy", value], cwd=worktree, check=True)
+            asyncio.run(self._run_two_rounds())
+            first, second = self.calls()[-2:]
+            self.assertEqual("-c http.proxy=" in self.prompt_of(first), noted)
+            self.assertNotIn("-c http.proxy=", self.prompt_of(second), "the session has read it")
+
+    def test_windows_before_11_24h2_has_no_sandbox(self) -> None:
+        for build, missing in ((19045, "it needs Windows 11 24H2 or later"), (26100, "")):
+            with patch("ma_worker.adapters.agy_adapter._windows_build", lambda build=build: build):
+                self.assertEqual(asyncio.run(AgyCliOrSdkAdapter(agy_bin=self.adapter.agy_bin).sandbox_missing()), missing)
+
+    def test_resumed_rounds_count_only_their_own_tokens(self) -> None:
+        # B48: the refused process and the one that goes on after it are round 1; the fix round is a third process.
+        os.environ.update(FAKE_AGY_USAGE="1", FAKE_AGY_DENIED="1", FAKE_AGY_DENIED_ROUNDS="1")
+        for name in ("FAKE_AGY_USAGE", "FAKE_AGY_DENIED", "FAKE_AGY_DENIED_ROUNDS"):
+            self.addCleanup(os.environ.pop, name, None)
+
+        async def rounds() -> list[dict]:
+            handle = await self.adapter.start(self.inv)
+            used = []
+            for feedback in ("[e2e] exit=1", None):
+                async for _ in self.adapter.stream_events(handle):
+                    pass
+                used.append(handle.backend_ref["usage"])
+                if feedback:
+                    handle = await self.adapter.send_followup(handle, feedback)
+            return used
+
+        one = {"input_tokens": 200, "output_tokens": 20, "cache_read_tokens": 1800, "reasoning_tokens": 8, "num_turns": 1}
+        self.assertEqual(asyncio.run(rounds()), [{key: value * 2 for key, value in one.items()}, one])
+        self.assertEqual(len(self.calls()), 3)
+
+    def test_a_refused_action_does_not_end_the_run(self) -> None:
+        os.environ.update(FAKE_AGY_DENIED="1", FAKE_AGY_DENIED_ROUNDS="1")
+        for name in ("FAKE_AGY_DENIED", "FAKE_AGY_DENIED_ROUNDS"):
+            self.addCleanup(os.environ.pop, name, None)
+
+        async def run_once():
+            handle = await self.adapter.start(self.inv)
+            kinds = [ev.kind async for ev in self.adapter.stream_events(handle)]
+            return kinds, await self.adapter.collect_summary(handle)
+
+        kinds, summary = asyncio.run(run_once())
+        first, second = self.calls()
+        self.assertEqual(second[second.index("--resume") + 1], "conv-round1")
+        self.assertIn("was refused", self.prompt_of(second))
+        self.assertIn(str(self.inv.output_summary_path), self.prompt_of(second))
+        self.assertEqual((kinds[-1], kinds.count("failed")), ("finished", 0))
+        self.assertEqual(summary.executor_status, "SUCCESS")
+        self.assertEqual(self.adapter.current_load, 0)
 
     def test_denied_action_fails_the_run_despite_exit_zero(self) -> None:
         os.environ["FAKE_AGY_DENIED"] = "1"
@@ -533,10 +632,115 @@ class AgyFixRoundTests(unittest.TestCase):
             return kinds, await self.adapter.collect_summary(handle)
 
         kinds, summary = asyncio.run(run_once())
+        self.assertEqual(len(self.calls()), 1 + MAX_REFUSALS)
         self.assertEqual(kinds[-1], "failed")
         self.assertEqual(summary.executor_status, "FAILED_EXECUTOR")
         self.assertIn("auto-denied", summary.summary)
         self.assertEqual(self.adapter.current_load, 0)
+
+    def test_denied_action_prepends_safe_advice(self) -> None:
+        self.addCleanup(os.environ.pop, "FAKE_AGY_DENIED", None)
+        real_read_denied = (
+            'jetski: no output produced — a tool required the "read_file" permission that headless mode '
+            'cannot prompt for, so it was auto-denied. Add an allow-rule under permissions.allow in '
+            'settings.json (e.g. read_file(<target>)). Alternatively, re-run with '
+            '--dangerously-skip-permissions to auto-approve all tools.'
+        )
+        cases = [
+            (
+                "real_read_placeholder",
+                real_read_denied,
+                "read_file",
+                None,
+                "read",
+            ),
+            (
+                "read_posix_path",
+                real_read_denied.replace("read_file(<target>)", "read_file(/data/spec.md)"),
+                "read_file",
+                "/data/spec.md",
+                "read",
+            ),
+            (
+                "read_windows_path_with_spaces",
+                real_read_denied.replace(
+                    "read_file(<target>)", r"read_file(C:\Users\me\My Docs\spec.md)"
+                ),
+                "read_file",
+                r"C:\Users\me\My Docs\spec.md",
+                "read",
+            ),
+            (
+                "write_file_denied",
+                real_read_denied.replace('"read_file"', '"write_file"').replace(
+                    "read_file(<target>)", "write_file(/etc/hosts)"
+                ),
+                "write_file",
+                "/etc/hosts",
+                "write",
+            ),
+            (
+                "mcp_denied",
+                real_read_denied.replace('"read_file"', '"mcp"').replace(
+                    "read_file(<target>)", "mcp(other/tool)"
+                ),
+                "mcp",
+                None,
+                "other",
+            ),
+            (
+                "unknown_action",
+                "jetski: no output produced — tool call was auto-denied.",
+                None,
+                None,
+                "other",
+            ),
+        ]
+
+        async def run_once():
+            handle = await self.adapter.start(self.inv)
+            kinds = [ev.kind async for ev in self.adapter.stream_events(handle)]
+            return handle, kinds, await self.adapter.collect_summary(handle)
+
+        for name, raw, action, expected_path, kind in cases:
+            with self.subTest(name=name):
+                os.environ["FAKE_AGY_DENIED"] = raw
+                handle, kinds, summary = asyncio.run(run_once())
+                self.assertEqual(kinds[-1], "failed")
+                self.assertEqual(summary.executor_status, "FAILED_EXECUTOR")
+                self.assertEqual(handle.backend_ref["permission_denied"], raw)
+                self.assertTrue(summary.summary.endswith(raw))
+                prefix = summary.summary[: -len(raw)]
+                self.assertTrue(prefix.strip())
+                self.assertIn("do not skip permission checks", prefix.lower())
+                self.assertNotIn("<target>", prefix)
+                self.assertNotIn("settings.json", prefix)
+                self.assertNotIn("outside the task workspace", prefix.lower())
+                if action:
+                    self.assertIn(action, prefix)
+                else:
+                    self.assertIn("an action", prefix.lower())
+                if expected_path:
+                    self.assertIn(expected_path, prefix)
+                if kind == "read":
+                    self.assertIn("workspace", prefix.lower())
+                    self.assertIn("task description", prefix.lower())
+                elif kind == "write":
+                    self.assertIn("workspace", prefix.lower())
+                    self.assertIn("read-only", prefix.lower())
+                    self.assertNotIn("task description", prefix.lower())
+                    self.assertNotIn("place the needed file", prefix.lower())
+                else:
+                    self.assertNotIn("workspace", prefix.lower())
+                    self.assertNotIn("other/tool", prefix)
+                    self.assertIn("not allow", prefix.lower())
+
+        for argv in self.calls():
+            self.assertNotIn("--dangerously-skip-permissions", argv)
+            self.assertIn("--sandbox", argv)
+            self.assertEqual(argv[argv.index("--mode") + 1], "accept-edits")
+            settings = json.loads(argv[argv.index("--settings") + 1])
+            self.assertNotIn("command(*)", settings["permissions"]["allow"])
 
     def test_failed_resume_falls_back_to_a_fresh_run_with_the_whole_task(self) -> None:
         os.environ["FAKE_AGY_RESUME_FAILS"] = "1"

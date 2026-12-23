@@ -255,6 +255,9 @@ function _renderInspectorBody(titleEl, bodyEl) {
     // An edge between a project and an environment, saved by an older version: it has no effect and nothing to
     // change it to, so it shows what is stored and says so.
     const inertEdge = isProjectEnvPair(sourceEntity, targetEntity);
+    const showInspectNote =
+      [sourceEntity?.kind, targetEntity?.kind].sort().join("+") === "agent+env" &&
+      edge.permission === "inspect-only";
     const permOptions = inertEdge
       ? [{ value: edge.permission, label: edge.permission }]
       : hasCurrentPerm
@@ -283,6 +286,7 @@ function _renderInspectorBody(titleEl, bodyEl) {
               (o) => `<option value="${o.value}" ${edge.permission === o.value ? "selected" : ""}>${esc(o.label)}</option>`
             ).join("")}
           </select>
+          ${showInspectNote ? `<div class="muted text-xs" id="edge-inspect-note" role="status">${esc(t("insp.edgeInspectNote"))}</div>` : ""}
         </div>
         ${inertEdge ? `<div class="muted text-xs" id="edge-inert-note" role="status">${esc(t("insp.projectEnvEdgeInert"))}</div>` : ""}
         <div class="inspector-summary-actions">
@@ -313,6 +317,7 @@ function _renderInspectorBody(titleEl, bodyEl) {
       edge.permission = e.target.value;
       scheduleSave();
       renderCanvas();
+      renderInspector();
     });
     bindTextInput("inp-edge-note", (v) => {
       edge.note = v;

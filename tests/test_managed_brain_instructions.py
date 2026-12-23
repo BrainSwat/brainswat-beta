@@ -126,7 +126,8 @@ async def test_rejected_managed_request_does_not_queue_instructions(studio):
     assert rejected.status_code == 409, rejected.text
     missing = await client.put("/api/live/brains/missing-brain/managed", json={"enabled": True})
     assert missing.status_code == 404, missing.text
-    assert await claim(client, worker_headers) == []
+    # Only the removal of what the activation wrote (B178), nothing about instructions.
+    assert [diag["kind"] for diag in await claim(client, worker_headers)] == ["unprovision_brain"]
 
 
 async def test_a_brains_instructions_hold_a_section_per_canvas_whichever_canvas_studio_shows(studio):

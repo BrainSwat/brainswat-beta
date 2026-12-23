@@ -316,6 +316,24 @@ async def test_one_open_run_per_conversation_and_archive_waits_for_it(broker):
 
 
 @pytest.mark.anyio
+async def test_the_state_says_how_much_the_plan_grew_while_additions_wait(broker):
+    scheduler, client, headers, _ = broker
+    cid = (await _create(client, headers))["conversation_id"]
+    run_id = scheduler.start_conversation_run(cid, goal="第一批")["run"]["run_id"]
+
+    async def state_after(*task_ids):
+        scheduler.submit_task_dag(project_id=PROJECT, run_id=run_id, brain_id=BRAIN,
+                                  tasks=[_task(run_id, task_id) for task_id in task_ids])
+        return (await _feed(client, headers, cid))["state"]
+
+    await state_after("p1")
+    assert "plan_growth" not in await state_after("a1", "a2")
+    state = await state_after("b1", "b2")
+    assert state["plan_growth"] == {"planned": 1, "added": 2, "waiting": 2}
+    assert [task["task_id"] for task in state["awaiting_approval"]] == ["b1", "b2"]
+
+
+@pytest.mark.anyio
 async def test_new_tasks_do_not_reopen_a_finished_run_beside_an_open_one(broker):
     scheduler, client, headers, app = broker
     cid = scheduler.create_conversation(project_id=PROJECT, brain_id=BRAIN, autonomy="suggest")["conversation_id"]

@@ -1,6 +1,6 @@
 # Contributing to BrainSwat
 
-This page is for anyone sending a change to BrainSwat for the first time: a developer, or a coding agent (Codex, Gemini CLI, Claude Code or another) that a developer pointed at this repository. It covers how to set up, which tests to run, which rules a change must not break, and what a pull request needs to contain.
+This page is for anyone sending a change to BrainSwat for the first time: a developer, or a coding agent (Codex, Gemini CLI, Claude Code or another) that a developer pointed at this repository. It covers how to set up, which tests to run, which rules a change must not break, and what a pull request needs to contain. If you are looking for something to work on, see [docs/good-first-tasks.md](docs/good-first-tasks.md) for self-contained starter tasks.
 
 ## The words used here
 

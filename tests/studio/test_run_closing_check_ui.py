@@ -162,6 +162,40 @@ process.stdout.write(JSON.stringify(vm.runInContext(`
         self.assertIn("收尾验收中", verifying["item"])
         self.assertIn("收尾验收没通过", failed["item"])
 
+    def test_chat_closing_check_card_renders_fallback_reason_in_zh_and_en(self) -> None:
+        """B172: closing_check card translates fallback reason codes in both zh and en, and stays plain without fallback."""
+        files = [str(JS_DIR / n) for n in ("i18n.js", "core.js", "chat.js")]
+        script = f"""
+const fs = require("fs"), vm = require("vm");
+const ctx = {{
+  document: {{ documentElement: {{ setAttribute: () => {{}}, getAttribute: () => null }},
+    getElementById: () => null, querySelector: () => null, addEventListener: () => {{}} }},
+  localStorage: {{ getItem: () => "zh", setItem: () => {{}} }},
+  Date, Math, Map, Set, Number, Array, JSON, String, Promise, Error, Object,
+  clearInterval: () => {{}}, setInterval: () => 0, clearTimeout: () => {{}}, setTimeout: () => 0,
+}};
+vm.createContext(ctx);
+for (const p of {json.dumps(files)}) vm.runInContext(fs.readFileSync(p, "utf8"), ctx);
+process.stdout.write(JSON.stringify(vm.runInContext(`
+  const plain = {{ seq: 1, kind: "closing_check", node_id: "n1" }};
+  const offline = {{ seq: 2, kind: "closing_check", node_id: "n2", preferred_node_id: "n1", fallback_reason: "offline" }};
+  const prep = {{ seq: 3, kind: "closing_check", node_id: "n2", preferred_node_id: "n1", fallback_reason: "prepare_unsupported" }};
+  setLang("zh", {{ persist: false, rerender: false }});
+  const zh = {{ plain: chatCardHtml(plain), offline: chatCardHtml(offline), prep: chatCardHtml(prep) }};
+  setLang("en", {{ persist: false, rerender: false }});
+  const en = {{ plain: chatCardHtml(plain), offline: chatCardHtml(offline), prep: chatCardHtml(prep) }};
+  ({{ zh, en }});
+`, ctx)));
+"""
+        proc = subprocess.run([NODE_BIN, "-e", script], capture_output=True, encoding="utf-8", check=False, timeout=15)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        res = json.loads(proc.stdout)
+        self.assertNotIn("chat-event-body", res["zh"]["plain"])
+        self.assertIn("原计划在 n1 上跑（离线），已改用 n2", res["zh"]["offline"])
+        self.assertIn("原计划在 n1 上跑（不支持准备环境命令），已改用 n2", res["zh"]["prep"])
+        self.assertIn("Planned for n1 (offline); running on n2 instead", res["en"]["offline"])
+        self.assertIn("Planned for n1 (does not support prepare commands); running on n2 instead", res["en"]["prep"])
+
 
 if __name__ == "__main__":
     unittest.main()

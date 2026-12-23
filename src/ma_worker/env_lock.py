@@ -87,7 +87,13 @@ def clamp_wait_sec(wait_sec: Any) -> int:
 
 
 def write_env_lock_context(
-    local_root: Path, *, task_id: str, lease_id: str, hmac_secret: str, now: float | None = None,
+    local_root: Path,
+    *,
+    task_id: str,
+    lease_id: str,
+    hmac_secret: str,
+    attempt_no: int | None = None,
+    now: float | None = None,
 ) -> Path:
     """Write the task's lock context (owner-only) and drop ones older than a day; return its path."""
     folder = local_root / ENV_LOCK_CONTEXT_DIR
@@ -101,10 +107,15 @@ def write_env_lock_context(
     path = folder / f"{safe}.json"
     with contextlib.suppress(FileNotFoundError):
         path.unlink()
+    payload: dict[str, Any] = {
+        "task_id": task_id,
+        "lease_id": lease_id,
+        "token": env_lock_token(hmac_secret, task_id, lease_id),
+    }
+    if attempt_no is not None:
+        payload["attempt_no"] = int(attempt_no)
     with open_secret_file(path, flags=os.O_EXCL) as handle:
-        handle.write(json.dumps({
-            "task_id": task_id, "lease_id": lease_id, "token": env_lock_token(hmac_secret, task_id, lease_id),
-        }))
+        handle.write(json.dumps(payload))
     return path.resolve()
 
 
@@ -248,6 +259,12 @@ def env_lock_client(context_path: str | Path | None, broker_url: str) -> EnvLock
 _abandoned: set[asyncio.Task[Any]] = set()
 
 
+async def settle_abandoned(*, timeout_sec: float) -> None:
+    """Before the loop ends: let those calls give their holds back, so that others need not wait for them to expire."""
+    if _abandoned:
+        await asyncio.wait(set(_abandoned), timeout=timeout_sec)
+
+
 async def run_with_env_lock(
     client: EnvLockClient | None,
     env_id: str,
@@ -259,7 +276,7 @@ async def run_with_env_lock(
     """Run `work` while holding the Env's lock and return its result plus `env_lock`, or the reason it did not run.
 
     When the tool call is cancelled while it waits, it leaves the queue. When it is cancelled while `work` runs, the
-    command itself cannot be recalled, so the hold is kept until `work` ends. Outside a task (`client` is None) a
+    command goes on and the hold is kept until `work` ends, which includes ending a timed-out command on the Env. Outside a task (`client` is None) a
     shared call runs without the lock and an exclusive one is refused, since nothing would keep others off the Env.
     """
     if client is None:

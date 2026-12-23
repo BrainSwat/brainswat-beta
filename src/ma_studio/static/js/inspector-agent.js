@@ -48,15 +48,35 @@ function _renderAgentQuotaBarHtml(agentId) {
 async function revokeLiveBrain(brainId, agent) {
   if (!brainId || !confirm(t("inspAgent.revokeConfirm", { id: brainId }))) return;
   try {
-    await apiFetch(`/api/live/brains/${encodeURIComponent(brainId)}/revoke`, { method: "POST" });
+    const revoked = await apiFetch(`/api/live/brains/${encodeURIComponent(brainId)}/revoke`, { method: "POST" });
     if (agent) agent.brain_ready = false;
     await saveNow();
     await refreshLiveSnapshot({ silent: true });
     renderAll({ forceInspector: true });
     showToast(t("inspAgent.revokedToast", { id: brainId }), "warn");
+    for (const cleanup of revoked.cleanups || []) reportBrainCleanup(cleanup);
   } catch (err) {
     showToast(t("inspAgent.revokeFailedToast", { message: err.message }), "error");
   }
+}
+
+/** B178: the machine removes the entry activation wrote into the CLI's configuration; say how that ended. */
+async function reportBrainCleanup({ diag_id: diagId, node_id: nodeId }) {
+  let diag = null;
+  for (let tick = 0; tick < 20; tick += 1) {
+    await new Promise((resolve) => setTimeout(resolve, 1000));
+    try {
+      diag = await apiFetch(`/api/live/diagnostics/${encodeURIComponent(diagId)}`);
+    } catch {
+      continue;
+    }
+    if (diag.status === "PASSED" || diag.status === "FAILED") break;
+  }
+  if (diag?.status === "PASSED") showToast(t("inspAgent.revokeCleanedToast", { node: nodeId }), "success");
+  else if (diag?.status === "FAILED") {
+    const reason = (diag.result?.checks || []).find((check) => !check.passed)?.detail || diag.result?.summary || "";
+    showToast(t("inspAgent.revokeCleanupFailedToast", { node: nodeId, reason }), "error");
+  } else showToast(t("inspAgent.revokeCleanupWaitingToast", { node: nodeId }), "warn");
 }
 
 /* B76: the account label the operator gave this executor, from the node's stored configuration. */
@@ -92,7 +112,8 @@ function renderAgentInspector(titleEl, bodyEl, agent, placed, canvas) {
   const isBrainSection = Boolean(roleInfo.isBrain || agent.role === "brain" || liveBrain);
   const isBrainActive = Boolean(liveBrain && !liveBrain.revoked_at);
   const isBrainStalled = Boolean(isBrainActive && liveBrain.stalled);
-  const productLabel = typeof formatAgentProductLabel === "function" ? formatAgentProductLabel(agent, liveBrainWorker) : resolveAgentProviderType(agent, liveBrainWorker);
+  const providerType = resolveAgentProviderType(agent, liveBrainWorker);
+  const productLabel = typeof formatAgentProductLabel === "function" ? formatAgentProductLabel(agent, liveBrainWorker) : providerType;
   const hostWorkerId = typeof resolveAgentWorkerNodeId === "function" ? resolveAgentWorkerNodeId(agent) : brainNodeId;
   const metaLine = [productLabel, hostWorkerId].filter(Boolean).join(" · ");
   const taskEntries = typeof computeExecutionOverlay === "function" ? (computeExecutionOverlay()?.agentTasksMap?.get(agent.id) || []) : [];
@@ -125,7 +146,9 @@ function renderAgentInspector(titleEl, bodyEl, agent, placed, canvas) {
             providerType: agent.provider?.type,
           })
         : rawCurModel;
-    const curEffort = (agent.provider?.reasoning_effort ?? liveBrainWorker?.reasoning_effort ?? "").trim();
+    const savedEffort = (agent.provider?.reasoning_effort ?? liveBrainWorker?.reasoning_effort ?? "").trim();
+    const curEffort = effectiveEffort(providerType, savedEffort);
+    const invalidEffort = providerType !== "acp" && savedEffort && !curEffort;
     const unlistedModel = Boolean(curModel) && !mergedModels.includes(curModel);
     const isCustomModel = allowsCustomModel && unlistedModel;
     const invalidModel = !allowsCustomModel && unlistedModel;
@@ -152,11 +175,14 @@ function renderAgentInspector(titleEl, bodyEl, agent, placed, canvas) {
         </div>
         <div class="form-group">
           <label class="form-label" for="inp-reasoning-effort">${esc(t("inspAgent.effortLabel"))}</label>
-          <select id="inp-reasoning-effort" class="select">
-            ${EFFORT_OPTIONS.map(
-              (o) => `<option value="${o.value}" ${curEffort === o.value ? "selected" : ""}>${esc(o.label)}</option>`
+          <select id="inp-reasoning-effort" class="select"${invalidEffort ? ' aria-invalid="true" aria-describedby="effort-error" style="color:var(--danger-ink)"' : ""}>
+            ${invalidEffort ? `<option value="${esc(savedEffort)}" selected disabled>${esc(savedEffort)}</option>` : ""}
+            ${effortOptionsFor(providerType).map(
+              (o) => `<option value="${o.value}" ${!invalidEffort && curEffort === o.value ? "selected" : ""}>${esc(o.label)}</option>`
             ).join("")}
           </select>
+          ${invalidEffort ? `<div id="effort-error" class="text-xs" style="color:var(--danger-ink)">${esc(t("inspAgent.effortUnavailable", { cli: productLabel, effort: savedEffort }))}</div>` : ""}
+          ${providerType === "acp" ? `<div class="muted text-xs">${esc(t("inspAgent.effortAcp"))}</div>` : ""}
         </div>
       </div>
     `;
@@ -185,6 +211,7 @@ function renderAgentInspector(titleEl, bodyEl, agent, placed, canvas) {
         <button id="btn-agent-open-session" type="button" class="btn btn-secondary btn-sm" ${sessionTarget && appState.live.connected ? "" : "disabled"} title="${esc(sessionTarget ? t("inspAgent.openSessionTitle") : t("inspAgent.noSessionTitle"))}">${esc(t("inspAgent.openSessionBtn"))}</button>
         ${brainSummaryBtnHtml}
       </div>
+      ${brainNewIdNoteHtml(agent)}
     </div>`;
 
   const brainCardHtml = `
@@ -254,7 +281,7 @@ function renderAgentInspector(titleEl, bodyEl, agent, placed, canvas) {
         <label class="form-label">Agent Provider</label>
         <select id="inp-provider" class="select">
           ${(() => {
-            const effProvider = resolveAgentProviderType(agent, liveBrainWorker);
+            const effProvider = providerType;
             const providerOptions =
               effProvider && !PROVIDER_OPTIONS.includes(effProvider)
                 ? [...PROVIDER_OPTIONS, effProvider]
@@ -526,7 +553,7 @@ function renderAgentInspector(titleEl, bodyEl, agent, placed, canvas) {
           t("inspAgent.hotSyncModelToast", {
             agent: liveBrainWorker.agent_id,
             model: payload.model_hint || t("inspAgent.defaultVal"),
-            effort: payload.reasoning_effort || t("inspAgent.defaultVal"),
+            effort: effectiveEffort(providerType, payload.reasoning_effort) || t("inspAgent.defaultVal"),
           }),
           "success"
         );
@@ -578,6 +605,15 @@ function renderAgentInspector(titleEl, bodyEl, agent, placed, canvas) {
     renderInspector();
   });
 
+  function clearInvalidOption(select, errorId) {
+    if (!select.getAttribute?.("aria-invalid")) return;
+    document.getElementById(errorId)?.classList.add("hidden");
+    select.removeAttribute("aria-invalid");
+    select.removeAttribute("aria-describedby");
+    select.style.removeProperty("color");
+    select.querySelector("option:disabled")?.remove();
+  }
+
   document.getElementById("sel-model-hint")?.addEventListener("change", async (e) => {
     const val = e.target.value;
     const customInp = document.getElementById("inp-model-custom");
@@ -587,14 +623,7 @@ function renderAgentInspector(titleEl, bodyEl, agent, placed, canvas) {
       return;
     }
     customInp?.classList.add("hidden");
-    const modelError = document.getElementById("model-hint-error");
-    if (modelError && e.target.getAttribute?.("aria-invalid")) {
-      modelError.classList.add("hidden");
-      e.target.removeAttribute("aria-invalid");
-      e.target.removeAttribute("aria-describedby");
-      e.target.style.removeProperty("color");
-      e.target.querySelector("option:disabled")?.remove();
-    }
+    clearInvalidOption(e.target, "model-hint-error");
     agent.provider = agent.provider || { type: "custom_cli" };
     agent.provider.model_hint = val;
     scheduleSave();
@@ -610,6 +639,7 @@ function renderAgentInspector(titleEl, bodyEl, agent, placed, canvas) {
   });
   document.getElementById("inp-reasoning-effort")?.addEventListener("change", async (e) => {
     agent.provider = agent.provider || { type: "custom_cli" };
+    clearInvalidOption(e.target, "effort-error");
     agent.provider.reasoning_effort = e.target.value;
     scheduleSave();
     renderCanvas();

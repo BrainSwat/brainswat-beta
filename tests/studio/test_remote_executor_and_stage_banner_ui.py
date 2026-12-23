@@ -130,6 +130,30 @@ vm.runInContext("saveNow = async () => {{}}; showToast = () => {{}};", ctx);
         self.assertEqual(win_claude["connector"]["probe_target"], "100.100.20.2")
         self.assertEqual(win_claude["connector"]["host_env_id"], "env-win-desktop")
 
+    def test_effort_options_match_worker_adapters(self) -> None:
+        from ma_worker.adapters.agy_adapter import VALID_AGY_EFFORTS
+        from ma_worker.adapters.claude_code_adapter import VALID_CLAUDE_EFFORTS
+        from ma_worker.adapters.codex_adapter import VALID_CODEX_EFFORTS
+
+        result = _run_node(f"""
+const fs = require("fs"), vm = require("vm");
+const ctx = vm.createContext({{ document: {{ addEventListener() {{}} }}, URLSearchParams }});
+for (const file of {json.dumps([str(JS_DIR / n) for n in ("i18n.js", "core.js")])})
+  vm.runInContext(fs.readFileSync(file, "utf8"), ctx);
+process.stdout.write(vm.runInContext(`JSON.stringify({{
+  table: EFFORTS_BY_PROVIDER,
+  options: Object.fromEntries(["claude_code", "agy", "codex", "acp", "custom_cli"].map(type =>
+    [type, effortOptionsFor(type).map(o => o.value)])),
+}})`, ctx));
+""")
+        for provider, levels in (
+            ("agy", VALID_AGY_EFFORTS), ("claude_code", VALID_CLAUDE_EFFORTS), ("codex", VALID_CODEX_EFFORTS),
+        ):
+            self.assertCountEqual(result["table"][provider], levels)
+            self.assertCountEqual(result["options"][provider], ["", *levels])
+        self.assertEqual(result["options"]["acp"], [""])
+        self.assertEqual(result["options"]["custom_cli"], ["", "low", "medium", "high", "xhigh", "max", "ultra"])
+
     def test_executor_model_choices_and_sync_errors(self) -> None:
         files = [str(JS_DIR / n) for n in ("i18n.js", "core.js", "live.js", "prompt-editor.js", "inspector-agent.js")]
         script = f"""
@@ -255,7 +279,25 @@ vm.runInContext("saveNow = async () => {{}}; scheduleSave = () => {{}}; showToas
     renderAgentInspector(titleEl, bodyEl, agent, appState.data.canvases[0].cards[0], appState.data.canvases[0]);
     await els["inp-model-custom"].dispatch("change", "claude-opus-5-5");
 
-    return {{ modelAfterEffortSync, modelAfterRealSelect, customHtml, reportedHtml, notSent, sentAgain: modelSyncErrorHtml(agent.id), claudeHtml: bodyEl.innerHTML }};
+    const claudeHtml = bodyEl.innerHTML;
+    const sentAgain = modelSyncErrorHtml(agent.id);
+
+    // A legacy custom card inherits its live Claude executor's effort limits.
+    for (const key of Object.keys(els)) delete els[key];
+    agent.provider = {{ type: "custom_cli", reasoning_effort: "ultra" }};
+    renderAgentInspector(titleEl, bodyEl, agent, appState.data.canvases[0].cards[0], appState.data.canvases[0]);
+    const legacyHtml = bodyEl.innerHTML;
+    await els["sel-model-hint"].dispatch("change", "opus");
+    const savedEffort = agent.provider.reasoning_effort;
+    const syncToast = toasts.at(-1);
+    const select = els["inp-reasoning-effort"];
+    select.getAttribute = () => "true";
+    select.removeAttribute = () => {{}};
+    select.style = {{ removeProperty() {{}} }};
+    await select.dispatch("change", "max");
+    const warningHidden = els["effort-error"].classList.contains("hidden");
+    return {{ modelAfterEffortSync, modelAfterRealSelect, customHtml, reportedHtml, notSent, sentAgain, claudeHtml,
+              legacyHtml, savedEffort, syncToast, warningHidden }};
   }})()`, ctx);
   process.stdout.write(JSON.stringify({{ ...res, apiCalls, toasts }}));
 }})();
@@ -263,7 +305,7 @@ vm.runInContext("saveNow = async () => {{}}; scheduleSave = () => {{}}; showToas
         res = _run_node(script)
         self.assertEqual(res["modelAfterEffortSync"], "")
         self.assertEqual(res["modelAfterRealSelect"], "gpt-5.3-codex")
-        self.assertEqual(len(res["apiCalls"]), 4)
+        self.assertEqual(len(res["apiCalls"]), 6)
         self.assertEqual(res["apiCalls"][0]["body"]["model_hint"], "")
         self.assertEqual(res["apiCalls"][0]["body"]["reasoning_effort"], "high")
         self.assertEqual(res["apiCalls"][1]["body"]["model_hint"], "gpt-5.3-codex")
@@ -289,6 +331,16 @@ vm.runInContext("saveNow = async () => {{}}; scheduleSave = () => {{}}; showToas
         self.assertNotIn('id="model-hint-error"', res["claudeHtml"])
         self.assertEqual(res["apiCalls"][3]["body"]["executor_type"], "claude_code")
         self.assertEqual(res["apiCalls"][3]["body"]["model_hint"], "claude-opus-5-5")
+
+        self.assertNotIn('value="ultra"', res["claudeHtml"])
+        self.assertIn('<option value="ultra" selected disabled>ultra</option>', res["legacyHtml"])
+        self.assertIn("不接受 ultra，现在按 CLI 的默认强度运行", res["legacyHtml"])
+        self.assertEqual(res["savedEffort"], "ultra")
+        self.assertEqual(res["apiCalls"][4]["body"]["model_hint"], "opus")
+        self.assertEqual(res["syncToast"]["kind"], "success")
+        self.assertIn("强度=默认", res["syncToast"]["message"])
+        self.assertTrue(res["warningHidden"])
+        self.assertEqual(res["apiCalls"][5]["body"]["reasoning_effort"], "max")
 
     def test_acp_model_dropdown_shows_probed_models_default_refresh_and_failure_reason(self) -> None:
         files = [str(JS_DIR / n) for n in ("i18n.js", "core.js", "live.js", "prompt-editor.js", "inspector-agent.js")]
@@ -363,6 +415,7 @@ vm.runInContext("saveNow = async () => {{}}; scheduleSave = () => {{}}; showToas
 """
         res = _run_node(script)
         probed = res["probedHtml"]
+        self.assertIn("ACP 没有推理强度设置", probed)
         self.assertIn('<option value="" selected>默认（opencode/big-pickle）</option>', probed)
         self.assertIn('<option value="opencode/flint"', probed)
         self.assertIn('id="btn-refresh-models"', probed)

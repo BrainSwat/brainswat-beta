@@ -20,7 +20,6 @@ the remote side needs POSIX `sh`, `tar`, `find`, `stat`, `sha256sum` and `xargs`
 from __future__ import annotations
 
 import hashlib
-import json
 import os
 import posixpath
 import shlex
@@ -30,13 +29,14 @@ import tarfile
 import tempfile
 import threading
 import time
+import uuid
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 from typing import IO, Any
 
-from ma_core.config import utc_now_iso
 from ma_core.security import redact_secrets
+from ma_worker.env_log import write_env_log
 
 DEFAULT_MAX_FILES = 20000
 DEFAULT_MAX_MB = 512
@@ -636,38 +636,11 @@ def download(ctx: TransferContext, remote_path: str, local_dir: str) -> dict[str
     )
 
 
-# --- audit -----------------------------------------------------------------------------------------------------------
-
-
-_AUDIT_LOCK = threading.Lock()
-
-
-def record_audit(audit_file: Path | None, record: dict[str, Any]) -> None:
-    """One JSON line per call: who, which Env, paths, counts, bytes and the manifest hash. Never file contents."""
-    if audit_file is None:
-        return
-    keep = (
-        "op", "env_id", "local_path", "remote_path", "files_sent", "bytes_sent", "files_received", "bytes_received",
-        "unchanged", "deleted", "skipped_non_regular", "manifest_sha256", "elapsed_ms", "ok", "error",
-    )
-    line = {"at": utc_now_iso(), "agent_id": record.get("agent_id", ""), **{k: record[k] for k in keep if k in record}}
-    for key in ("env_id", "local_path", "remote_path", "error"):  # caller-supplied text
-        if key in line:
-            line[key] = str(line[key])[:500]
-    try:
-        with _AUDIT_LOCK:
-            audit_file.parent.mkdir(parents=True, exist_ok=True)
-            with audit_file.open("a", encoding="utf-8", errors="replace") as fh:
-                fh.write(json.dumps(line, ensure_ascii=False) + "\n")
-    except OSError:
-        pass
-
-
 # --- MCP tools -------------------------------------------------------------------------------------------------------
 
 
 def register_transfer_tools(
-    mcp: Any, reader: Any, *, worktree: Path | None, audit_file: Path | None, lock_context: Path | None = None,
+    mcp: Any, reader: Any, *, worktree: Path | None, log_dir: Path | None = None, lock_context: Path | None = None,
 ) -> None:
     """Add the three transfer tools to the `ma-env` server. Descriptions are static (cached prompt prefix).
 
@@ -710,21 +683,133 @@ def register_transfer_tools(
     async def run(op: str, env_id: str, call: Callable[[TransferContext], dict[str, Any]], timeout_sec: int, **paths: str) -> dict[str, Any]:
         # No agent_id argument on these tools: the agent is the one the Worker launched this server for.
         aid = reader.resolve_agent_id(None)
+        call_id = uuid.uuid4().hex[:12]
         try:
             target = gate(env_id, aid)
-            ctx = TransferContext(target, worktree, timeout_sec)  # type: ignore[arg-type]
-            result = await run_with_env_lock(
-                env_lock_client(lock_context, reader.broker_url()), str(target.get("id") or target.get("env_id") or env_id),
-                lambda: asyncio.to_thread(call, ctx), exclusive=bool(target.get("exclusive_only")),
+        except TransferError as exc:
+            err = str(exc).encode("utf-8", errors="replace").decode("utf-8")
+            result = {"ok": False, "op": op, "env_id": env_id, **paths, "error": err}
+            write_env_log(
+                log_dir,
+                {**result, "phase": "end", "call_id": call_id, "agent_id": aid, "outcome": "denied"},
+                lock_context=lock_context,
             )
-            result = {"op": op, **({} if result["ok"] else paths), **result}  # not run: the Env is busy or the lock failed
-        except (TransferError, EnvLockError) as exc:
-            result = {"ok": False, "op": op, "env_id": env_id, **paths, "error": str(exc)}
-        except (OSError, ValueError) as exc:  # a local disk error, or a path no file system accepts
-            result = {"ok": False, "op": op, "env_id": env_id, **paths, "error": f"Transfer failed: {exc}"}
-        if not result["ok"]:  # file names may hold bytes that are not UTF-8
-            result["error"] = result["error"].encode("utf-8", errors="replace").decode("utf-8")
-        record_audit(audit_file, {**result, "agent_id": aid})
+            return result
+
+        lock_env_id = str(target.get("id") or target.get("env_id") or env_id)
+        try:
+            lock = env_lock_client(lock_context, reader.broker_url())
+        except EnvLockError as exc:
+            err = str(exc).encode("utf-8", errors="replace").decode("utf-8")
+            result = {"ok": False, "op": op, "env_id": env_id, **paths, "error": err}
+            write_env_log(
+                log_dir,
+                {**result, "env_id": lock_env_id, "phase": "end", "call_id": call_id, "agent_id": aid, "outcome": "lock_error"},
+                lock_context=lock_context,
+            )
+            return result
+
+        ctx = TransferContext(target, worktree, timeout_sec)  # type: ignore[arg-type]
+        ran = False
+
+        async def work() -> dict[str, Any]:
+            nonlocal ran
+            ran = True
+            started = time.perf_counter()
+            write_env_log(
+                log_dir,
+                {"op": op, "phase": "start", "call_id": call_id, "agent_id": aid, "env_id": lock_env_id, **paths},
+                lock_context=lock_context,
+            )
+            try:
+                res = await asyncio.to_thread(call, ctx)
+            except TransferError as exc:
+                msg_text = str(exc).encode("utf-8", errors="replace").decode("utf-8")
+                outcome = "timeout" if "timed out" in msg_text.lower() else "failed"
+                duration_ms = int((time.perf_counter() - started) * 1000)
+                res = {"ok": False, "op": op, "env_id": env_id, **paths, "error": msg_text}
+                write_env_log(
+                    log_dir,
+                    {
+                        **res,
+                        "env_id": lock_env_id,
+                        "phase": "end",
+                        "call_id": call_id,
+                        "agent_id": aid,
+                        "outcome": outcome,
+                        "duration_ms": duration_ms,
+                    },
+                    lock_context=lock_context,
+                )
+                return res
+            except (OSError, ValueError) as exc:  # a local disk error, or a path no file system accepts
+                msg_text = f"Transfer failed: {exc}".encode("utf-8", errors="replace").decode("utf-8")
+                duration_ms = int((time.perf_counter() - started) * 1000)
+                res = {"ok": False, "op": op, "env_id": env_id, **paths, "error": msg_text}
+                write_env_log(
+                    log_dir,
+                    {
+                        **res,
+                        "env_id": lock_env_id,
+                        "phase": "end",
+                        "call_id": call_id,
+                        "agent_id": aid,
+                        "outcome": "failed",
+                        "duration_ms": duration_ms,
+                    },
+                    lock_context=lock_context,
+                )
+                return res
+            except BaseException as exc:
+                duration_ms = int((time.perf_counter() - started) * 1000)
+                write_env_log(
+                    log_dir,
+                    {
+                        "op": op,
+                        "phase": "end",
+                        "call_id": call_id,
+                        "agent_id": aid,
+                        "env_id": lock_env_id,
+                        **paths,
+                        "ok": False,
+                        "outcome": "error",
+                        "duration_ms": duration_ms,
+                        "error": str(exc),
+                    },
+                    lock_context=lock_context,
+                )
+                raise
+
+            duration_ms = res.get("elapsed_ms")
+            if not isinstance(duration_ms, int):
+                duration_ms = int((time.perf_counter() - started) * 1000)
+            write_env_log(
+                log_dir,
+                {
+                    **res,
+                    "env_id": lock_env_id,
+                    "phase": "end",
+                    "call_id": call_id,
+                    "agent_id": aid,
+                    "outcome": "ok",
+                    "duration_ms": duration_ms,
+                },
+                lock_context=lock_context,
+            )
+            return res
+
+        result = await run_with_env_lock(lock, lock_env_id, work, exclusive=bool(target.get("exclusive_only")))
+        if not ran:
+            result = {"op": op, **paths, **result}
+            if not result.get("ok") and "error" in result:
+                result["error"] = str(result["error"]).encode("utf-8", errors="replace").decode("utf-8")
+            outcome = "busy" if result.get("busy") else "lock_error"
+            write_env_log(
+                log_dir,
+                {**result, "env_id": lock_env_id, "phase": "end", "call_id": call_id, "agent_id": aid, "outcome": outcome},
+                lock_context=lock_context,
+            )
+            return result
         return {**result, "executed_via": reader.node_id() or "local"} if result.get("ok") else result
 
     annotations = ToolAnnotations(read_only_hint=False, destructive_hint=False, idempotent_hint=True, open_world_hint=False)

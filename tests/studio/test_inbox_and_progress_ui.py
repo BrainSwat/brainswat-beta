@@ -181,6 +181,54 @@ process.stdout.write(JSON.stringify(out));
         self.assertEqual(res["brainStalledQuota"]["title"], "Brain brain-1 额度用完，约 14:30 恢复")
         self.assertEqual([a["label"] for a in res["brainStalledQuota"]["actions"]], ["叫醒 Brain"])
 
+    def test_awaiting_approval_plan_growth_reason_zh_and_en(self) -> None:
+        files = [str(JS_DIR / n) for n in ("i18n.js", "core.js", "live.js", "inbox.js")]
+        script = f"""
+const fs = require("fs"), vm = require("vm");
+const ctx = {{
+  document: {{ getElementById: () => null, addEventListener: () => {{}} }},
+  Date, Math, Map, Set, Number, Array, JSON, URLSearchParams,
+  clearInterval: () => {{}}, setInterval: () => 0, clearTimeout: () => {{}}, setTimeout: () => 0,
+}};
+vm.createContext(ctx);
+for (const p of {json.dumps(files)}) vm.runInContext(fs.readFileSync(p, "utf8"), ctx);
+const out = vm.runInContext(`(() => {{
+  const growthItem = {{
+    kind: "awaiting_approval", run_id: "r1", run_title: "批次一", task_count: 2,
+    reason: {{ kind: "plan_growth", planned: 6, added: 3, waiting: 2 }},
+    actions: [{{ id: "approve", method: "POST", path: "/api/live/runs/r1/approve-dag", body: {{}} }}],
+  }};
+  const zeroAddedItem = {{
+    kind: "awaiting_approval", run_id: "r1", task_count: 4,
+    reason: {{ kind: "plan_growth", planned: 2, added: 0, waiting: 4 }},
+    actions: [],
+  }};
+  const suggestItem = {{
+    kind: "awaiting_approval", run_id: "r2", run_title: "建议批次", task_count: 3,
+    actions: [],
+  }};
+  setLang("zh");
+  const zhGrowth = formatInboxItem(growthItem);
+  const zhZero = formatInboxItem(zeroAddedItem);
+  const zhSuggest = formatInboxItem(suggestItem);
+  setLang("en");
+  const enGrowth = formatInboxItem(growthItem);
+  const enSuggest = formatInboxItem(suggestItem);
+  return {{ zhGrowth, zhZero, zhSuggest, enGrowth, enSuggest }};
+}})()`, ctx);
+process.stdout.write(JSON.stringify(out));
+"""
+        res = _run_node(script)
+        self.assertEqual(res["zhGrowth"]["title"], "计划变大，等你批准")
+        self.assertEqual(res["zhGrowth"]["desc"], "批次「批次一」 · 原计划 6 个任务，已追加 3 个，这次再加 2 个")
+        self.assertEqual(res["zhZero"]["desc"], "原计划 2 个任务，已追加 0 个，这次再加 4 个")
+        self.assertEqual(res["zhSuggest"]["title"], "Brain 拆好了任务，等你批准")
+        self.assertEqual(res["zhSuggest"]["desc"], "批次「建议批次」 · 3 个待批准任务")
+        self.assertEqual(res["enGrowth"]["title"], "Plan grew, awaiting your approval")
+        self.assertEqual(res["enGrowth"]["desc"], 'Run "批次一" · Original plan: 6 task(s), 3 added, 2 more now')
+        self.assertEqual(res["enSuggest"]["title"], "Brain planned tasks, awaiting your approval")
+        self.assertEqual(res["enSuggest"]["desc"], 'Run "建议批次" · 3 task(s) awaiting approval')
+
     def test_inbox_rendering_topbar_count_navigation_and_action_dispatch(self) -> None:
         files = [str(JS_DIR / n) for n in ("i18n.js", "core.js", "live.js", "modes.js", "inbox.js")]
         script = f"""

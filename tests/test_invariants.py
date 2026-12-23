@@ -18,6 +18,7 @@ import tempfile
 import threading
 import time
 import unittest
+from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from datetime import datetime, timedelta, timezone
@@ -2042,7 +2043,7 @@ class AtomicClaimTests(InvariantTestCase):
     def test_same_batch_overlapping_tasks_wait_in_submission_order(self) -> None:
         first_id, later_id = "zz-first", "aa-later"
         first, later = [
-            sample_task(project_id=PID, run_id=self.run_id, task_id=task_id, title=task_id, sandbox_mode="read-only")
+            sample_task(project_id=PID, run_id=self.run_id, task_id=task_id, title=task_id)
             for task_id in (first_id, later_id)
         ]
         first["scope"] = {"paths": ["src/**"]}
@@ -2057,7 +2058,9 @@ class AtomicClaimTests(InvariantTestCase):
 
         self.sched.submit_report(make_report(claim, idempotency_key=first_id))
         self.assertEqual(self.claim(), [])
-        self.assertTrue(self.sched.accept_and_merge_task(project_id=PID, task_id=first_id)["merged"])
+        with patch("ma_broker.scheduling.review.accept_and_merge_branch",
+                   return_value=MergeOutcome(merged=True, integration_commit="merged-head")):
+            self.assertTrue(self.sched.accept_and_merge_task(project_id=PID, task_id=first_id)["merged"])
         (released,) = self.claim()
         self.assertEqual(released["task_spec"]["task_id"], later_id)
 
@@ -2183,9 +2186,16 @@ class RejectContinuesAttemptTests(InvariantTestCase):
             conn.execute("UPDATE projects SET integration_commit = 'new-head' WHERE project_id = ?", (PID,))
         return claim
 
-    def test_reject_after_merge_conflict_continues_on_new_base(self) -> None:
+    def _conflict_at_limit(self) -> dict:
         first = self._accept_with_conflict()
-        self.sched.reject_and_requeue_task(project_id=PID, task_id="t1", review_feedback="Preserve the validation")
+        with self.storage.transaction() as conn:
+            conn.execute("UPDATE tasks SET max_retries = attempt_no WHERE task_id = 't1'")
+        return first
+
+    def test_reject_after_merge_conflict_continues_on_new_base(self) -> None:
+        first = self._conflict_at_limit()
+        result = self.sched.reject_and_requeue_task(project_id=PID, task_id="t1", review_feedback="Preserve the validation")
+        self.assertEqual(result["status"], "QUEUED")
         (claim,) = self.claim()
         self.assertEqual(claim["attempt_no"], 2)
         self.assertEqual(claim["task_spec"]["base_commit"], "new-head")
@@ -2199,6 +2209,50 @@ class RejectContinuesAttemptTests(InvariantTestCase):
             self.assertIn(fragment, ctx["followup_prompt"])
         self.assertNotIn("conflict-20.txt", ctx["followup_prompt"])
         self.assertEqual(self.sched.get_run(self.run_id)["total_attempts"], 2)
+
+    def test_only_two_conflict_rejections_are_free_across_run_resume(self) -> None:
+        self._conflict_at_limit()
+        for attempt, expected in enumerate(("QUEUED", "QUEUED", "FAILED_EXHAUSTED"), 1):
+            result = self.sched.reject_and_requeue_task(project_id=PID, task_id="t1", review_feedback="resolve")
+            self.assertEqual(result["status"], expected)
+            if expected == "QUEUED":
+                self.sched.resume_run(project_id=PID, run_id=self.run_id)
+                (claim,) = self.claim()
+                self.sched.submit_report(make_report(claim, idempotency_key=f"retry-{attempt}"))
+                with patch("ma_broker.scheduling.review.accept_and_merge_branch",
+                           return_value=MergeOutcome(merged=False, conflict_files=["a.txt"])):
+                    self.sched.accept_and_merge_task(project_id=PID, task_id="t1")
+        task = self.task("t1")
+        self.assertEqual((task["conflict_retries"], task["max_retries"]), (2, 3))
+
+    def test_fresh_conflict_rejection_uses_an_attempt(self) -> None:
+        self._conflict_at_limit()
+        result = self.sched.reject_and_requeue_task(project_id=PID, task_id="t1", review_feedback="redo", fresh=True)
+        self.assertEqual(result["status"], "FAILED_EXHAUSTED")
+        self.assertEqual(self.task("t1")["conflict_retries"], 0)
+
+    def test_ordinary_rejection_after_conflict_exhausts_budget(self) -> None:
+        self._conflict_at_limit()
+        self.sched.reject_and_requeue_task(project_id=PID, task_id="t1", review_feedback="resolve")
+        (claim,) = self.claim()
+        self.sched.submit_report(make_report(claim, idempotency_key="resolved"))
+        result = self.sched.reject_and_requeue_task(project_id=PID, task_id="t1", review_feedback="revise")
+        self.assertEqual(result["status"], "FAILED_EXHAUSTED")
+
+    def test_executor_failure_after_conflict_exhausts_budget(self) -> None:
+        self._conflict_at_limit()
+        self.sched.reject_and_requeue_task(project_id=PID, task_id="t1", review_feedback="resolve")
+        (claim,) = self.claim()
+        self.sched.submit_report(make_report(claim, idempotency_key="failed", status="FAILED_EXECUTOR"))
+        self.assertEqual(self.task("t1")["status"], "FAILED_EXHAUSTED")
+
+    def test_existing_task_starts_with_no_conflict_retries_after_migration(self) -> None:
+        self.submit("t1")
+        with self.storage.transaction() as conn:
+            conn.execute("ALTER TABLE tasks DROP COLUMN conflict_retries")
+        reopened = BrokerStorage(self.storage.db_path)
+        self.addCleanup(reopened.close)
+        self.assertEqual(reopened.query_one("SELECT conflict_retries FROM tasks WHERE task_id = 't1'")["conflict_retries"], 0)
 
     def test_retry_after_merge_conflict_continues_from_another_node_without_its_session(self) -> None:
         first = self._accept_with_conflict()
@@ -2727,6 +2781,152 @@ class QuotaExhaustionTests(InvariantTestCase):
         self.assertEqual(self.sched.route_quota_stuck_tasks(), [])
         self.assertEqual(self.task("t1")["target_agent"], WORKER)
 
+    # B181: a task waiting for the reset goes on early when a later reading shows quota left.
+    def _fail(self, key: str, *, status: str = "FAILED_ENVIRONMENT", reset_in_h: float | None = None) -> float:
+        """Claim a task and report a failure, with a quota reset when `reset_in_h` is given. Returns the reset time."""
+        (claim,) = self.claim()
+        report = make_report(claim, idempotency_key=key, status=status, summary=key, verification_results=[])
+        reset = datetime.fromtimestamp(int(time.time() + (reset_in_h or 0) * 3600), timezone.utc)
+        if reset_in_h is not None:
+            report["retry_not_before"] = reset.isoformat().replace("+00:00", "Z")
+        self.assertEqual(self.sched.submit_report(report)["task_status"], "QUEUED")
+        return reset.timestamp()
+
+    def _read_quota(self, *, remaining: float | None = 80, node_id: str = "node-1", **fields) -> None:
+        """A registration whose reading is from a minute after now, so after any failure so far."""
+        self.register(node_id=node_id, executors=[self._quota_executor(WORKER, remaining, age_sec=-60, **fields)])
+
+    def test_a_newer_reading_with_quota_left_ends_the_wait_for_the_reset(self) -> None:
+        self.submit("t1")
+        reset = self._fail("limit", reset_in_h=2)
+        self._read_quota()
+        self.assertEqual(self.claim(), [])
+        signals = self.sched.worker_queue("node-1")
+        while not signals.empty():
+            signals.get_nowait()
+        self.assertEqual(self.sched.release_quota_waits(now_ts=time.time()), ["t1"])
+        self.assertEqual(signals.get_nowait(), {"type": "task.available", "task_ids": ["t1"]})
+        (event,) = self._quota_events("task.quota_wait_released")
+        payload = event["payload"]
+        self.assertEqual((event["severity"], payload["agent_id"], payload["node_id"]), ("INFO", WORKER, "node-1"))
+        self.assertEqual(datetime.fromisoformat(payload["quota_reset_at"]).timestamp(), reset)
+        (worker,) = self.sched.list_workers()
+        self.assertEqual(payload["observed_at"], worker["executors"][0]["account"]["observed_at"])
+        self.assertNotIn("task.quota_wait_released", ACTIONABLE_EVENT_TYPES)
+        self.assertEqual(len(self.claim()), 1)
+        server = Path(__file__).resolve().parents[1] / "src" / "ma_broker" / "server.py"
+        self.assertIn('("release_quota_waits", sched.release_quota_waits)', server.read_text(encoding="utf-8"))
+
+    def test_an_unclear_reading_or_a_blocked_task_keeps_the_wait(self) -> None:
+        self.submit("t1")
+        self._fail("limit", reset_in_h=2)
+        (failure,) = self._quota_events("task.environment_retry")
+        good = self._quota_executor(WORKER, 80, age_sec=-60)
+
+        def expect_wait(label: str, *executors: dict, now_ts: float | None = None) -> None:
+            with self.subTest(label):
+                self.register(executors=list(executors) or [good])
+                self.assertEqual(self.sched.release_quota_waits(now_ts=now_ts or time.time()), [])
+
+        def reading(**account) -> dict:
+            merged = {**good["account"], **account}
+            return {**good, "account": {key: value for key, value in merged.items() if value is not None}}
+
+        def groups(left: float) -> list[dict]:
+            return [
+                {"name": f"{group} weekly", "group": group, "remaining_percent": remaining, "resets_at": None}
+                for group, remaining in (("Gemini", 80), ("Claude/GPT", left))
+            ]
+
+        expect_wait("no account", {key: value for key, value in good.items() if key != "account"})
+        expect_wait("no observation time", reading(observed_at=None))
+        expect_wait("read before the failure", self._quota_executor(WORKER, 80, age_sec=60))
+        expect_wait(
+            "read in the second of the failure", reading(observed_at=failure["occurred_at"].replace("Z", ".900Z")),
+        )
+        expect_wait("no windows", reading(windows=[]))
+        expect_wait("a window without a number", self._quota_executor(WORKER, None, age_sec=-60))
+        # A used-up window whose reset has passed, or of one model group (B53), does not make the executor exhausted.
+        expect_wait("a used-up window", self._quota_executor(WORKER, 0, age_sec=-60, resets_in_min=-1))
+        expect_wait("a used-up model group", reading(windows=groups(0)))
+        expect_wait("executor offline", {**good, "health": "OFFLINE"})
+        expect_wait("node not seen lately", now_ts=time.time() + 100)
+        with self.subTest("only another node's reading shows quota"):
+            self.register(executors=[self._quota_executor(WORKER, 0, age_sec=-60)])
+            self._read_quota(node_id="node-2")
+            self.assertEqual(self.sched.release_quota_waits(now_ts=time.time()), [])
+
+        def expect_wait_while(label: str, change: str, undo: str) -> None:
+            with self.storage.transaction() as conn:
+                conn.execute(change)
+            expect_wait(label)
+            with self.storage.transaction() as conn:
+                conn.execute(undo)
+
+        for label, table, column, blocked, usual in (
+            ("run paused", "runs", "status", "'PAUSED_ENVIRONMENT'", "'ACTIVE'"),
+            ("circuit open", "projects", "circuit_state", "'OPEN'", "'CLOSED'"),
+            ("project archived", "projects", "archived_at", "'2026-12-01T00:00:00Z'", "NULL"),
+            ("reassigned to another executor", "tasks", "target_agent", f"'{self.SPARE}'", f"'{WORKER}'"),
+        ):
+            expect_wait_while(label, f"UPDATE {table} SET {column} = {blocked}", f"UPDATE {table} SET {column} = {usual}")
+        expect_wait_while(
+            "executor paused",
+            "INSERT INTO executor_recovery (node_id, agent_id, paused_at, paused_reason) "
+            f"VALUES ('node-1', '{WORKER}', '2026-12-01T00:00:00Z', 'login')",
+            "DELETE FROM executor_recovery",
+        )
+        self.sched.upsert_node_executor("node-1", {"agent_id": WORKER, "executor_type": "codex", "enabled": False})
+        expect_wait("executor disabled")
+        self._label_account(WORKER, "work")
+        self._label_account(self.SPARE, "work")
+        later = self._quota_executor(self.SPARE, 80, age_sec=-90)
+        later["account"]["windows"] = groups(0)
+        expect_wait("the same account seen used up later", reading(windows=groups(80)), later)
+        self.register(executors=[good])
+        self.assertEqual(self.sched.release_quota_waits(now_ts=time.time()), ["t1"], "the same setup, nothing in the way")
+
+    def test_an_ordinary_back_off_is_not_shortened_by_a_quota_reading(self) -> None:
+        self.submit("t1")
+        self._fail("CLI connection failed.")
+        self._read_quota()
+        self.assertEqual(self.sched.release_quota_waits(now_ts=time.time()), [])
+
+    def test_a_limit_hit_after_an_early_release_is_waited_out_before_the_next_release(self) -> None:
+        self.submit("t1")
+        with patch("ma_broker.scheduling.dispatch.time.time", return_value=time.time()) as clock:
+            self._fail("limit-1", reset_in_h=2)
+            self._read_quota()
+            self.assertEqual(self.sched.release_quota_waits(now_ts=clock.return_value), ["t1"])
+            # The provider still refuses, whatever the reading says: one extra attempt, then the whole wait.
+            reset = self._fail("limit-2", reset_in_h=3)
+            for _ in range(3):
+                self._read_quota()
+                self.assertEqual(self.sched.release_quota_waits(now_ts=clock.return_value), [])
+                self.assertEqual(self.claim(), [])
+            task = self.task("t1")
+            self.assertEqual((task["not_before"], task["environment_retries"]), (reset + 60, 2))
+            clock.return_value = reset + 61
+            self._fail("limit-3", reset_in_h=3)
+            self._read_quota()
+            self.assertEqual(self.sched.release_quota_waits(now_ts=clock.return_value), ["t1"])
+
+    def test_only_an_attempt_that_got_past_the_limit_allows_another_early_release(self) -> None:
+        # Between the early release and the next limit: an interruption proves nothing, a run of the executor does.
+        for task_id, status, released in (("t1", "FAILED_ENVIRONMENT", []), ("t2", "FAILED_EXECUTOR", ["t2"])):
+            with self.subTest(status), patch(
+                "ma_broker.scheduling.dispatch.time.time", return_value=time.time(),
+            ) as clock:
+                self.submit(task_id)
+                self._fail(f"{task_id}-limit-1", reset_in_h=2)
+                self._read_quota()
+                self.assertEqual(self.sched.release_quota_waits(now_ts=clock.return_value), [task_id])
+                self._fail(f"{task_id}-between", status=status)
+                clock.return_value += 3600  # past the ordinary back-off
+                self._read_quota()
+                self._fail(f"{task_id}-limit-2", reset_in_h=3)
+                self.assertEqual(self.sched.release_quota_waits(now_ts=clock.return_value), released)
+
     def test_claims_proceed_with_quota_left(self) -> None:
         self.submit("t1")
         self._register_quota(3, timedelta(hours=1))
@@ -3146,6 +3346,115 @@ class RunAutonomyInvariantTests(InvariantTestCase):
         self.assertFalse(result["merged"])
         self.assertEqual(self.task("high-risk")["status"], "IN_REVIEW")
 
+    def dispatch(self, *task_ids: str) -> list[str]:
+        """The Brain's submission; returns which of its tasks wait for the operator (all or none)."""
+        specs = [sample_task(project_id=PID, run_id=self.run_id, task_id=t, title=f"Task {t}") for t in task_ids]
+        result = self.sched.submit_task_dag(project_id=PID, run_id=self.run_id, tasks=specs, brain_id="planner")
+        waiting = [t for t in task_ids if self.task(t)["status"] == "AWAITING_APPROVAL"]
+        self.assertEqual(result["queued_task_ids"], [t for t in task_ids if t not in waiting])
+        # At the suggest level every task waits, so the result does not call it a grown plan.
+        grown = [] if self.sched.get_run(self.run_id)["autonomy"] == "suggest" else waiting
+        self.assertEqual(result.get("awaiting_approval", {}).get("task_ids", []), grown)
+        return waiting
+
+    def hold_turn(self, holder: str, *, expires_in: float = 3600) -> None:
+        with self.storage.transaction() as conn:
+            conn.execute("UPDATE brains SET lease_holder = ?, lease_expires_at = ? WHERE brain_id = 'planner'",
+                         (holder, time.time() + expires_in))
+
+    def test_a_grown_plan_waits_as_a_whole_and_keeps_the_run_open(self) -> None:
+        self.sched.set_land_verification_commands(PID, [{"name": "full", "cmd": "python -m pytest -q", "required": True}])
+        plan = [f"p{n}" for n in range(8)]
+        self.assertEqual(self.dispatch(*plan), [])
+        self.assertEqual(self.dispatch("a1", "a2"), [])
+        self.sched.cancel_task(project_id=PID, task_id="a1", brain_id="planner")  # was dispatched: still counts
+        self.submit("manual-1", "manual-2")
+        self.assertEqual(self.dispatch("b1", "b2", "b3"), ["b1", "b2", "b3"], "2 + 3 is over half of 8")
+        self.assertEqual(self.dispatch("c1"), ["c1"], "a smaller submission does not get around the wait")
+        self.submit("manual-3")
+        self.assertEqual({claim["task_spec"]["task_id"] for claim in self.claim(n=20)},
+                         {*plan, "a2", "manual-1", "manual-2", "manual-3"})
+
+        with self.storage.transaction() as conn:
+            conn.execute("UPDATE tasks SET status = 'ACCEPTED', merge_commit = 'abc' WHERE status = 'LEASED'"
+                         " AND task_id != 'manual-3'")
+        self.sched.cancel_task(project_id=PID, task_id="manual-3")  # the last open task apart from the waiting ones
+        checks = "SELECT status FROM run_checks WHERE run_id = ?"
+        self.assertEqual(self.sched.get_run(self.run_id)["status"], "ACTIVE")
+        self.assertEqual(self.storage.query_all(checks, (self.run_id,)), [])
+        # After a failed closing check the run may be finished with a reason, but not while additions wait.
+        with self.storage.transaction() as conn:
+            conn.execute("INSERT INTO run_checks (check_id, project_id, run_id, status, commit_sha, created_at)"
+                         " VALUES ('rc-failed', ?, ?, 'FAILED', 'earlier-head', ?)", (PID, self.run_id, utc_now_iso()))
+        with self.assertRaises(StateConflictError):
+            self.sched.finish_run(project_id=PID, run_id=self.run_id, reason="Done", brain_id="planner")
+
+        self.assertEqual(self.sched.reject_run_dag(self.run_id, "Too much")["dropped_task_ids"], ["b1", "b2", "b3", "c1"])
+        self.assertEqual(self.sched.get_run(self.run_id)["status"], "COMPLETED")
+        self.assertEqual(len(self.storage.query_all(checks, (self.run_id,))), 2, "the closing check ran only now")
+        self.assertEqual(self.dispatch("d1", "d2"), [], "rejected tasks do not count: 2 + 2 is half of 8, not over it")
+        self.assertEqual(self.dispatch("d3"), ["d3"])
+
+    def test_an_approval_makes_the_additions_plan_and_starts_the_count_again(self) -> None:
+        self.dispatch("p1")
+        self.assertEqual(self.dispatch("a1", "a2", "a3"), [], "three additions never ask, however small the plan")
+        self.assertEqual(self.dispatch("b1", "b2"), ["b1", "b2"])
+        self.sched.approve_run_dag(self.run_id, ["b1"])
+        # The plan is now p1, a1-a3 and b1; b2 still waits and counts as the first addition.
+        self.assertEqual(self.dispatch("c1", "c2"), [])
+        self.assertEqual(self.dispatch("c3"), ["c3"])
+        self.sched.approve_run_dag(self.run_id, [])  # approves nothing, so nothing starts again
+        self.assertEqual(self.dispatch("c4"), ["c4"])
+
+        # Suggestions are plan once they are approved, not before.
+        self.run_id = self.sched.create_or_update_run(project_id=PID, goal="suggestions", brain_id="planner")["run_id"]
+        self.assertEqual(self.dispatch("q1"), [])
+        self.sched.set_run_autonomy(self.run_id, "suggest")
+        suggested = [f"s{n}" for n in range(7)]
+        self.assertEqual(self.dispatch(*suggested), suggested)
+        (item,) = [item for item in self.sched.get_operator_inbox(PID)["items"]
+                   if (item["run_id"], item["kind"]) == (self.run_id, "awaiting_approval")]
+        self.assertNotIn("reason", item)
+        self.sched.set_run_autonomy(self.run_id, "semi")
+        self.assertEqual(self.dispatch("t1", "t2", "t3", "t4"), ["t1", "t2", "t3", "t4"])
+        self.sched.approve_run_dag(self.run_id, suggested)
+        self.sched.reject_run_dag(self.run_id, "Only the suggestions")
+        self.assertEqual(self.dispatch("u1", "u2", "u3", "u4"), [], "half of q1 and the seven approved suggestions")
+        self.assertEqual(self.dispatch("u5"), ["u5"])
+
+    def test_the_first_turn_and_other_autonomy_levels_make_the_plan(self) -> None:
+        self.sched.set_run_autonomy(self.run_id, "suggest")
+        self.assertEqual(self.sched.submit_task_dag(project_id=PID, run_id=self.run_id, brain_id="planner", tasks=[
+            sample_task(project_id=PID, run_id=self.run_id, task_id="refused", title="Refused plan"),
+        ]).keys() & {"awaiting_approval"}, set())
+        self.sched.reject_run_dag(self.run_id, "Plan it differently")
+        self.sched.set_run_autonomy(self.run_id, "semi")
+        self.hold_turn("turn-1")
+        self.assertEqual(self.dispatch("p1"), [], "after the whole plan was refused, the next dispatch is the first")
+        self.assertEqual(self.dispatch("p2", "p3", "p4", "p5"), [], "the same turn still plans")
+        self.hold_turn("turn-1", expires_in=-1)  # not reclaimed yet, but over
+        self.assertEqual(self.dispatch("e1", "e2", "e3", "e4"), ["e1", "e2", "e3", "e4"])
+        self.sched.reject_run_dag(self.run_id, "Not now")
+        self.hold_turn("turn-2")
+        self.sched.set_run_autonomy(self.run_id, "full")
+        self.assertEqual(self.dispatch("f1", "f2", "f3", "f4", "f5"), [])
+        self.sched.set_run_autonomy(self.run_id, "semi")
+        self.assertEqual(self.dispatch("s1", "s2", "s3", "s4", "s5"), [], "half of the 10 planned at any level")
+        self.assertEqual(self.dispatch("s6"), ["s6"])
+
+    def test_tasks_from_before_the_upgrade_are_the_plan(self) -> None:
+        self.submit(*(f"old{n}" for n in range(8)))
+        with self.storage.transaction() as conn:
+            conn.execute("ALTER TABLE tasks DROP COLUMN plan_role")
+            conn.execute("ALTER TABLE runs DROP COLUMN plan_turn")
+        db_path = self.storage.db_path
+        self.storage.close()
+        self.storage = BrokerStorage(db_path)
+        self.addCleanup(self.storage.close)
+        self.sched = BrokerScheduler(self.storage, self.sched.config)
+        self.assertEqual(self.dispatch("a1", "a2", "a3", "a4"), [])
+        self.assertEqual(self.dispatch("a5"), ["a5"])
+
 
 class BrainSelfPermissionTests(InvariantTestCase):
     def setUp(self) -> None:
@@ -3531,6 +3840,72 @@ class TimedOutAttemptTests(InvariantTestCase):
         self.assertEqual((ctx["followup_prompt"], ctx["resume_session_id"]), ("Keep going", "local-session"))
         self.assertEqual((checkout(resumed).path / "kept.txt").read_text(encoding="utf-8"), "unpushed\n")
 
+    def _retried_clean_task(self) -> tuple[dict, dict, Callable[[dict], Path]]:
+        """B182: a writable task that must leave no changes timed out with a file left behind, and was retried on the
+        same machine. Returns what the retry said, its claim, and a function that prepares a claim's worktree."""
+        spec = sample_task(project_id=PID, run_id=self.run_id, task_id="t1", title="Check t1", verify_cmd=self.verify_cmd)
+        spec["verification"]["require_clean_git_diff"] = True
+        self.sched.submit_task_dag(project_id=PID, run_id=self.run_id, tasks=[spec])
+        (first,) = self.claim()
+        daemon = self.worker("node-1")
+        prepare = daemon.worktree_mgr.prepare_worktree
+
+        def checkout(claim: dict) -> Path:
+            with patch.object(daemon.worktree_mgr, "prepare_worktree",
+                              side_effect=lambda **kw: prepare(**{**kw, "remote_url": str(self.bare)})):
+                return asyncio.run(daemon.workspace.prepare(claim, claim["attempt_no"], AsyncMock())).path
+
+        (checkout(first) / "leftover.txt").write_text("scratch\n", encoding="utf-8")
+        report = make_report(first, idempotency_key="clean-1", status="TIMED_OUT")
+        report["git"].update(base_commit=first["task_spec"]["base_commit"], pushed=False)
+        report["session_id"] = "local-session"
+        self.sched.submit_report(report)
+        self.sched.cancel_task(project_id=PID, task_id="t1")
+        result = self.sched.retry_failed_task(project_id=PID, task_id="t1")
+        (claim,) = self.claim()
+        return result, claim, checkout
+
+    def assert_clean_start(self, path: Path, claim: dict) -> None:
+        git = ["git", "-C", str(path)]
+        self.assertEqual(subprocess.check_output([*git, "status", "--porcelain"], text=True), "")
+        self.assertEqual(
+            subprocess.check_output([*git, "rev-parse", "HEAD"], text=True).strip(), claim["task_spec"]["base_commit"],
+        )
+
+    def test_retry_of_a_task_that_must_leave_no_changes_keeps_the_session_without_the_old_files(self) -> None:
+        result, claim, checkout = self._retried_clean_task()
+        base = claim["task_spec"]["base_commit"]
+        self.assertEqual(result["start"], {"session": "continue", "code": "base", "commit": base[:12]})
+        self.assertIs(claim["task_context"]["reuse_worktree"], False)  # what an older Worker goes by
+        self.assertEqual(set(claim["task_context"]), {"previous_attempt", "reuse_worktree"})
+        ctx = claim["task_spec"]["context_pack"]
+        self.assertEqual(ctx["resume_session_id"], "local-session")
+        self.assertIn("the files your previous attempt left are gone", ctx["followup_prompt"])
+        self.assertIn("The previous attempt ran out of time.", ctx["followup_prompt"])
+        self.assertNotIn("continue from them", ctx["followup_prompt"])
+        self.assert_clean_start(checkout(claim), claim)
+
+    def test_worker_keeps_old_files_out_of_a_clean_task_when_an_older_broker_asks_for_them(self) -> None:
+        _, claim, checkout = self._retried_clean_task()
+        claim["task_context"]["reuse_worktree"] = True
+        self.assert_clean_start(checkout(claim), claim)
+
+        # The same Broker would also continue a branch pushed before the task was changed to leave no changes.
+        author = Path(self._tmp.name) / "author"
+        git = ["git", "-C", str(author), "-c", "user.name=Test", "-c", "user.email=test@example.com"]
+        subprocess.run(["git", "clone", "-q", str(self.bare), str(author)], check=True)
+        subprocess.run([*git, "checkout", "-q", "--detach", claim["task_spec"]["base_commit"]], check=True)
+        (author / "pushed.txt").write_text("old\n", encoding="utf-8")
+        subprocess.run([*git, "add", "pushed.txt"], check=True)
+        subprocess.run([*git, "commit", "-qm", "old work"], check=True)
+        old_branch = claim["task_context"]["previous_attempt"]["branch"]
+        subprocess.run([*git, "push", "-q", "origin", f"HEAD:refs/heads/{old_branch}"], check=True)
+        old_head = subprocess.check_output([*git, "rev-parse", "HEAD"], text=True).strip()
+        claim["task_spec"]["context_pack"]["resume_from_branch"] = old_branch
+        self.assert_clean_start(checkout(claim), claim)
+        claim["task_context"]["merge_base_update"] = {"from_branch": old_branch, "from_commit": old_head}
+        self.assert_clean_start(checkout(claim), claim)
+
 
 class ManagedProcessTreeTests(unittest.TestCase):
     """B57: a timed-out executor's files are pushed only once its whole process tree is confirmed gone."""
@@ -3711,8 +4086,11 @@ class PostMergeVerificationTests(InvariantTestCase):
         self.assertEqual(event["payload"]["kind"], "post_merge_verification")
         self.assertEqual(event["payload"]["failed_checks"][0]["name"], "suite")
         # The conflict path can continue from the pushed attempt on the current integration head.
+        limit = self.task("t1")["max_retries"]
         self.sched.reject_and_requeue_task(project_id=PID, task_id="t1", review_feedback="breaks the suite")
         self.assertEqual(self.task("t1")["status"], "QUEUED")
+        self.assertEqual(self.task("t1")["max_retries"], limit)
+        self.assertEqual(self.task("t1")["conflict_retries"], 0)
         (retry,) = self.claim()
         self.assertIn("Post-merge verification failed: suite", retry["task_spec"]["context_pack"]["followup_prompt"])
         self.assertIn("merge_base_update", retry["task_context"])
@@ -4227,6 +4605,93 @@ class RunClosingCheckTests(InvariantTestCase):
         (completed,) = self.events_of("run.completed")
         self.assertEqual(completed["severity"], "WARN")
         self.assertIn("No online Worker", completed["payload"]["closing_check"]["summary"])
+
+    def test_preferred_closing_check_node_wins_over_fresher_heartbeat(self) -> None:
+        """B172: when the project pins a closing-check node and it is online, it gets the check even if another node is fresher."""
+        self.register(node_id="node-fast")
+        self.register(node_id="node-newer")
+        now = time.time()
+        with self.storage.transaction() as conn:
+            conn.execute("UPDATE worker_nodes SET last_seen_at = ? WHERE node_id = 'node-fast'", (now - 30,))
+            conn.execute("UPDATE worker_nodes SET last_seen_at = ? WHERE node_id = 'node-newer'", (now,))
+        self.sched.set_closing_check_node(PID, "node-fast")
+
+        self.merge("t1")
+        (check,) = self.checks()
+        self.assertEqual(check["node_id"], "node-fast")
+        (ev,) = self.events_of("run.verifying")
+        self.assertEqual(ev["payload"]["node_id"], "node-fast")
+        self.assertNotIn("preferred_node_id", ev["payload"])
+        self.assertNotIn("fallback_reason", ev["payload"])
+
+    def test_unavailable_preferred_node_falls_back_with_reason_or_errors_when_none_left(self) -> None:
+        """B172: offline, stale, retired or prepare-unsupported preferred nodes fall back with reason; no other online node errors."""
+        from ma_broker.scheduling.dispatch import _WORKER_STALE_AFTER_SEC
+        from ma_broker.scheduling.verification import PROJECT_PREPARE_CAPABILITY
+
+        # 1. Stale heartbeat (still marked ONLINE) falls back to node-1 with reason 'offline'.
+        self.register(node_id="node-pref")
+        self.sched.set_closing_check_node(PID, "node-pref")
+        with self.storage.transaction() as conn:
+            conn.execute(
+                "UPDATE worker_nodes SET status = 'ONLINE', last_seen_at = ? WHERE node_id = 'node-pref'",
+                (time.time() - _WORKER_STALE_AFTER_SEC - 30,),
+            )
+            conn.execute("UPDATE worker_nodes SET last_seen_at = ? WHERE node_id = 'node-1'", (time.time(),))
+        self.merge("t-stale")
+        self.assertEqual(self.checks()[-1]["node_id"], "node-1")
+        ev = self.events_of("run.verifying")[-1]
+        self.assertEqual(ev["payload"]["preferred_node_id"], "node-pref")
+        self.assertEqual(ev["payload"]["fallback_reason"], "offline")
+        self.assertIn("node-pref", ev["summary"])
+        self.assertIn("node-1", ev["summary"])
+        self.answer(passed=True)
+
+        # 2. Retired node falls back with reason 'retired'.
+        self.run_id = self.sched.create_or_update_run(project_id=PID, goal="retired")["run_id"]
+        with self.storage.transaction() as conn:
+            conn.execute("UPDATE worker_nodes SET status = 'ONLINE', last_seen_at = ? WHERE node_id = 'node-pref'", (time.time(),))
+            conn.execute(
+                "INSERT INTO node_admin (node_id, retired_at) VALUES ('node-pref', ?) "
+                "ON CONFLICT(node_id) DO UPDATE SET retired_at = excluded.retired_at",
+                (utc_now_iso(),),
+            )
+        self.merge("t-ret")
+        self.assertEqual(self.checks()[-1]["node_id"], "node-1")
+        ev = self.events_of("run.verifying")[-1]
+        self.assertEqual((ev["payload"]["preferred_node_id"], ev["payload"]["fallback_reason"]), ("node-pref", "retired"))
+        self.answer(passed=True)
+
+        # 3. Project has prepare_commands and preferred node lacks capability -> falls back with 'prepare_unsupported'.
+        self.run_id = self.sched.create_or_update_run(project_id=PID, goal="prep")["run_id"]
+        self.register(node_id="node-1", worker_capabilities=[PROJECT_PREPARE_CAPABILITY])
+        self.register(node_id="node-no-prep", worker_capabilities=[])
+        self.sched.set_prepare_commands(PID, [{"name": "sync", "cmd": "python -c pass"}])
+        self.sched.set_closing_check_node(PID, "node-no-prep")
+        self.merge("t-prep")
+        self.assertEqual(self.checks()[-1]["node_id"], "node-1")
+        ev = self.events_of("run.verifying")[-1]
+        self.assertEqual(
+            (ev["payload"]["preferred_node_id"], ev["payload"]["fallback_reason"]),
+            ("node-no-prep", "prepare_unsupported"),
+        )
+        self.answer(passed=True)
+
+        # 4. No other online node left -> existing "No online Worker" error path.
+        self.sched.set_prepare_commands(PID, [])
+        self.run_id = self.sched.create_or_update_run(project_id=PID, goal="none-left")["run_id"]
+        self.submit("t-none")
+        self._claims.update({c["task_spec"]["task_id"]: c for c in self.claim(5)})
+        with self.storage.transaction() as conn:
+            conn.execute("UPDATE worker_nodes SET status = 'OFFLINE'")
+            conn.execute(
+                "UPDATE worker_nodes SET status = 'ONLINE', last_seen_at = ? WHERE node_id = 'node-no-prep'",
+                (time.time() - _WORKER_STALE_AFTER_SEC - 30,),
+            )
+        self.submit_and_accept_claimed("t-none")
+        self.assertEqual(self.run_status(), "COMPLETED")
+        self.assertEqual(self.checks()[-1]["status"], "ERROR")
+        self.assertIn("No online Worker", self.events_of("run.completed")[-1]["payload"]["closing_check"]["summary"])
 
     def submit_and_accept_claimed(self, task_id: str) -> None:
         claim = self._claims.pop(task_id)
@@ -5165,6 +5630,67 @@ class RetryStartTests(InvariantTestCase):
         for key in ("previous_head", "previous_files", "restart_attempt", "from_base"):
             self.assertNotIn(key, json.dumps(claim))
 
+    def _register_as(self, executor_type: str) -> None:
+        self.register(executors=[{
+            "agent_id": WORKER, "executor_type": executor_type, "adapter_mode": "cli_exec", "health": "READY",
+            "capabilities": ["code_edit"], "max_concurrency": 1, "current_load": 0,
+        }])
+
+    def test_agy_starts_a_new_session_but_keeps_the_code_and_the_feedback(self) -> None:
+        # B174: a resumed AGY session runs every command in the deleted worktree it started in.
+        def retry() -> dict:
+            self._exhausted()
+            return self.sched.retry_failed_task(project_id=PID, task_id="t1")["start"]
+
+        def reject() -> dict:
+            self._in_review()
+            return self.sched.reject_and_requeue_task(
+                project_id=PID, task_id="t1", review_feedback="Rename the flag", brain_id=None,
+            )["start"]
+
+        def follow_up() -> dict:
+            self._in_review()
+            res = self.sched.continue_task_session(project_id=PID, task_id="t1", message="Rename the flag")
+            return {"session": "continue" if res["resumed_session_id"] else "new", "code": "branch", "branch": res["resumed_branch"]}
+
+        def merge_conflict() -> dict:
+            self._conflicted()
+            return self.sched.reject_and_requeue_task(
+                project_id=PID, task_id="t1", review_feedback="Rename the flag", brain_id=None,
+            )["start"]
+
+        for case in (retry, reject, follow_up, merge_conflict):
+            for executor_type, session in (("agy", "new"), ("codex", "continue")):
+                with self.subTest(case=case.__name__, executor_type=executor_type):
+                    self.setUp()
+                    self._register_as(executor_type)
+                    start = case()
+                    self.assertEqual(start["session"], session)
+                    self.assertEqual(start["code"], "merge" if case is merge_conflict else "branch")
+                    (claim,) = self.claim()
+                    ctx = claim["task_spec"]["context_pack"]
+                    self.assertEqual(ctx.get("resume_session_id"), "sess-1" if session == "continue" else None)
+                    self.assertEqual(ctx["previous_summary"], "done")
+                    if case is merge_conflict:
+                        self.assertEqual(claim["task_context"]["merge_base_update"]["from_branch"], start["branch"])
+                    else:
+                        self.assertEqual(ctx["resume_from_branch"], start["branch"])
+                    if case is not retry:
+                        self.assertIn("Rename the flag", ctx["followup_prompt"])
+
+    def test_a_follow_up_to_merged_agy_work_starts_a_new_session(self) -> None:
+        for executor_type, session in (("agy", None), ("codex", "sess-1")):
+            with self.subTest(executor_type=executor_type):
+                self.setUp()
+                self._register_as(executor_type)
+                self._in_review()
+                with self.storage.transaction() as conn:
+                    conn.execute("UPDATE tasks SET status = 'ACCEPTED' WHERE task_id = 't1'")
+                res = self.sched.continue_task_session(project_id=PID, task_id="t1", message="Now add the docs")
+                self.assertEqual((res["mode"], res["resumed_session_id"]), ("derived_new_task", session or ""))
+                ctx = self.storage.loads(self.task(res["task_id"])["spec_json"])["context_pack"]
+                self.assertEqual(ctx.get("resume_session_id"), session)
+
     def _conflicted(self) -> dict:
         first = self._in_review()
         with self.storage.transaction() as conn:
@@ -5222,6 +5748,42 @@ class RetryStartTests(InvariantTestCase):
         self.assertEqual(event["payload"]["start"]["code"], "base")
         # Only names, commits and counts travel (invariant 4); the claimed spec has no new field (older Workers).
         self.assertNotIn("from_base", json.dumps(claim["task_spec"]))
+
+    # B182: an amendment on retry makes the task one that must leave no changes.
+    CLEAN_PATCH = {"verification": {
+        "commands": [{"name": "unit-tests", "cmd": "python -m pytest -q", "required": True}],
+        "require_clean_git_diff": True,
+    }}
+
+    def test_a_task_amended_to_leave_no_changes_does_not_continue_its_old_branch(self) -> None:
+        self.submit("t1")
+        (first,) = self.claim()
+        self.sched.submit_report(self._report(first, "r1", status="TIMED_OUT"))
+        self.sched.cancel_task(project_id=PID, task_id="t1")
+        res = self.sched.retry_failed_task(project_id=PID, task_id="t1", spec_patch=self.CLEAN_PATCH)
+        base = first["task_spec"]["base_commit"]
+        self.assertEqual(res["start"], {"session": "continue", "code": "base", "commit": base[:12]})
+        ctx = self.claim()[0]["task_spec"]["context_pack"]
+        self.assertNotIn("resume_from_branch", ctx)
+        self.assertEqual(ctx["resume_session_id"], "sess-1")
+        self.assertNotIn("already in your worktree", ctx["followup_prompt"])
+
+    def test_a_queued_rework_amended_to_leave_no_changes_does_not_continue_its_old_branch(self) -> None:
+        self._in_review()
+        self.sched.reject_and_requeue_task(project_id=PID, task_id="t1", review_feedback="only check it")
+        self.sched.retry_failed_task(project_id=PID, task_id="t1", spec_patch=self.CLEAN_PATCH)
+        ctx = self.claim()[0]["task_spec"]["context_pack"]
+        self.assertNotIn("resume_from_branch", ctx)
+        self.assertIn("the files your previous attempt left are gone", ctx["followup_prompt"])
+        self.assertIn("only check it", ctx["followup_prompt"])
+
+    def test_a_conflicted_task_amended_to_leave_no_changes_does_not_merge_its_old_branch(self) -> None:
+        self._conflicted()
+        res = self.sched.retry_failed_task(project_id=PID, task_id="t1", spec_patch=self.CLEAN_PATCH)
+        self.assertEqual(res["start"], {"session": "continue", "code": "integration"})
+        (claim,) = self.claim()
+        self.assertNotIn("merge_base_update", claim["task_context"])
+        self.assertNotIn("Resolve any conflicts", claim["task_spec"]["context_pack"]["followup_prompt"])
 
     def test_after_a_redo_from_the_base_no_later_attempt_goes_back_to_the_given_up_branch(self) -> None:
         first = self._exhausted()

@@ -10,8 +10,8 @@ import httpx
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
-from helpers import make_report
-from test_invariants import PID, InvariantTestCase
+from helpers import make_report, sample_task
+from test_invariants import PID, WORKER, InvariantTestCase
 
 from ma_core import integrations, phone_notify
 from ma_core.serve_routes import live_integrations
@@ -32,8 +32,8 @@ class OperatorNotifyTests(InvariantTestCase):
         self.sched._phone_transport = httpx.MockTransport(handler)
         self.now = time.time()
 
-    def save(self, provider: str = "feishu") -> None:
-        phone_notify.save_settings(self.sched.config, phone_notify.checked_settings(provider, URL, lang="zh"))
+    def save(self, provider: str = "feishu", lang: str = "zh") -> None:
+        phone_notify.save_settings(self.sched.config, phone_notify.checked_settings(provider, URL, lang=lang))
 
     def tick(self) -> bool:
         self.now += 61
@@ -65,6 +65,28 @@ class OperatorNotifyTests(InvariantTestCase):
             self.sched.cancel_task(project_id=PID, task_id=task_id)
         self.assertTrue(self.tick())
         self.assertIn("批次完成", self.sent[-1]["card"]["elements"][0]["content"])
+
+    def test_a_grown_plan_is_told_with_its_numbers_and_a_proposed_plan_as_before(self) -> None:
+        self.sched.create_brain("planner", "Planner", [PID])
+        self.sched.set_run_owner(self.run_id, "planner")
+        self.sched.set_topology_policy(PID, {"brain_dispatch": {"planner": [WORKER]}})
+
+        def told(*task_ids: str) -> str:
+            self.sched.submit_task_dag(project_id=PID, run_id=self.run_id, brain_id="planner", tasks=[
+                sample_task(project_id=PID, run_id=self.run_id, task_id=t, title=f"Task {t}") for t in task_ids
+            ])
+            return self.sent[-1]["card"]["elements"][0]["content"] if self.tick() else ""
+
+        self.save()
+        self.tick()
+        self.sched.set_run_autonomy(self.run_id, "suggest")
+        self.assertTrue(told("p1").endswith("计划等你批准：Automated Run"))
+        self.sched.approve_run_dag(self.run_id)
+        self.sched.set_run_autonomy(self.run_id, "semi")
+        self.assertEqual(told("a1", "a2"), "")
+        self.assertIn("计划变大，等你批准：Automated Run（原计划 1 个任务，已追加 2 个，这次再加 2 个）", told("b1", "b2"))
+        self.save(lang="en")
+        self.assertIn("Automated Run (tasks planned: 1, added since: 2, waiting now: 3)", told("c1"))
 
     def test_a_refused_message_is_tried_again_and_shown_and_then_given_up(self) -> None:
         from ma_broker.scheduling.operator_notify import MAX_FAILED_SENDS

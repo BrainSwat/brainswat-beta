@@ -20,6 +20,7 @@ import time
 from typing import Any
 from urllib.parse import quote
 
+from ma_broker.scheduling.plan_growth import plan_growth
 from ma_broker.scheduling.progress import PROGRESS_STATUSES
 
 
@@ -231,12 +232,15 @@ class InboxMixin:
             if task["status"] == "AWAITING_APPROVAL":
                 awaiting.setdefault(task["run_id"], []).append(task)
         for run_id, pending in awaiting.items():
+            with self.storage.transaction() as conn:
+                growth = plan_growth(conn, run_id)
             out.append({
                 "kind": "awaiting_approval", "run_id": run_id, "task_id": None,
                 "task_count": len(pending),
                 "task_ids": [t["task_id"] for t in pending[:_LIST_CAP]],
                 "task_titles": [t["title"] for t in pending[:_LIST_CAP]],
                 "autonomy": runs[run_id]["autonomy"],
+                **({"reason": {"kind": "plan_growth", **growth}} if growth else {}),
                 "sort_at": max(t["updated_at"] for t in pending),
                 "actions": [
                     _action("approve", "POST", f"/api/live/runs/{_q(run_id)}/approve-dag", body={}),

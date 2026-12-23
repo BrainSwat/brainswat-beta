@@ -350,8 +350,11 @@ class ServeProcessSmokeTest(unittest.TestCase):
 
 @pytest.mark.slow
 @pytest.mark.skipif(bool(EXTERNAL_URL) or REAL, reason="`bswat demo` boots its own server with the mock executor")
-def test_demo_command_runs_one_task_to_merge_and_exits(tmp_path: Path) -> None:
+def test_demo_command_runs_one_task_to_merge_and_exits(tmp_path: Path, tmp_path_factory: pytest.TempPathFactory) -> None:
     """F46: `bswat demo` as a stranger runs it, with a verification command that needs no pytest."""
+    if os.name == "nt":
+        # Leave room for xdist and the nested demo worktree in Git for Windows' GIT_DIR.
+        tmp_path = tmp_path_factory.mktemp("demo")
     data_dir = tmp_path / "data"
     env = {**os.environ, "PYTHONPATH": str(REPO_ROOT / "src"), "PYTHONDONTWRITEBYTECODE": "1"}
     command = [sys.executable, "-m", "ma_core.serve"]

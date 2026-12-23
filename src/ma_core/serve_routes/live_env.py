@@ -12,6 +12,7 @@ from ma_core.serve_routes._support import _env_worker_node_id, _unhosted_env_err
 
 from ma_studio.models import StudioStore
 from ma_studio.policy_compiler import compile_topology_policy
+from ma_worker.env_remote import OVERRUN_SEC
 
 
 def register_live_env_routes(
@@ -90,7 +91,8 @@ def register_live_env_routes(
             node_id=wn,
             kind="exec_env",
             payload={"env": target, "command": command, "permission": perm, "timeout_sec": timeout_sec},
-            timeout_sec=timeout_sec + 5.0,
+            # A command that runs out of time is first ended on its Env, and the Worker reports how that went.
+            timeout_sec=timeout_sec + OVERRUN_SEC + 5.0,
         )
         if diag is not None:
             checks = (diag.get("result") or {}).get("checks") or []

@@ -178,6 +178,41 @@ async def test_pending_proposal_reserves_scope_until_rejected(broker):
     assert claim["task_spec"]["task_id"] == "manual"
 
 
+@pytest.mark.anyio
+async def test_a_brain_is_told_which_additions_wait_also_on_a_replay_and_a_follow_up(broker):
+    scheduler, client, headers = broker
+    _grant_dispatch(scheduler)
+    run_id = scheduler.create_or_update_run(project_id=PROJECT, goal="Grow", brain_id=OWNER)["run_id"]
+
+    async def rpc(path, **body):
+        response = await client.post(f"{RPC}/{path}", headers=headers[OWNER], json={"project_id": PROJECT, **body})
+        assert response.status_code == 200, response.text
+        return response.json()
+
+    await rpc(f"runs/{run_id}/dag", tasks=[_task(run_id, "plan", sandbox_mode="read-only")])
+    (claim,) = _claim(scheduler)
+    scheduler.submit_report(make_report(claim, idempotency_key="plan"))
+    assert scheduler.accept_and_merge_task(project_id=PROJECT, task_id="plan", brain_id=OWNER)["merged"]
+    assert "awaiting_approval" not in await rpc(f"runs/{run_id}/dag", tasks=[_task(run_id, f"more-{n}") for n in range(3)])
+
+    grown = [_task(run_id, "late-1"), _task(run_id, "late-2")]
+    waiting = (await rpc(f"runs/{run_id}/dag", tasks=grown))["awaiting_approval"]
+    assert waiting["task_ids"] == ["late-1", "late-2"]
+    assert "original plan: 1, added since: 3, waiting now: 2" in waiting["reason"]
+    assert (await rpc(f"runs/{run_id}/dag", tasks=grown))["awaiting_approval"] == waiting
+
+    follow_up = await rpc("tasks/plan/continue", message="One more thing")
+    assert follow_up["status"] == "AWAITING_APPROVAL"
+    assert follow_up["awaiting_approval"]["task_ids"] == [follow_up["task_id"]]
+    assert scheduler.continue_task_session(project_id=PROJECT, task_id="plan", message="Mine")["status"] == "QUEUED"
+
+    detail = await client.get("/api/live/tasks/late-1", headers=headers["operator"])
+    assert "plan_role" not in detail.json()["task"]
+    live = await client.get("/api/live/snapshot", headers=headers["operator"], params={"project_id": PROJECT})
+    assert "plan_turn" not in live.json()["snapshot"]["runs"][0]
+    assert "plan_turn" not in scheduler.set_run_autonomy(run_id, "semi")
+
+
 @pytest.mark.parametrize(("mode", "expected_escalation"), [("suggest", True), ("semi", True), ("full", False)])
 @pytest.mark.anyio
 async def test_risky_merge_and_operator_acceptance(broker, mode, expected_escalation):

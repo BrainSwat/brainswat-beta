@@ -287,6 +287,7 @@ function translateTaskEventsToTimeline(events, ctx = {}) {
     else if (et === "task.failed_retryable") { text = att ? t("timeline.failedRetryableAttempt", { n: att }) : t("timeline.failedRetryable"); tone = "danger"; }
     else if (et === "task.quota_rerouted") { text = t("timeline.quotaRerouted", { from: p.from_agent || "?", to: p.target_agent || "?" }); }
     else if (et === "task.quota_stuck") { text = t("timeline.quotaStuck", { from: p.agent_id || "?", to: p.suggested_agent || "?" }); tone = "signal"; }
+    else if (et === "task.quota_wait_released") text = t("timeline.quotaWaitReleased", { agent: agent || "?" });
     else if (et === "task.environment_retry") { text = t("timeline.envRetry"); tone = "danger"; }
     else if (et === "task.failed_exhausted") { text = t("timeline.failedExhausted"); tone = "danger"; }
     else if (et === "task.merge_verifying") text = t("timeline.mergeVerifying");

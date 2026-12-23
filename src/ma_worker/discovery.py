@@ -427,10 +427,12 @@ def verification_programs_digest(programs: list[str]) -> str:
 # Worker handles the `upgrade_worker` diagnostic (F58); older Workers must be upgraded by hand once.
 # `worker.upgrade_when_idle`: an upgrade asked for while work is in flight waits for the Worker to be idle (B126).
 # `node.baseline_sync`: `sync_from_node` takes `merge` and `plain` (B136: merge a diverged repository, snapshot a
-# plain folder). `brain.instructions_cleanup`: the `remove_instructions` diagnostic.
+# plain folder). `brain.instructions_cleanup`: the `remove_instructions` diagnostic. `brain.code_copy`: a managed Brain
+# turn starts with a copy of its projects' integration commits.
 WORKER_CAPABILITIES: tuple[str, ...] = (
     "verification.direct_exec", "worker.self_upgrade", "project.prepare_commands", "worker.upgrade_when_idle",
-    "node.baseline_sync", "brain.review_fetch", "task.model_choice", INSTRUCTIONS_CLEANUP_CAPABILITY,
+    "node.baseline_sync", "brain.review_fetch", "brain.code_copy", "task.model_choice",
+    INSTRUCTIONS_CLEANUP_CAPABILITY,
 )
 
 

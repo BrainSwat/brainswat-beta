@@ -219,6 +219,12 @@ MESSAGES: dict[str, tuple[str, str]] = {
         "批次 '{run_id}' 只有在收尾验收失败之后、新任务开始之前才能这样结束",
         "Run '{run_id}' can be finished this way only after its closing check failed and before new tasks start",
     ),
+    "closing_check.node_invalid": ("node_id 必须是字符串", "'node_id' must be a string"),
+    "closing_check.node_unknown": ("Broker 中没有 Worker 节点 '{node_id}'", "Unknown Worker node '{node_id}'"),
+    "closing_check.node_retired": (
+        "Worker 节点 '{node_id}' 已退役，不能用于收尾检查",
+        "Worker node '{node_id}' is retired and cannot run closing checks",
+    ),
     "run.resume_completed": (
         "批次 '{run_id}' 已完成；要重新打开它，请重试其中一个任务",
         "Run '{run_id}' is COMPLETED; retry one of its tasks to reopen it",
@@ -319,12 +325,31 @@ MESSAGES: dict[str, tuple[str, str]] = {
     "brain.turn_failed": (
         "第 {failures} 次失败（{limit} 次熔断）：{detail}", "Failure {failures} (the breaker opens at {limit}): {detail}",
     ),
+    # --- The code copy of a managed Brain turn (ma_worker/diagnostics.py): a step of the turn, and why it is missing ---
+    "brain.code_missing": ("⚠️ 本回合没有 {project} 的代码副本：{reason}", "⚠️ No code copy of {project} in this turn: {reason}"),
+    "brain.code_timeout": ("在时限内没有准备好", "it was not ready within the time limit"),
+    "brain.code_no_commit": (
+        "取代码后仍没有集成提交 {commit}", "the integration commit {commit} is not there after fetching",
+    ),
+    "brain.code_sandbox": ("Codex 的沙箱读不到副本里的文件", "Codex's sandbox cannot read the files of the copy"),
+    "brain.code_unreported": (
+        "没能向 Broker 回报副本已就绪（{detail}）", "the Broker could not be told that the copy is ready ({detail})",
+    ),
+    "brain.code_left": (
+        "旧副本删不掉，里面的内容不可用；{reason}",
+        "an old copy could not be deleted, and its content must not be used; {reason}",
+    ),
     # --- Phone notifications (ma_broker/scheduling/operator_notify.py) ---
     "notify.title": ("BrainSwat：{count} 条新消息", "BrainSwat: {count} new"),
     "notify.more": ("还有 {count} 条，打开 Studio 查看", "{count} more in Studio"),
     "notify.test_title": ("BrainSwat：测试消息", "BrainSwat: test message"),
     "notify.test_line": ("收到这条就说明通知已接通", "If you can read this, notifications work"),
     "notify.awaiting_approval": ("计划等你批准：{subject}", "A plan waits for your approval: {subject}"),
+    "notify.plan_growth": (
+        "计划变大，等你批准：{subject}（原计划 {planned} 个任务，已追加 {added} 个，这次再加 {waiting} 个）",
+        "The plan grew and waits for your approval: {subject} (tasks planned: {planned}, added since: {added}, "
+        "waiting now: {waiting})",
+    ),
     "notify.review": ("等你验收：{subject}", "Waits for your review: {subject}"),
     "notify.needs_decision": ("等你决定：{subject}", "Needs your decision: {subject}"),
     "notify.merge_conflict": ("合并冲突：{subject}", "Merge conflict: {subject}"),

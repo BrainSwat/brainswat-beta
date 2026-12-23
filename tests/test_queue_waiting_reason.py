@@ -18,6 +18,7 @@ from ma_broker.scheduler import BrokerScheduler
 from ma_broker.storage import BrokerStorage
 from ma_core.config import BrokerConfig, utc_now_iso
 from ma_core.serve import create_unified_app
+from ma_git.integration_merger import MergeOutcome
 
 PID = "b55"
 AGENT = "win-agy"
@@ -236,7 +237,7 @@ class QueueWaitingReasonTests(unittest.TestCase):
         earlier_run_id = self.sched.create_or_update_run(project_id=PID, goal="Earlier batch")["run_id"]
         earlier = sample_task(
             project_id=PID, run_id=earlier_run_id, task_id="t-earlier", title="Earlier task",
-            target_agent="earlier-agent", sandbox_mode="read-only",
+            target_agent="earlier-agent",
         )
         earlier["scope"] = {"paths": ["tests/**"]}
         later = sample_task(
@@ -263,7 +264,9 @@ class QueueWaitingReasonTests(unittest.TestCase):
         self.assertEqual(self.sched.claim_tasks(node_id="win-node", executor_ids=[AGENT]), [])
 
         self.sched.submit_report(make_report(earlier_claim, idempotency_key="scope-earlier"))
-        self.assertTrue(self.sched.accept_and_merge_task(project_id=PID, task_id="t-earlier")["merged"])
+        with patch("ma_broker.scheduling.review.accept_and_merge_branch",
+                   return_value=MergeOutcome(merged=True, integration_commit="merged-head")):
+            self.assertTrue(self.sched.accept_and_merge_task(project_id=PID, task_id="t-earlier")["merged"])
         self.assertIsNone(self._snapshot_task("t-later")["waiting"])
         (claim,) = self.sched.claim_tasks(node_id="win-node", executor_ids=[AGENT])
         self.assertEqual(claim["task_spec"]["task_id"], "t-later")

@@ -210,6 +210,21 @@ async def run_managed_command(
     next_update = loop.time() + _OUTPUT_PROGRESS_INTERVAL_SEC
     pending_update: asyncio.TimerHandle | None = None
 
+    def decode_output(data: bytearray) -> str:
+        # cmd.exe can mix OEM diagnostics with a program's UTF-8 output.
+        if IS_WINDOWS and shell:
+            try:
+                return data.decode("utf-8", errors="strict")
+            except UnicodeDecodeError:
+                lines = []
+                for line in data.splitlines(keepends=True):
+                    try:
+                        lines.append(line.decode("utf-8", errors="strict"))
+                    except UnicodeDecodeError:
+                        lines.append(line.decode("oem", errors="replace"))
+                return "".join(lines)
+        return data.decode("utf-8", errors="replace")
+
     def report_output() -> None:
         nonlocal next_update, pending_update
         pending_update = None
@@ -222,7 +237,7 @@ async def run_managed_command(
                 if newline == -1:
                     return
                 start = newline + 1
-            on_output(captured[start:].decode("utf-8", errors="replace"))
+            on_output(decode_output(captured[start:]))
 
     async def read_output() -> None:
         nonlocal truncated, pending_update
@@ -264,7 +279,7 @@ async def run_managed_command(
                         pipe.close()
             await asyncio.gather(reader, return_exceptions=True)
 
-    output = captured.decode("utf-8", errors="replace")
+    output = decode_output(captured)
     if truncated:
         output = "[earlier output truncated]\n" + output
     if timed_out:

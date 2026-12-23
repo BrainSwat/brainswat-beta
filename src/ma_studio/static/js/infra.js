@@ -368,8 +368,9 @@ function renderInfraCanvas() {
                 const roleInfo = getCanvasAgentRoleInfo(ag);
                 const slotSel = appState.selection?.type === "card" && appState.selection.id === ag.id;
                 const liveW = (appState.live.workers || []).find((w) => w.agent_id === ag.id);
-                const modelTag = (ag.provider?.model_hint || liveW?.model_hint || resolveAgentProviderType(ag, liveW) || "").trim();
-                const effTag = (ag.provider?.reasoning_effort || liveW?.reasoning_effort || "").trim();
+                const providerType = resolveAgentProviderType(ag, liveW);
+                const modelTag = (ag.provider?.model_hint || liveW?.model_hint || providerType || "").trim();
+                const effTag = effectiveEffort(providerType, ag.provider?.reasoning_effort ?? liveW?.reasoning_effort);
                 const agIcon = typeof agentIconForAgent === "function" ? agentIconForAgent(ag, liveW) : "";
                 return `
                   <div class="infra-slot-item ${slotSel ? "slot-selected" : ""}" data-infra-slot-agent="${esc(ag.id)}" title="${esc(t("infra.agentSlotTitle"))}">

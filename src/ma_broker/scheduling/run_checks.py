@@ -20,6 +20,7 @@ import uuid
 from typing import Any
 
 from ma_broker.scheduling.common import TERMINAL_TASK_STATUSES, StateConflictError
+from ma_broker.scheduling.dispatch import _WORKER_STALE_AFTER_SEC
 from ma_broker.scheduling.lifecycle import OPEN_RUN_STATUSES
 from ma_broker.scheduling.merge_checks import (
     DEFAULT_COMMAND_TIMEOUT_SEC, DEFAULT_PREPARE_TIMEOUT_SEC, MERGE_CHECK_GRACE_SEC,
@@ -30,7 +31,13 @@ from ma_core.messages import tr
 # Invariant 7: this many failed closing checks since the run's last resume pause it with its circuit open.
 MAX_FAILED_RUN_CHECKS = 3
 CHECKING_RUN_STATUSES = ("ACTIVE", "PLANNING")
-FAILED_DETAIL_CHARS = 300
+FAILED_DETAIL_CHARS = 800
+_FALLBACK_REASON_TEXT = {
+    "offline": "it is offline",
+    "retired": "it is retired",
+    "missing": "it is unknown",
+    "prepare_unsupported": "it does not support project prepare commands",
+}
 
 
 def closing_check_commands(project_cfg: dict[str, Any]) -> list[dict[str, Any]]:
@@ -92,7 +99,10 @@ class RunChecksMixin:
             return True, None  # paused: resuming the run starts the check
         checks_so_far = conn.execute("SELECT COUNT(*) FROM run_checks WHERE run_id = ?", (run_id,)).fetchone()[0]
         prepare = project["config"].get("prepare_commands") or []
-        node_id = self._merge_check_fallback_node(conn, require_prepare=bool(prepare))
+        preferred_node_id = str(project["config"].get("closing_check_node_id") or "").strip() or None
+        node_id, fallback_reason = self._pick_closing_check_node_in_tx(
+            conn, preferred_node_id=preferred_node_id, require_prepare=bool(prepare),
+        )
         check_id = f"rc-{uuid.uuid4().hex[:10]}"
         now = utc_now_iso()
         if not node_id:
@@ -137,14 +147,56 @@ class RunChecksMixin:
             (check_id, project_id, run_id, node_id, diag_id, commit, deadline, now),
         )
         conn.execute("UPDATE runs SET status = 'VERIFYING' WHERE run_id = ?", (run_id,))
+        event_payload: dict[str, Any] = {"check_id": check_id, "node_id": node_id, "commit": commit}
+        if fallback_reason and preferred_node_id:
+            why = _FALLBACK_REASON_TEXT.get(fallback_reason, fallback_reason)
+            event_summary = (
+                f"Run '{run_id}': every task finished; preferred closing-check node '{preferred_node_id}' was not used "
+                f"({why}), running the closing check on '{node_id}' at {commit[:10]}"
+            )
+            event_payload["preferred_node_id"] = preferred_node_id
+            event_payload["fallback_reason"] = fallback_reason
+        else:
+            event_summary = (
+                f"Run '{run_id}': every task finished; running the closing check on '{node_id}' at {commit[:10]}"
+            )
         events.append(self._emit_event(
             conn=conn, event_type="run.verifying", severity="INFO", project_id=project_id, run_id=run_id,
             actor_kind="broker", actor_id="scheduler",
-            summary=f"Run '{run_id}': every task finished; running the closing check on '{node_id}' at {commit[:10]}",
-            payload={"check_id": check_id, "node_id": node_id, "commit": commit},
+            summary=event_summary,
+            payload=event_payload,
         ))
         self._pending_merge_signals.append((node_id, diag_id))
         return True, None
+
+    def _pick_closing_check_node_in_tx(
+        self, conn, *, preferred_node_id: str | None, require_prepare: bool,
+    ) -> tuple[str | None, str | None]:
+        """B172: use the project's preferred node when it is online, fresh, not retired, and supports prepare commands;
+        otherwise fall back to `_merge_check_fallback_node` excluding it and report why."""
+        if not preferred_node_id:
+            return self._merge_check_fallback_node(conn, require_prepare=require_prepare), None
+        row = conn.execute(
+            "SELECT w.node_id, w.status, w.last_seen_at, w.registration_json, a.retired_at "
+            "FROM worker_nodes w LEFT JOIN node_admin a ON a.node_id = w.node_id "
+            "WHERE w.node_id = ?",
+            (preferred_node_id,),
+        ).fetchone()
+        reason: str | None = None
+        if row is None:
+            reason = "missing"
+        elif row["retired_at"]:
+            reason = "retired"
+        elif row["status"] != "ONLINE" or (time.time() - float(row["last_seen_at"] or 0.0)) > _WORKER_STALE_AFTER_SEC:
+            reason = "offline"
+        elif require_prepare and not self._registration_supports_prepare(row["registration_json"]):
+            reason = "prepare_unsupported"
+        if reason is None:
+            return preferred_node_id, None
+        fallback = self._merge_check_fallback_node(
+            conn, require_prepare=require_prepare, exclude_node_id=preferred_node_id,
+        )
+        return fallback, reason
 
     @staticmethod
     def _run_merged_work_in_tx(conn, run_id: str) -> bool:

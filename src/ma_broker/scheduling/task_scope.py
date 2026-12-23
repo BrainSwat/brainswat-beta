@@ -3,26 +3,25 @@
 from __future__ import annotations
 
 import json
+from collections.abc import Iterator
 from sqlite3 import Connection, Row
 from typing import Any
 
 from ma_core.messages import tr
 from ma_core.task_scope import overlapping_patterns
 
+from ma_broker.scheduling.branch_cleanup import read_only_spec
 from ma_broker.scheduling.common import PolicyViolationError
 
 
 _IN_FLIGHT_SCOPES = """
-    SELECT task_id, run_id, json_extract(spec_json, '$.scope.paths') AS paths
+    SELECT task_id, run_id, spec_json
     FROM tasks
     WHERE project_id = ?
       AND status IN ('AWAITING_APPROVAL', 'QUEUED', 'LEASED', 'RUNNING', 'IN_REVIEW', 'NEEDS_DECISION',
                      'MERGE_VERIFYING', 'MERGE_CONFLICT')
       AND json_type(spec_json, '$.scope.paths') = 'array'
-      AND COALESCE(json_extract(spec_json, '$.explore'), 0) = 0
 """
-# F69: explorations never merge, so they neither wait for nor hold up other tasks' scopes (filtered above and in
-# `dispatch_scope_overlaps` / `earlier_scope_overlap`).
 
 # Older rows have second precision. Strip the UTC suffix so timestamps with
 # fractional seconds sort after the corresponding whole second. Tasks submitted
@@ -30,16 +29,24 @@ _IN_FLIGHT_SCOPES = """
 _DISPATCH_ORDER = "rtrim(created_at, 'Z'), rowid"
 
 
+def _scope_paths(spec: dict[str, Any]) -> list[str]:
+    """An empty list exempts tasks from scope queuing because explorations never merge and read-only tasks change no files."""
+    if spec.get("explore") or read_only_spec(spec):
+        return []
+    return spec.get("scope", {}).get("paths", [])
+
+
 def dispatch_scope_overlaps(
     conn: Connection, project_id: str, specs: list[dict[str, Any]],
 ) -> list[dict[str, Any]]:
     """Pairs of submitted and in-flight tasks whose scopes overlap, with the other task's run and owner (F30)."""
-    scoped = [spec for spec in specs if spec.get("scope", {}).get("paths") and not spec.get("explore")]
+    scoped = [spec for spec in specs if _scope_paths(spec)]
     if not scoped:
         return []
     existing = [
-        (row["task_id"], row["run_id"], json.loads(row["paths"]))
+        (row["task_id"], row["run_id"], paths)
         for row in conn.execute(_IN_FLIGHT_SCOPES + f" ORDER BY {_DISPATCH_ORDER}", (project_id,))
+        if (paths := _scope_paths(json.loads(row["spec_json"])))
     ]
     owners: dict[str, str | None] = {}
     overlaps = []
@@ -162,31 +169,57 @@ def check_brain_guardrails_in_tx(
             )
 
 
-def earlier_scope_overlap(
-    conn: Connection, task: Row, scope: dict[str, Any], *, explore: bool = False,
-) -> dict[str, Any] | None:
-    if explore or not scope.get("exclusive", True) or not scope.get("paths"):
-        return None
+def _earlier_scope_overlaps(
+    conn: Connection, task: Row, spec: dict[str, Any],
+) -> Iterator[dict[str, Any]]:
+    paths = _scope_paths(spec)
+    if not paths or not spec["scope"].get("exclusive", True):
+        return
     earlier = conn.execute(
         _IN_FLIGHT_SCOPES + f" AND ({_DISPATCH_ORDER}) < (?, ?) ORDER BY {_DISPATCH_ORDER}",
         (task["project_id"], task["created_at"].removesuffix("Z"), task["submission_rowid"]),
     )
     for other in earlier:
-        patterns = overlapping_patterns(scope["paths"], json.loads(other["paths"]))
-        if patterns:
-            return {"other_task_id": other["task_id"], "other_run_id": other["run_id"], "patterns": patterns}
-    return None
+        other_paths = _scope_paths(json.loads(other["spec_json"]))
+        if other_paths and (patterns := overlapping_patterns(paths, other_paths)):
+            yield {"other_task_id": other["task_id"], "other_run_id": other["run_id"], "patterns": patterns}
+
+
+def earlier_scope_overlap(conn: Connection, task: Row, spec: dict[str, Any]) -> dict[str, Any] | None:
+    return next(_earlier_scope_overlaps(conn, task, spec), None)
+
+
+def dispatch_scope_waits(conn: Connection, specs: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Report current queue blockers in claim order, including on idempotent replay."""
+    ids = [spec["task_id"] for spec in specs]
+    marks = ", ".join("?" for _ in ids)
+    queued = conn.execute(
+        "SELECT task_id, project_id, created_at, rowid AS submission_rowid, spec_json FROM tasks "
+        f"WHERE status = 'QUEUED' AND task_id IN ({marks}) ORDER BY {_DISPATCH_ORDER}", ids,
+    )
+    waits = []
+    for task in queued:
+        spec = json.loads(task["spec_json"])
+        for overlap in _earlier_scope_overlaps(conn, task, spec):
+            other = overlap["other_task_id"]
+            if other in spec.get("depends_on", []):
+                continue
+            tid = task["task_id"]
+            patterns = overlap["patterns"]
+            shared = ", ".join(dict.fromkeys(patterns))
+            waits.append({
+                "task_id": tid, "waits_for": other, "patterns": patterns,
+                "note": f"Task {tid} must wait for {other} to finish before starting because their scopes overlap on {shared}.",
+            })
+    return waits
 
 
 def review_blocks_queued_in_tx(conn: Connection, task_ids: list[str]) -> bool:
     """Whether a queued task of the same project can start only once one of these submitted tasks is merged."""
     marks = ", ".join("?" for _ in task_ids)
-    submitted = [json.loads(row["paths"] or "[]") for row in conn.execute(
-        f"SELECT json_extract(spec_json, '$.scope.paths') AS paths FROM tasks WHERE task_id IN ({marks})"
-        " AND COALESCE(json_extract(spec_json, '$.sandbox_mode'), '') != 'read-only'"
-        " AND COALESCE(json_extract(spec_json, '$.explore'), 0) = 0", task_ids)]
-    queued = [json.loads(row["paths"] or "[]") for row in conn.execute(
-        "SELECT json_extract(spec_json, '$.scope.paths') AS paths FROM tasks WHERE status = 'QUEUED'"
-        " AND COALESCE(json_extract(spec_json, '$.explore'), 0) = 0"
+    submitted = [_scope_paths(json.loads(row["spec_json"])) for row in conn.execute(
+        f"SELECT spec_json FROM tasks WHERE task_id IN ({marks})", task_ids)]
+    queued = [_scope_paths(json.loads(row["spec_json"])) for row in conn.execute(
+        "SELECT spec_json FROM tasks WHERE status = 'QUEUED'"
         f" AND project_id IN (SELECT project_id FROM tasks WHERE task_id IN ({marks}))", task_ids)]
     return any(overlapping_patterns(wanted, held) for wanted in queued for held in submitted if wanted and held)

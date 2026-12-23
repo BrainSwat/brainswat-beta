@@ -148,7 +148,14 @@ def test_codex_is_updated_the_way_it_was_installed(installer, tmp_path):
     installed.parent.mkdir()
     installed.touch()
     link = tmp_path / "codex"
-    link.symlink_to(installed)
+    try:
+        link.symlink_to(installed)
+    except OSError as exc:
+        if getattr(exc, "winerror", None) != 1314:
+            raise
+        # A directory junction also exercises realpath without the symlink privilege.
+        subprocess.check_call(["cmd.exe", "/d", "/c", "mklink", "/J", str(link), str(installed.parent)])
+        link = link / installed.name
     for path, command in ((str(link), "npm install -g @openai/codex"), ("codex.CMD", "npm install -g @openai/codex"),
                           ("/opt/homebrew/Caskroom/codex/1/codex", "")):
         installer.paths["codex"] = path
@@ -160,6 +167,7 @@ def test_codex_is_updated_the_way_it_was_installed(installer, tmp_path):
 def test_a_cli_is_found_where_its_installer_put_it(tmp_path, monkeypatch):
     """B146: the Worker's own PATH does not change when an installer writes one for new terminals."""
     monkeypatch.setattr(cli_install.Path, "home", lambda: tmp_path)
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path))
     monkeypatch.setenv("PATH", "/usr/bin")
     cli_install.add_vendor_dirs_to_path()
     assert cli_install.os.environ["PATH"] == "/usr/bin"  # nothing there yet

@@ -21,6 +21,7 @@ def _task(**params):
 
 
 @pytest.mark.anyio
+@pytest.mark.filterwarnings("error::pytest.PytestUnhandledThreadExceptionWarning")
 async def test_before_and_after_are_the_diffs_two_versions_even_after_a_rename(diff_setup):
     app, client, get, work, _, claim = diff_setup
     (work / "旧 图.svg").write_text("<svg xmlns='http://www.w3.org/2000/svg'><script>1</script></svg>\n" * 5, encoding="utf-8")

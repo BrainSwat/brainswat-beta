@@ -64,7 +64,12 @@ class OperatorNotifyMixin:
                 if item["kind"] in NOTIFY_KINDS:
                     subject = item.get("task_title") or item.get("run_title") or item.get("rule_name") \
                         or item.get("agent_id") or item.get("brain_id") or ""
-                    line = render(f"notify.{item['kind']}", settings.get("lang"), subject=str(subject)[:80])
+                    growth = item.get("reason") if item["kind"] == "awaiting_approval" else None
+                    line = render(
+                        "notify.plan_growth" if growth else f"notify.{item['kind']}", settings.get("lang"),
+                        subject=str(subject)[:80],
+                        **({name: growth[name] for name in ("planned", "added", "waiting")} if growth else {}),
+                    )
                     if item["kind"] != "executor_paused":  # an agent is shown in every project's inbox
                         line = f"[{project['name'] or project['project_id']}] {line}"
                     items.setdefault(_item_key(item), line)

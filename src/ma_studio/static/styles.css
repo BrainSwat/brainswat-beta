@@ -1457,6 +1457,14 @@ html, body {
   justify-self: start;
 }
 
+.closing-check-node-field {
+  display: grid;
+  gap: 4px;
+  margin-top: 8px;
+  padding-top: 8px;
+  border-top: 1px solid var(--rule);
+}
+
 /* F45: each GitHub PR option on its own line. */
 .github-pr-fields > label {
   display: block;

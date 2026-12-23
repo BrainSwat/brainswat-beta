@@ -329,8 +329,11 @@ class BrainsMixin:
         self._broadcast_events([event])
         return result
 
-    def revoke_brain(self, brain_id: str) -> None:
+    def revoke_brain(self, brain_id: str) -> list[dict[str, Any]]:
+        """Invalidate the Brain's token, and have each machine it was activated on remove what that wrote there (B178).
+        Returns those cleanup diagnostics; one for a machine that is offline waits for it."""
         with self.storage.transaction() as conn:
+            conn.execute("BEGIN IMMEDIATE")
             updated = conn.execute(
                 "UPDATE brains SET revoked_at = ? WHERE brain_id = ? AND revoked_at IS NULL",
                 (utc_now_iso(), brain_id),
@@ -338,13 +341,47 @@ class BrainsMixin:
             if not updated.rowcount:
                 if not conn.execute("SELECT 1 FROM brains WHERE brain_id = ?", (brain_id,)).fetchone():
                     raise ValueError(f"Brain '{brain_id}' not found")
-                return
+                return []
+            cleanups = self._queue_brain_cleanup_in_tx(conn, brain_id)
             event = self._emit_event(
                 conn=conn, event_type="brain.revoked", severity="INFO", project_id="_global",
                 actor_kind="human", actor_id="operator", summary=f"Brain '{brain_id}' revoked",
                 payload={"brain_id": brain_id},
             )
         self._broadcast_events([event])
+        for diag in cleanups:
+            self._push_worker_signal(
+                diag["node_id"], {"type": "diagnostic.run", "diag_id": diag["diag_id"], "kind": diag["kind"]},
+            )
+        return cleanups
+
+    def _queue_brain_cleanup_in_tx(self, conn: Connection, brain_id: str) -> list[dict[str, Any]]:
+        agent_id = self._brain_agent_id(brain_id)
+        by_node: dict[str, list[dict[str, Any]]] = {}
+        for row in conn.execute(
+            "SELECT d.node_id, d.payload_json FROM node_diagnostics d JOIN worker_nodes w ON w.node_id = d.node_id"
+            " WHERE d.kind = 'provision_brain' AND json_extract(d.payload_json, '$.brain_id') = ? ORDER BY d.rowid",
+            (brain_id,),
+        ):
+            payload = self.storage.loads(row["payload_json"], {})
+            item = {key: payload.get(key) for key in ("cli_type", "scope", "project_dir")}
+            if item not in by_node.setdefault(row["node_id"], []):
+                by_node[row["node_id"]].append(item)
+        brain = conn.execute(
+            "SELECT managed_node_id, managed_workdir FROM brains WHERE brain_id = ?", (brain_id,),
+        ).fetchone()
+        if brain["managed_workdir"] and brain["managed_node_id"] in by_node:
+            # A hosted Claude Code Brain also gets a project configuration in the directory it runs in.
+            item = {"cli_type": "claude", "scope": "project", "project_dir": brain["managed_workdir"]}
+            if item not in by_node[brain["managed_node_id"]]:
+                by_node[brain["managed_node_id"]].append(item)
+        return [
+            self._insert_node_diagnostic(
+                conn, node_id, "unprovision_brain", agent_id,
+                {"brain_id": brain_id, "registrations": registrations}, utc_now_iso(),
+            )
+            for node_id, registrations in by_node.items()
+        ]
 
     def _find_brain_token(self, token: str, *, revoked: bool | None) -> dict[str, Any] | None:
         digest = hashlib.sha256(token.encode()).hexdigest()

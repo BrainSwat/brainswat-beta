@@ -21,9 +21,11 @@ from ma_core.config import utc_now_iso
 from ma_core.messages import stored, text as message_text
 from ma_core.schemas import validate_payload
 
+from ma_broker.scheduling.brain_turns import shown_turn_steps
 from ma_broker.scheduling.explore import is_explore
 from ma_broker.scheduling.common import PolicyViolationError, StateConflictError, validate_autonomy
 from ma_broker.scheduling.lifecycle import OPEN_RUN_STATUSES
+from ma_broker.scheduling.plan_growth import plan_growth
 
 LEGACY_PREFIX = "run:"
 MESSAGE_EVENTS = ("brain.message", "brain.reply")
@@ -835,7 +837,7 @@ class ConversationsMixin:
                     card.update(in_reply_to=message["in_reply_to"], notify_only=bool(message["notify_only"]))
                     if message.get("kind") == "turn_reply":
                         # F55: a managed turn's last message; `after_reply` when the Brain answered in this turn.
-                        card["turn"] = self.storage.loads(message.get("steps_json"), None) or {
+                        card["turn"] = shown_turn_steps(self.storage.loads(message.get("steps_json"), None)) or {
                             "steps": [], "count": 0, "after_reply": False,
                         }
                     if message.get("proposal_json"):
@@ -887,6 +889,12 @@ class ConversationsMixin:
                         str(check["name"])[:80] for check in ((payload.get("digest") or {}).get("checks") or [])
                         if check.get("name") and not check.get("passed") and not check.get("skipped")
                     ]
+                elif event_type == "run.verifying":
+                    if payload.get("node_id"):
+                        card["node_id"] = payload["node_id"]
+                    if payload.get("preferred_node_id") and payload.get("fallback_reason"):
+                        card["preferred_node_id"] = payload["preferred_node_id"]
+                        card["fallback_reason"] = payload["fallback_reason"]
                 elif event_type == "run.verification_failed":
                     card["failed_checks"] = payload.get("failed_checks")
                 elif event_type in ("run.completed", "run.aborted"):
@@ -957,7 +965,7 @@ class ConversationsMixin:
                 "driver_detail": stored(brain["driver_detail"], brain["driver_detail_i18n"]), "turn_here": turn_here,
                 "stopped": _stopped_reason(brain),
                 # F55: that turn's latest steps as its Worker reports them (none from a Worker older than F55).
-                "steps": self.storage.loads(brain["turn_steps_json"], None) if turn_here else None,
+                "steps": shown_turn_steps(self.storage.loads(brain["turn_steps_json"], None)) if turn_here else None,
             } if brain else None,
             "run": None, "awaiting_approval": [], "in_review": [], "needs_decision": [], "running": [],
             # The agents the Brain may dispatch to now: what the operator can choose from for this conversation.
@@ -1005,6 +1013,10 @@ class ConversationsMixin:
             counts[task["status"]] = counts.get(task["status"], 0) + 1
         explored = sum(1 for task in tasks if task["explore"] and task["status"] == "ACCEPTED")
         state["run"] = {**dict(run), "task_counts": counts, **({"explored": explored} if explored else {})}
+        with self.storage.transaction() as conn:
+            growth = plan_growth(conn, run_id)
+        if growth:  # F57: tasks wait for the operator because the Brain added many to its plan
+            state["plan_growth"] = growth
         progress = self.active_task_progress(project_id=view["project_id"])
         for task in tasks:
             line = {"task_id": task["task_id"], "title": task["title"], "target_agent": task["target_agent"],

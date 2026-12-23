@@ -870,6 +870,7 @@ function renderNodeHubBody(bodyEl) {
                     (live?.executor_type && live.executor_type !== "custom" ? live.executor_type : ex.executor_type) ||
                     live?.executor_type ||
                     "custom";
+                  const effort = effectiveEffort(exType, ex.reasoning_effort ?? live?.reasoning_effort);
                   const onCanvas = isWorkerPlacedOnCanvas(ex.agent_id);
                   const exIcon = typeof agentIconForAgent === "function" ? agentIconForAgent(ex, live) : "";
                   return `
@@ -888,11 +889,9 @@ function renderNodeHubBody(bodyEl) {
                           ${live?.cli_version ? `<span class="muted text-xs">${esc(live.cli_version)}</span>` : ""}
                           ${ex.paused_reason ? `<span class="pill tag-status-FAULT">${esc(t("nh.executorPaused", { reason: ex.paused_reason }))}</span>` : ""}
                           ${
-                            ex.model_hint || live?.model_hint || ex.reasoning_effort || live?.reasoning_effort
+                            ex.model_hint || live?.model_hint || effort
                               ? `<span class="pill" style="color:var(--ink2)">⚡ ${esc(ex.model_hint || live?.model_hint || "default")}${
-                                  ex.reasoning_effort || live?.reasoning_effort
-                                    ? ` · ${esc(ex.reasoning_effort || live?.reasoning_effort)}`
-                                    : ""
+                                  effort ? ` · ${esc(effort)}` : ""
                                 }</span>`
                               : ""
                           }

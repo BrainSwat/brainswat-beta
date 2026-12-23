@@ -58,6 +58,7 @@ ALLOWED_TASKSPEC_KEYS = {
 _DISPATCH_TASK_SPEC_GUIDANCE = (
     "Schema boilerplate (`schema_version`, `project_id`, `run_id`) is auto-filled. "
     'Use specific `scope.paths` globs (for example `["src/pkg/**", "tests/test_example.py"]`; avoid `["**/*"]`). '
+    "Set `scope.exclusive: false` to run in parallel despite minor scope overlaps. "
     "`verification.commands` accepts single-line command strings or "
     "`{name, cmd, required, timeout_sec, shell, cwd_relative}` objects: put one portable executable command per entry "
     "(no prose or newlines; put separate commands in separate entries), such as "

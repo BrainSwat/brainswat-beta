@@ -4,13 +4,27 @@ Verified against agy 1.5.23 on 2026-12-03 (real run: `-p … --output-format str
 accept-edits --resume <conversation_id>`). There is deliberately no AGY Desktop bridge: driving the desktop
 app's local endpoint with its CSRF token is not an official interface (removed in H3).
 
-Confinement (verified with agy 1.5.23 on 2026-12-03, targets under $HOME): no `--dangerously-skip-permissions`,
-which auto-approves `write_file` to any path. Instead `--mode accept-edits` (file edits auto-approved inside the
-workspace and `--add-dir` roots only), `--sandbox` (terminal commands cannot read or write outside them, nor read
-~/.config), and a per-run `--settings` allow rule for commands so headless runs do not stall on approval. A write
-outside those roots is auto-denied: AGY prints a "…auto-denied…" line and stops, still exiting 0, so the adapter
-reports the run as failed. The sandbox allows /tmp. A read-only run (`--mode plan`, no `--add-dir`) therefore
-returns its summary as the final message, which the adapter saves to the summary path (B80).
+Confinement (measured with agy 1.6.2 on 2026-12-23, Linux and Windows 11): no `--dangerously-skip-permissions`, which
+auto-approves `write_file` to any path. Instead `--mode accept-edits` (file edits auto-approved inside the workspace and
+`--add-dir` roots only), `--sandbox`, and per-run `--settings`:
+
+- `toolPermission: proceed-in-sandbox` runs every command inside the sandbox without asking (B169). It must not be
+  combined with `command(*)`: the model can mark a command `BypassSandbox: true`, a matching allow rule approves that too
+  (a `deny: unsandboxed(*)` rule does not stop it), and the command then writes anywhere.
+- The sandbox hides most of what is outside the workspace. A `read_file(<dir>)` rule makes a directory readable, and only
+  that, for commands as well: without the repository's git directory every `git` command fails in a worktree, and without
+  the Python environment `python` is another one or none (B187). See `sandbox_read_dirs`.
+- The sandbox has no network until a `read_url(<domain>)` rule opens it, for commands too; `read_url(*)` opens
+  every host by name, on ports 80 and 443 only; on Linux nothing on the machine itself is reachable, on
+  Windows its loopback services are (measured).
+  A proxy named in git's own configuration bypasses the sandbox's and fails there: see GIT_PROXY_NOTE.
+- A refused action ends the turn (an "…auto-denied…" line, exit code 0). The adapter resumes the session and tells it to
+  go on without the action, at most MAX_REFUSALS times; then the run fails.
+- A machine without a sandbox (Windows before 11 24H2, Linux without user namespaces) refuses every command under
+  `proceed-in-sandbox`. There `command(*)` stays, unconfined, and the executor's health detail says so.
+
+The sandbox allows /tmp. A read-only run (`--mode plan`, no `--add-dir`) returns its summary as the final message, which
+the adapter saves to the summary path (B80). A managed Brain turn allows no command at all (AGY_BRAIN_ALLOW).
 """
 
 from __future__ import annotations
@@ -18,10 +32,15 @@ from __future__ import annotations
 import asyncio
 import importlib.util
 import json
+import os
 import re
-from dataclasses import replace
 import shutil
+import subprocess
+import sys
 import uuid
+from collections.abc import Mapping
+from dataclasses import replace
+from pathlib import Path
 from typing import Any, AsyncIterator
 
 
@@ -50,16 +69,203 @@ from ma_worker.adapters.base import (
     summary_mtime,
     with_summary_instructions,
 )
+from ma_worker.project_prepare import CACHE_ENV
 from ma_worker.discovery import discover_cli_models, discover_cli_version
 from ma_worker.win_job import ManagedProcess, spawn_managed_process
 
 VALID_AGY_EFFORTS = {"low", "medium", "high", "xhigh", "max"}
-# Per-run settings (never saved): commands are pre-approved but still run inside `--sandbox`. They replace the user's
-# settings.json allow list for the run, so the Worker's `ma-env` MCP tools must be allowed here too or AGY auto-denies
-# them (B73). Allowed for every run: the adapter does not know which Envs an agent holds, and the ma-env server itself
-# checks each call against this agent's authorized Envs (MA_AGENT_ID), so an agent without Env access gets nothing.
-AGY_RUN_SETTINGS = json.dumps({"permissions": {"allow": ["command(*)", "mcp(ma-env/*)"]}}, separators=(",", ":"))
+_NO_SANDBOX_RE = re.compile(r"--mode auto is not available: ([^\n]*(?:sandbox|namespace)[^\n]*)", re.I)
+# Per-run settings (never saved). They replace the user's settings.json allow list for the run, so the Worker's `ma-env`
+# MCP tools must be allowed here too or AGY auto-denies them (B73). Allowed for every run: the adapter does not know which
+# Envs an agent holds, and the ma-env server itself checks each call against this agent's authorized Envs (MA_AGENT_ID),
+# so an agent without Env access gets nothing. `read_url` is what opens the command sandbox's network, which is closed
+# otherwise: tasks fetch sources and packages. (Codex's own sandbox stays closed unless the user's Codex settings open it.)
+AGY_RUN_ALLOW = ("mcp(ma-env/*)", "read_url(*)")
+# A managed Brain turn: MCP tools only, no command (see the module text).
+AGY_BRAIN_ALLOW = ("mcp(ma-env/*)", "mcp(ma-broker/*)")
+MAX_REFUSALS = 3
+SANDBOX_NOTE = (
+    "\n\n---\n## Command sandbox\n"
+    "Terminal commands run in a sandbox: they can write only in the workspace and the temporary directory. "
+    "This repository's git data is read-only: to fetch anything into git, use a temporary clone and delete it afterwards. "
+    "Nobody can approve leaving it, so never request a bypass; a refused request interrupts the run.\n"
+)
+GIT_PROXY_NOTE = (
+    "This machine's git configuration names its own proxy, which does not work in the sandbox. Run git commands that use "
+    "the network as `git -c http.proxy={proxy} ...`.\n"
+)
+REFUSED_FOLLOWUP = (
+    "Your last action was refused: nobody can approve one in this run, and commands cannot leave the sandbox. Do not ask "
+    "for it again or try another way to the same result. Go on with the rest of the task inside the workspace, and name "
+    "what you could not do in the summary's `blockers`."
+)
+
+
+def agy_run_settings(allow: tuple[str, ...], *, commands_in_sandbox: bool = False) -> str:
+    settings: dict[str, Any] = {"permissions": {"allow": list(allow)}}
+    if commands_in_sandbox:
+        settings["toolPermission"] = "proceed-in-sandbox"
+    return json.dumps(settings, separators=(",", ":"))
+
+
+def _windows_build() -> int | None:
+    return sys.getwindowsversion().build if os.name == "nt" else None
+
+
+def _git_names_a_proxy(worktree: Path, env: Mapping[str, str]) -> bool:
+    """A configured `http.proxy` wins over the sandbox's HTTPS_PROXY, whose certificate is the only one trusted there."""
+    try:
+        found = subprocess.run(
+            ["git", "config", "--get", "http.proxy"], cwd=worktree, env=dict(env), capture_output=True,
+            stdin=subprocess.DEVNULL, timeout=10,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    return found.returncode == 0 and bool(found.stdout.strip())
+
+
+def _git_common_dir(worktree: Path) -> Path | None:
+    """The repository directory a linked worktree keeps its git data in; None when `.git` is inside the workspace."""
+    try:
+        pointer = (worktree / ".git").read_text(encoding="utf-8").strip()
+        if not pointer.startswith("gitdir:"):
+            return None
+        git_dir = (worktree / pointer.removeprefix("gitdir:").strip()).resolve()
+        common = (git_dir / (git_dir / "commondir").read_text(encoding="utf-8").strip()).resolve()
+    except (OSError, UnicodeDecodeError):
+        return None
+    # The agent can write the `.git` file: only a repository is made readable, whatever it points to.
+    return common if (common / "HEAD").is_file() and (common / "objects").is_dir() else None
+
+
+def _python_env_dirs(venv: Path) -> list[Path]:
+    """A virtual environment and the interpreter it was made from."""
+    try:
+        config = (venv / "pyvenv.cfg").read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError):
+        return []
+    dirs = [venv]
+    for line in config.splitlines():
+        key, _, value = line.partition("=")
+        if key.strip() == "home" and value.strip():
+            home = Path(value.strip())  # Windows: the installation itself; elsewhere its `bin`
+            for path in dict.fromkeys((home, home.resolve())):
+                dirs += [path] if os.name == "nt" else [path, path.parent / "lib"]
+    return dirs
+
+
+def sandbox_read_dirs(worktree: Path, env: Mapping[str, str]) -> list[Path]:
+    """What a task's commands must read outside the workspace: git data, the Python environment, the user's tools."""
+    home = Path.home()
+    dirs = [_git_common_dir(worktree)]
+    if env.get(CACHE_ENV):
+        dirs.append(Path(env[CACHE_ENV]))  # holds the project's prepared environment
+    for entry in env.get("PATH", "").split(os.pathsep):
+        path = Path(entry)
+        if not entry or not path.is_absolute():
+            continue
+        dirs += _python_env_dirs(path.parent)
+        if path.is_relative_to(home):  # tools installed for the user; the sandbox shows the system's own
+            dirs += [path, path.parent / "lib" / "node_modules"]
+    return [
+        path for path in dict.fromkeys(filter(None, dirs))
+        # A rule ends at its parenthesis; and never the whole home directory.
+        if path.is_dir() and not home.is_relative_to(path) and not set("()*") & set(str(path))
+    ]
+
+
 PERMISSION_DENIED_MARKER = "auto-denied"
+_DENIED_PERMISSION_RE = re.compile(r'required the "([^"]+)" permission')
+_READ_ACTIONS = frozenset({
+    "read",
+    "read_file",
+    "view_file",
+    "view_file_outline",
+    "view_code_item",
+    "list_dir",
+    "find_by_name",
+    "grep_search",
+})
+_WRITE_ACTIONS = frozenset({
+    "write",
+    "edit",
+    "write_file",
+    "write_to_file",
+    "edit_file",
+    "delete_file",
+    "create_file",
+    "remove_file",
+    "move_file",
+    "rename_file",
+    "replace_file_content",
+    "multi_replace_file_content",
+})
+
+
+def _denied_action_kind(action: str) -> str:
+    low = action.lower()
+    if low in _READ_ACTIONS or low.startswith(("read_", "view_")):
+        return "read"
+    if low in _WRITE_ACTIONS or low.startswith(("write_", "edit_", "delete_")):
+        return "write"
+    return "other"
+
+
+def _looks_like_real_path(value: str) -> bool:
+    if not value or ("<" in value and ">" in value) or "*" in value or value == "...":
+        return False
+    return "/" in value or "\\" in value
+
+
+def _extract_denied_path(denied: str, action: str) -> str:
+    prefix = f"{action}("
+    start = denied.find(prefix)
+    while start != -1:
+        pos = start + len(prefix)
+        depth = 1
+        while pos < len(denied) and depth > 0:
+            ch = denied[pos]
+            if ch == "(":
+                depth += 1
+            elif ch == ")":
+                depth -= 1
+            pos += 1
+        if depth == 0:
+            candidate = denied[start + len(prefix) : pos - 1].strip().strip("'\"")
+            if _looks_like_real_path(candidate):
+                return candidate
+        start = denied.find(prefix, start + len(prefix))
+    return ""
+
+
+def _format_permission_denied_summary(denied: str) -> str:
+    match = _DENIED_PERMISSION_RE.search(denied)
+    action = match.group(1).strip() if match else ""
+    kind = _denied_action_kind(action)
+    path = _extract_denied_path(denied, action) if kind in ("read", "write") else ""
+    if action:
+        target = f" on {path}" if path else ""
+        fact = f'AGY was refused the "{action}" permission{target}.'
+    else:
+        fact = "AGY was refused an action."
+    if kind == "read":
+        guidance = (
+            "Place the needed file in the workspace or include its contents in the task description; "
+            "do not skip permission checks."
+        )
+    elif kind == "write":
+        guidance = (
+            "Write only to files inside the workspace (read-only tasks cannot write files); "
+            "do not skip permission checks."
+        )
+    else:
+        guidance = (
+            "This run does not allow that action; adjust the task so it is not needed, "
+            "and do not skip permission checks."
+        )
+    return f"{fact} {guidance}\n\n{denied}"
+
+
 AGY_ENV_MCP_GLOBAL_NOTE = (
     "AGY only has a global configuration: the agy CLI cannot take an MCP configuration per call, so `ma-env` is "
     "registered in this machine's global AGY configuration with `agy mcp add`, and the operator sees it when using agy "
@@ -128,28 +334,47 @@ async def _probe_agy_account(binary: str, model_hint: str = "") -> ExecutorAccou
 
 
 def agy_result_usage(result: Any) -> dict[str, Any]:
-    """F32: token counts from AGY's final `result` event.
+    """F32: token counts from AGY's final `result` event. Cache reads are not part of its input_tokens (a request with
+    2,481 input tokens read 10,560 from the cache, AGY 1.6.2), whatever its total_tokens adds up to.
 
-    Whether cache reads are already inside input_tokens is not documented, so AGY's own total_tokens
-    decides: when it equals input + output + thinking, the cache is inside input and is split out.
-    Whether a resumed conversation reports only its own round is unverified (ROADMAP B48).
+    A resumed conversation counts on from its earlier rounds here; `AgyRoundUsage` gives one round's own.
     """
     if not isinstance(result, dict) or not isinstance(result.get("usage"), dict):
         return {}
     usage = result["usage"]
-    num = {key: _int(usage.get(key)) for key in ("input_tokens", "output_tokens", "thinking_tokens", "cache_read_tokens")}
-    input_tokens = num["input_tokens"]
-    if num["cache_read_tokens"] and _int(usage.get("total_tokens")) == (
-        num["input_tokens"] + num["output_tokens"] + num["thinking_tokens"]
-    ):
-        input_tokens = max(0, input_tokens - num["cache_read_tokens"])
     return add_usage({}, {
-        "input_tokens": input_tokens,
+        "input_tokens": usage.get("input_tokens"),
         "output_tokens": usage.get("output_tokens"),
         "cache_read_tokens": usage.get("cache_read_tokens"),
         "reasoning_tokens": usage.get("thinking_tokens"),
         "num_turns": result.get("num_turns"),
     })
+
+
+class AgyRoundUsage:
+    """B48: what one AGY process used, from its stream events.
+
+    The `result` event's totals (tokens and `num_turns`) cover the whole conversation, earlier processes included.
+    Each step reports its own tokens, and their sum is exactly what the process added (AGY 1.6.2, 2026-12-23).
+    """
+
+    def __init__(self) -> None:
+        self._steps: dict[tuple[Any, Any], dict[str, Any]] = {}
+
+    def note(self, evt: dict[str, Any]) -> None:
+        step = evt.get("step_update")
+        if isinstance(step, dict) and isinstance(step.get("usage"), dict):
+            self._steps[evt.get("conversation_id"), step.get("step_index")] = step["usage"]  # a step's last word counts
+
+    def total(self, result: Any) -> dict[str, Any]:
+        """The round's usage; the result's own numbers when no step reported any."""
+        if not self._steps:
+            return agy_result_usage(result)
+        keys = {key for usage in self._steps.values() for key in usage}
+        return agy_result_usage({
+            "usage": {key: sum(_int(usage.get(key)) for usage in self._steps.values()) for key in keys},
+            "num_turns": 1,
+        })
 
 
 class AgyCliOrSdkAdapter(ExecutorAdapter):
@@ -176,9 +401,30 @@ class AgyCliOrSdkAdapter(ExecutorAdapter):
         self.model_hint = model_hint.strip()
         eff = reasoning_effort.strip().lower()
         self.reasoning_effort = eff if eff in VALID_AGY_EFFORTS else ""
+        self._sandbox_missing: str | None = None  # why this machine has no command sandbox; "" when it has one
 
     async def probe_account(self) -> ExecutorAccount:
         return await _probe_agy_account(self.agy_bin, self.model_hint)
+
+    async def sandbox_missing(self) -> str:
+        """Why AGY cannot confine commands on this machine, or "" when it can. Asked once; calls no model.
+
+        `/config` with Auto mode, which needs the sandbox, prints the reason. When the answer is unclear the sandbox
+        counts as there: commands are then refused rather than run unconfined.
+        """
+        if self._sandbox_missing is None:
+            build = _windows_build()
+            if build is not None and build < 26100:
+                self._sandbox_missing = "it needs Windows 11 24H2 or later"
+            else:
+                output, error = await read_account_cli([
+                    shutil.which(self.agy_bin) or self.agy_bin, "-p", "/config", "--sandbox", "--mode", "auto",
+                ], merge_stderr=True)
+                if error:
+                    return ""  # ask again next time
+                match = _NO_SANDBOX_RE.search(output)
+                self._sandbox_missing = match.group(1).strip()[:300] if match else ""
+        return self._sandbox_missing
 
     async def probe(self) -> WorkerCapabilityProfile:
         try:
@@ -193,6 +439,8 @@ class AgyCliOrSdkAdapter(ExecutorAdapter):
             if has_sdk
             else (f"Resolved binary: {exe}" if exe else "Neither google-antigravity SDK nor `agy` CLI found")
         )
+        if exe and (missing := await self.sandbox_missing()):
+            detail += f". Commands run without a sandbox on this machine: {missing}"
         return WorkerCapabilityProfile(
             agent_id=self.agent_id,
             executor_type=self.executor_type,
@@ -215,7 +463,12 @@ class AgyCliOrSdkAdapter(ExecutorAdapter):
         prompt_text: str,
         *,
         resume_session_id: str = "",
+        allow: tuple[str, ...] = AGY_RUN_ALLOW,
+        commands_in_sandbox: bool = False,
+        add_dirs: tuple[Path, ...] = (),
     ) -> list[str]:
+        """`allow`: the run's permission rules. `commands_in_sandbox`: run commands without asking, inside the sandbox
+        only. `add_dirs`: more directories to read (in `plan` mode the file tools cannot write to them)."""
         exe = shutil.which(self.agy_bin) or self.agy_bin
         mode = "plan" if is_read_only(invocation) else "accept-edits"
         cmd = [
@@ -228,31 +481,54 @@ class AgyCliOrSdkAdapter(ExecutorAdapter):
             mode,
             "--sandbox",
             "--settings",
-            AGY_RUN_SETTINGS,
+            agy_run_settings(allow, commands_in_sandbox=commands_in_sandbox),
         ]
         if resume_session_id:
             cmd.extend(["--resume", resume_session_id])
         if invocation.output_summary_path and invocation.sandbox_mode != "read-only":
             cmd.extend(["--add-dir", str(invocation.output_summary_path.parent)])
+        for path in add_dirs:
+            cmd.extend(["--add-dir", str(path)])
         if self.model_hint:
             cmd.extend(["--model", self.model_hint])
         if effort := self.effort_for(invocation):
             cmd.extend(["--effort", effort])
         return cmd
 
+    async def _task_command(self, invocation: ExecutionInvocation, prompt_text: str) -> tuple[list[str], dict[str, str]]:
+        """The command line and environment of a task's run."""
+        env = self._launch_env(invocation)
+        resume = invocation.resume_session_id if invocation.followup_prompt else ""
+        if await self.sandbox_missing():
+            allow, sandboxed = ("command(*)", *AGY_RUN_ALLOW), False
+        else:
+            read_dirs = await asyncio.to_thread(sandbox_read_dirs, invocation.worktree_path, env)
+            allow, sandboxed = (*AGY_RUN_ALLOW, *(f"read_file({path})" for path in read_dirs)), True
+            if not resume:
+                prompt_text += SANDBOX_NOTE
+                if await asyncio.to_thread(_git_names_a_proxy, invocation.worktree_path, env):
+                    prompt_text += GIT_PROXY_NOTE.format(proxy="$env:HTTPS_PROXY" if os.name == "nt" else "$HTTPS_PROXY")
+        return self.build_command(
+            invocation, with_summary_instructions(invocation, prompt_text), resume_session_id=resume, allow=allow,
+            commands_in_sandbox=sandboxed,
+        ), env
+
+    @staticmethod
+    def _resume_prompt(invocation: ExecutionInvocation, text: str) -> str:
+        # Only in the worktree the session started in: AGY runs every command there and cannot be moved (B174).
+        prompt_text = f"{text}\n\nWorking directory: `{invocation.worktree_path}`\n"
+        if not is_read_only(invocation):
+            prompt_text += f"Output Summary JSON Path: `{invocation.output_summary_path}`\n"
+        return prompt_text
+
     async def start(self, invocation: ExecutionInvocation) -> ExecutionHandle:
         use_resume = bool(invocation.resume_session_id and invocation.followup_prompt)
-        if use_resume:
-            prompt_text = f"{invocation.followup_prompt}\n\nWorking directory: `{invocation.worktree_path}`\n"
-            if not is_read_only(invocation):
-                prompt_text += f"Output Summary JSON Path: `{invocation.output_summary_path}`\n"
-            prompt_text = with_summary_instructions(invocation, prompt_text)
-            cmd = self.build_command(invocation, prompt_text, resume_session_id=invocation.resume_session_id)
-        else:
-            # Read-only: `plan` mode and no `--add-dir`, so the summary comes back as the final message (B80).
-            prompt_text = with_summary_instructions(invocation, invocation.prompt_file.read_text(encoding="utf-8"))
-            cmd = self.build_command(invocation, prompt_text)
-        sub_env = self._launch_env(invocation)
+        # Read-only: `plan` mode and no `--add-dir`, so the summary comes back as the final message (B80).
+        cmd, sub_env = await self._task_command(
+            invocation,
+            self._resume_prompt(invocation, invocation.followup_prompt) if use_resume
+            else invocation.prompt_file.read_text(encoding="utf-8"),
+        )
         previous_summary = summary_mtime(invocation.output_summary_path)
         with executor_launch("AGY CLI"):
             managed = await spawn_managed_process(cmd, cwd=invocation.worktree_path, env=sub_env, stdin_pipe=False)
@@ -282,9 +558,14 @@ class AgyCliOrSdkAdapter(ExecutorAdapter):
         last_flush_ts = asyncio.get_running_loop().time()
         startup_diagnostics: list[str] = []
         work_started = False
+        round_usage = AgyRoundUsage()
+        usage_before = dict(handle.backend_ref.get("usage") or {})  # of the processes before this one in the round
         try:
             assert managed.proc.stdout is not None
-            deadline = asyncio.get_running_loop().time() + handle.invocation.timeout_sec
+            # Kept when a refused action or a failed resume starts another process: one limit for the whole round.
+            deadline = handle.backend_ref.setdefault(
+                "deadline", asyncio.get_running_loop().time() + handle.invocation.timeout_sec
+            )
             while True:
                 remaining = deadline - asyncio.get_running_loop().time()
                 if remaining <= 0:
@@ -317,6 +598,7 @@ class AgyCliOrSdkAdapter(ExecutorAdapter):
 
                 if isinstance(parsed, dict) and "event" in parsed:
                     evt_name = parsed.get("event")
+                    round_usage.note(parsed)
                     if evt_name in ("step_update", "result"):
                         handle.backend_ref["produced"] = True
                     if evt_name == "init":
@@ -381,7 +663,7 @@ class AgyCliOrSdkAdapter(ExecutorAdapter):
                             lines_buf.append(flush_msg)
                             yield ExecutionEvent(kind="progress", message=f"💬 {flush_msg}")
                         res_obj = parsed.get("result") or {}
-                        handle.backend_ref["usage"] = agy_result_usage(res_obj)
+                        handle.backend_ref["usage"] = add_usage(dict(usage_before), round_usage.total(res_obj))
                         final_resp = str(res_obj.get("response") or handle.backend_ref.get("response_buf") or "").strip()
                         if final_resp:
                             handle.backend_ref["last_line"] = final_resp[:1500]
@@ -463,8 +745,7 @@ class AgyCliOrSdkAdapter(ExecutorAdapter):
                 fb_prompt = inv.artifact_dir / "followup_prompt.md"
                 fb_prompt.write_text(fresh_followup_prompt(inv, inv.followup_prompt), encoding="utf-8")
                 fresh_inv = replace(inv, prompt_file=fb_prompt, resume_session_id="", followup_prompt="")
-                cmd = self.build_command(fresh_inv, with_summary_instructions(fresh_inv, fb_prompt.read_text(encoding="utf-8")))
-                sub_env = self._launch_env(fresh_inv)
+                cmd, sub_env = await self._task_command(fresh_inv, fb_prompt.read_text(encoding="utf-8"))
                 handle.invocation = fresh_inv
                 previous_summary = summary_mtime(fresh_inv.output_summary_path)
                 with executor_launch("AGY CLI"):
@@ -480,6 +761,34 @@ class AgyCliOrSdkAdapter(ExecutorAdapter):
                     lines=[],
                     response_buf="",
                 )
+                self.current_load += 1  # the nested stream's `finally` releases it again
+                async for ev in self.stream_events(handle):
+                    yield ev
+                return
+            refusals = int(handle.backend_ref.get("refusals") or 0)
+            session_id = str(handle.backend_ref.get("session_id") or "")
+            if rc == 0 and handle.backend_ref.get("permission_denied") and session_id and refusals < MAX_REFUSALS:
+                # AGY stops at a refused action. Resume the session, which knows the task, and have it go on without.
+                managed.close_handle()
+                yield ExecutionEvent(
+                    kind="progress",
+                    message=f"⚠️ AGY was refused an action; telling it to go on without it ({refusals + 1}/{MAX_REFUSALS})",
+                )
+                cmd, sub_env = await self._task_command(
+                    replace(inv, resume_session_id=session_id, followup_prompt=REFUSED_FOLLOWUP),
+                    self._resume_prompt(inv, REFUSED_FOLLOWUP),
+                )
+                if handle.cancelled:
+                    yield ExecutionEvent(kind="cancelled", message="AGY CLI cancelled", stage="CANCELLED")
+                    return
+                with executor_launch("AGY CLI"):
+                    next_process = await spawn_managed_process(cmd, cwd=inv.worktree_path, env=sub_env, stdin_pipe=False)
+                handle.backend_ref.update(
+                    managed=next_process, refusals=refusals + 1, permission_denied="", resumed=True, produced=False,
+                    last_line="", final_message="", response_buf="",
+                )
+                if handle.cancelled:  # while the process was starting
+                    await next_process.terminate_tree()
                 self.current_load += 1  # the nested stream's `finally` releases it again
                 async for ev in self.stream_events(handle):
                     yield ev
@@ -517,7 +826,11 @@ class AgyCliOrSdkAdapter(ExecutorAdapter):
         denied = str(handle.backend_ref.get("permission_denied") or "")
         if denied and not handle.cancelled:
             sid = str(handle.backend_ref.get("session_id") or "")
-            summary = ExecutorOutputSummary(executor_status="FAILED_EXECUTOR", summary=denied, session_id=sid)
+            summary = ExecutorOutputSummary(
+                executor_status="FAILED_EXECUTOR",
+                summary=_format_permission_denied_summary(denied),
+                session_id=sid,
+            )
         else:
             summary = _read_summary_or_fallback(handle, handle.backend_ref.get("last_line") or "AGY CLI completed.")
         summary.model = self.model_hint

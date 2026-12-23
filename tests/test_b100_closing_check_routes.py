@@ -101,3 +101,62 @@ async def test_mcp_finish_run_tool(live):
     result = await mcp.call_tool("finish_run", {"project_id": PROJECT, "run_id": run_id, "reason": "Unrelated"})
     assert not result.is_error
     assert scheduler.get_run(run_id)["status"] == "COMPLETED"
+
+
+async def test_closing_check_node_route_sets_clears_and_validates(live):
+    """B172: PUT /api/live/projects/{id}/closing-check-node sets, clears, validates, and feeds closing_check cards."""
+    client, scheduler = live
+    scheduler.register_worker({
+        "schema_version": "1.0", "node_id": "node-1", "host_os": "linux",
+        "reported_at": utc_now_iso(), "executors": [],
+    })
+    scheduler.register_worker({
+        "schema_version": "1.0", "node_id": "node-old", "host_os": "linux",
+        "reported_at": utc_now_iso(), "executors": [],
+    })
+    with scheduler.storage.transaction() as conn:
+        conn.execute("INSERT INTO node_admin (node_id, retired_at) VALUES ('node-old', ?)", (utc_now_iso(),))
+
+    url = f"/api/live/projects/{PROJECT}/closing-check-node"
+    saved = await client.put(url, json={"node_id": "node-1"})
+    assert saved.status_code == 200, saved.text
+    assert saved.json() == {"project_id": PROJECT, "closing_check_node_id": "node-1"}
+    assert scheduler.get_project(PROJECT)["config"]["closing_check_node_id"] == "node-1"
+
+    unknown_en = await client.put(url, json={"node_id": "ghost"})
+    unknown_zh = await client.put(url, json={"node_id": "ghost"}, headers={"X-BSwat-Lang": "zh"})
+    assert unknown_en.status_code == unknown_zh.status_code == 400
+    assert "ghost" in unknown_en.json()["detail"]
+    assert "Broker 中没有 Worker 节点 'ghost'" == unknown_zh.json()["detail"]
+
+    retired = await client.put(url, json={"node_id": "node-old"})
+    assert retired.status_code == 400
+    assert "retired" in retired.json()["detail"]
+
+    bad_type = await client.put(url, json={"node_id": 123})
+    assert bad_type.status_code == 400
+
+    cleared = await client.put(url, json={"node_id": ""})
+    assert cleared.status_code == 200, cleared.text
+    assert cleared.json() == {"project_id": PROJECT, "closing_check_node_id": None}
+    assert "closing_check_node_id" not in scheduler.get_project(PROJECT)["config"]
+
+    # Conversation feed carries fallback fields on closing_check cards.
+    scheduler.create_brain("b1", "Brain 1", [PROJECT])
+    conv = scheduler.create_conversation(project_id=PROJECT, brain_id="b1")
+    run = scheduler.start_conversation_run(conv["conversation_id"], goal="test fallback")["run"]
+    with scheduler.storage.transaction() as conn:
+        scheduler._emit_event(
+            conn=conn, event_type="run.verifying", severity="INFO", project_id=PROJECT, run_id=run["run_id"],
+            actor_kind="broker", actor_id="scheduler",
+            summary="fallback test",
+            payload={
+                "check_id": "rc-1", "node_id": "node-2", "commit": "a" * 40,
+                "preferred_node_id": "node-1", "fallback_reason": "offline",
+            },
+        )
+    cards = scheduler.conversation_feed(conv["conversation_id"])["cards"]
+    closing = next(c for c in cards if c["kind"] == "closing_check")
+    assert closing["node_id"] == "node-2"
+    assert closing["preferred_node_id"] == "node-1"
+    assert closing["fallback_reason"] == "offline"

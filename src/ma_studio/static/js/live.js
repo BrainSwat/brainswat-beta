@@ -1562,7 +1562,47 @@ function chooseBrainActivationNode(agent) {
   return { nodeId: "", reason: online.length ? "ambiguous" : "none" };
 }
 
+/** A Broker identifier made from a card's ID: [a-z0-9][a-z0-9_-]{1,31}. */
+function brainIdFrom(value) {
+  return String(value || "").toLowerCase().replace(/[^a-z0-9_-]/g, "-").replace(/^[^a-z0-9]+/, "").slice(0, 32);
+}
+
+/** B94: a revoked Brain ID stays revoked, so its card continues under the first free `<card ID>-2`, `-3`, ... Free means
+ *  that no Brain has it (activating an active one would replace its token) and no other card goes by it
+ *  (liveBrainForAgent also matches a Brain by the card's own ID). */
+function nextFreeBrainId(agent, brains) {
+  const taken = new Set(brains.map((b) => b.brain_id));
+  for (const other of appState.data?.inventory?.agents || []) {
+    if (other.id === agent.id) continue;
+    for (const id of [other.id, other.brain_id]) if (id) taken.add(id).add(brainIdFrom(id));
+  }
+  const base = brainIdFrom(agent.id) || brainIdFrom(agent.brain_id);
+  for (let n = 2; ; n += 1) {
+    const suffix = `-${n}`;
+    const id = base.slice(0, 32 - suffix.length) + suffix;
+    if (!taken.has(id)) return id;
+  }
+}
+
+/** Cards that got a new Brain ID since the page was loaded. Kept outside the canvas data and drawn from here on every
+ *  render, so the polling during activation does not wipe the note. */
+const brainNewIdNotes = new Map(); // card ID -> { id, oldId }
+
+function brainNewIdNoteHtml(agent) {
+  const note = brainNewIdNotes.get(agent.id);
+  if (!note || note.id !== agent.brain_id) return "";
+  if ((appState.live.brains || []).some((b) => b.brain_id === note.id && b.revoked_at)) return "";
+  return `<div id="brain-new-id-note" class="brain-driver-detail is-warn" role="status">${esc(t("live.brainActivatedNewIdNote", {
+    ...note,
+    settings: t("insp.advancedConfig"),
+    selfEdit: t("live.allowSelfEditLabel"),
+    selfApprove: t("live.allowSelfApproveLabel"),
+  }))}</div>`;
+}
+
 async function provisionAgentAsBrain(agent, agentId) {
+  const leavesExecutorRole = agent.role === "worker";
+  if (leavesExecutorRole && !confirm(t("live.brainActivateRoleConfirm", { name: agent.name || agent.id }))) return;
   await refreshNodeHubData({ silent: true });
   const choice = chooseBrainActivationNode(agent);
   const nodeId = choice.nodeId;
@@ -1592,9 +1632,13 @@ async function provisionAgentAsBrain(agent, agentId) {
     showToast(t("live.projectCardRequiredToast"), "warn");
     return;
   }
-  // The Brain identity: lowercase id derived from the agent; the Broker issues its own token to the Worker.
-  const brainId = (agent.brain_id || agent.id || "").toLowerCase().replace(/[^a-z0-9_-]/g, "-").replace(/^[^a-z0-9]+/, "").slice(0, 32);
   try {
+    // The Brain identity: lowercase id derived from the agent; the Broker issues its own token to the Worker. The list
+    // is fetched anew, since the one in appState may be older than a revocation or than another Brain with that id.
+    const { brains } = await apiFetch("/api/live/brains");
+    const currentId = brainIdFrom(agent.brain_id || agent.id);
+    const revoked = brains.some((b) => b.brain_id === currentId && b.revoked_at);
+    const brainId = revoked ? nextFreeBrainId(agent, brains) : currentId;
     const res = await apiFetch(`/api/live/brains/${encodeURIComponent(brainId)}/activate`, {
       method: "POST",
       body: JSON.stringify({
@@ -1612,6 +1656,7 @@ async function provisionAgentAsBrain(agent, agentId) {
       agent.brain_id = brainId;
       scheduleSave();
     }
+    if (revoked) brainNewIdNotes.set(agent.id, { id: brainId, oldId: currentId });
     appState.nodeHub.activeDiag = res;
     showToast(
       t("live.brainActivatingToast", {
@@ -1637,6 +1682,10 @@ async function provisionAgentAsBrain(agent, agentId) {
           if (latest.status === "PASSED") {
             agent.brain_ready = true;
             if (!agent.role || agent.role === "auto") agent.role = "brain";
+            else if (leavesExecutorRole && agent.role === "worker") {
+              agent.role = "brain";
+              followPresetPrompt(agent, "executor");
+            }
             await saveNow();
             showToast(t("live.brainActivatedToast", { agentId: agent.id }), "success");
           } else if (latest.status === "FAILED") {

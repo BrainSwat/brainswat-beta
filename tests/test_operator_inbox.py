@@ -156,9 +156,19 @@ class InboxKindTests(InboxTestCase):
         self.assertEqual((item["run_id"], item["task_count"], item["task_ids"]), (run_id, 2, ["p1", "p2"]))
         self.assertEqual(item["owner_brain_id"], BRAIN)
         self.assertEqual(item["actions"][0]["path"], f"/api/live/runs/{run_id}/approve-dag")
+        self.assertNotIn("reason", item)
 
         self.sched.approve_run_dag(run_id)
         self.assertEqual(self.items("awaiting_approval"), [])
+
+    def test_additions_waiting_in_a_semi_run_say_how_much_the_plan_grew(self) -> None:
+        run_id = self.make_brain_run()
+        for batch in (["p1"], ["a1", "a2"], ["b1", "b2"]):
+            self.submit(*batch, run_id=run_id, brain_id=BRAIN)
+        (item,) = self.items("awaiting_approval")
+        self.assertEqual(item["reason"], {"kind": "plan_growth", "planned": 1, "added": 2, "waiting": 2})
+        self.assertEqual(item["task_ids"], ["b1", "b2"])
+        self.assertEqual([action["id"] for action in item["actions"]], ["approve", "open_run"])
 
     def test_brain_message_is_unread_until_the_operator_replies(self) -> None:
         run_id = self.make_brain_run()

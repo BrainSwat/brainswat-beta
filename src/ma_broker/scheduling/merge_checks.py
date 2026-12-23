@@ -256,11 +256,15 @@ class MergeChecksMixin:
         self._pending_merge_signals.append((node_id, diag_id))
         return True
 
-    def _merge_check_fallback_node(self, conn, *, require_prepare: bool = False) -> str | None:
+    def _merge_check_fallback_node(
+        self, conn, *, require_prepare: bool = False, exclude_node_id: str | None = None,
+    ) -> str | None:
         rows = conn.execute(
             "SELECT node_id, registration_json FROM worker_nodes WHERE status = 'ONLINE' ORDER BY last_seen_at DESC"
         ).fetchall()
         for row in rows:
+            if exclude_node_id and row["node_id"] == exclude_node_id:
+                continue
             if not require_prepare or self._registration_supports_prepare(row["registration_json"]):
                 return row["node_id"]
         return None

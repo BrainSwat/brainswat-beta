@@ -340,9 +340,10 @@ async def test_the_worker_fetches_the_code_and_the_prompt_reads_it(scheduler, tm
     # Fetched but out of reach of the Brain's own sandbox counts as not available, and nothing is reported.
     posts.clear()
     monkeypatch.setattr(diagnostics, "codex_sandbox_reads_commits", lambda *args: False)
-    for cli, adapter in (("codex", CodexCliAdapter("planner", codex_bin="codex")), ("agy", None)):
-        unreadable, _ = await worker._prepare_turn_review("diag-1", {**payload, "cli": cli}, adapter)
-        assert "Not available on this machine: impl, lost." in unreadable["prompt"]
+    unreadable, _ = await worker._prepare_turn_review(
+        "diag-1", {**payload, "cli": "codex"}, CodexCliAdapter("planner", codex_bin="codex"),
+    )
+    assert "Not available on this machine: impl, lost." in unreadable["prompt"]
     assert posts == []
 
 

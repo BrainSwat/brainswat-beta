@@ -185,7 +185,8 @@ def _missing_verification_programs(commands: list[dict[str, Any]]) -> list[str]:
 
 _SH_MISSING = re.compile(r"^(?:/bin/)?sh: (?:(?:line )?[0-9]+: )?(.+): (?:command )?not found\s*$", re.MULTILINE)
 _CMD_MISSING = re.compile(
-    r"^'([^'\r\n]+)' is not recognized as an internal or external command,\s*operable program or batch file\.",
+    r"^'([^'\r\n]+)' (?:is not recognized as an internal or external command,\s*operable program or batch file\."
+    r"|不是内部或外部命令，也不是可运行的程序\s*或批处理文件。)",
     re.MULTILINE | re.IGNORECASE,
 )
 _SH_SYNTAX = re.compile(r"^(?:/bin/)?sh: (?:line )?[0-9]+: [Ss]yntax error", re.MULTILINE)
@@ -303,7 +304,7 @@ class VerificationHarness:
                 captured_tail = _tail_lines(captured, tail_limit)
                 tail = f"{header}\n{captured_tail[-remaining:]}"
             else:
-                tail = _tail_lines(sanitized, tail_limit)[:5800]
+                tail = _tail_lines(sanitized, tail_limit)[-5800:]
             results.append(
                 {
                     "name": name,

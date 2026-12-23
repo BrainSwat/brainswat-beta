@@ -21,8 +21,12 @@ from ma_broker.scheduling.common import (
 from ma_core.usage import add_usage
 from ma_broker.scheduling.cross_review import check_review_spec_in_tx
 from ma_broker.scheduling.explore import check_explore_spec_in_tx
+from ma_broker.scheduling.plan_growth import (
+    absorb_additions_in_tx, place_submission_in_tx, submission_awaiting_approval,
+)
+from ma_broker.scheduling.run_checks import closing_check_commands
 from ma_broker.scheduling.task_scope import (
-    check_brain_guardrails_in_tx, cross_run_conflicts, dispatch_scope_overlaps,
+    check_brain_guardrails_in_tx, cross_run_conflicts, dispatch_scope_overlaps, dispatch_scope_waits,
 )
 from ma_broker.scheduling.task_effort import EFFORT_GUIDANCE
 from ma_broker.scheduling.verification import validate_task_spec, validate_task_verification
@@ -31,6 +35,7 @@ from ma_broker.scheduling.verification import validate_task_spec, validate_task_
 def _run_view(run: Row | dict[str, Any]) -> dict[str, Any]:
     view = dict(run)
     view["attempt_budget_used"] = view["total_attempts"] - view.pop("attempt_budget_baseline")
+    view.pop("plan_turn")
     return view
 
 
@@ -225,6 +230,8 @@ class RunsMixin:
                 )
                 if status == "QUEUED":
                     queued_ids.append(task_id)
+            if selected:
+                absorb_additions_in_tx(conn, run_id)
         self._notify_workers_of_queued(queued_ids)
         return {"run_id": run_id, "approved_task_ids": selected, "queued_task_ids": queued_ids}
 
@@ -531,21 +538,29 @@ class RunsMixin:
                 tr("scope.wildcard", task_id=spec["task_id"])
                 for spec in tasks if "**/*" in spec.get("scope", {}).get("paths", [])
             ]
-            warning_fields = {"warnings": warnings} if warnings else {}
-            if not new_specs:
+
+            def submission_result() -> dict[str, Any]:
+                waits = dispatch_scope_waits(conn, tasks)
+                growth = submission_awaiting_approval(conn, run_id, [t["task_id"] for t in tasks])
                 return {
                     "task_ids": [t["task_id"] for t in tasks],
-                    "queued_task_ids": [],
+                    "queued_task_ids": queued_ids,
                     "dag_valid": True,
                     "scope_overlaps": dispatch_scope_overlaps(conn, project_id, tasks),
-                    **warning_fields,
+                    **({"scope_waits": waits} if waits else {}),
+                    **({"awaiting_approval": growth} if growth else {}),
+                    **({"warnings": warnings} if warnings else {}),
                 }
+
+            if not new_specs:
+                return submission_result()
 
             # F54 pure chat: in its conversation's turn a Brain dispatches only into that conversation's runs, and
             # it never adds tasks to a finished conversation run (that is a new run, which it proposes).
             self._check_turn_scope_in_tx(conn, brain_id, run_id)
             if brain_id is not None:
                 self._check_run_reopen_in_tx(conn, run_id, brain_id=brain_id)
+            self._require_turn_code_in_tx(conn, brain_id, project_id)
             if proj["config"].get("scope_overlap_policy") == "reject":
                 conflicts = cross_run_conflicts(dispatch_scope_overlaps(conn, project_id, new_specs), new_specs)
                 if conflicts:
@@ -563,7 +578,10 @@ class RunsMixin:
                 ).fetchall()
             }
             now = datetime.now(timezone.utc).isoformat(timespec="microseconds").replace("+00:00", "Z")
-            awaiting_approval = brain_id is not None and run["autonomy"] == "suggest"
+            plan_role, plan_grew = place_submission_in_tx(
+                conn, run_id=run_id, autonomy=run["autonomy"], brain_id=brain_id, new_tasks=len(new_specs),
+            )
+            awaiting_approval = plan_grew or (brain_id is not None and run["autonomy"] == "suggest")
             for spec in new_specs:
                 tid = spec["task_id"]
                 deps = spec.get("depends_on", [])
@@ -577,9 +595,9 @@ class RunsMixin:
                 conn.execute(
                     """
                     INSERT INTO tasks (task_id, project_id, run_id, title, task_type, priority, target_agent, dispatcher,
-                        routing_rationale, spec_json, status, dag_approval_required, attempt_no, max_retries,
+                        routing_rationale, spec_json, status, dag_approval_required, plan_role, attempt_no, max_retries,
                         base_commit, created_at, updated_at)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?)
                     """,
                     (
                         tid,
@@ -594,6 +612,7 @@ class RunsMixin:
                         self.storage.dumps(spec),
                         status,
                         awaiting_approval,
+                        plan_role,
                         max_retries,
                         review_bases.get(tid) or spec.get("base_commit"),
                         now,
@@ -624,7 +643,7 @@ class RunsMixin:
                         payload={"target_agent": spec["target_agent"], "status": status},
                     )
                 )
-            overlaps = dispatch_scope_overlaps(conn, project_id, tasks)
+            result = submission_result()
             if run["status"] in ("COMPLETED", "VERIFYING"):
                 self._check_run_reopen_in_tx(conn, run_id)
                 self._cancel_run_checks_in_tx(conn, run_id)
@@ -638,13 +657,7 @@ class RunsMixin:
 
         self._broadcast_events(events, project_id)
         self._notify_workers_of_queued(queued_ids)
-        return {
-            "task_ids": [t["task_id"] for t in tasks],
-            "queued_task_ids": queued_ids,
-            "dag_valid": True,
-            "scope_overlaps": overlaps,
-            **warning_fields,
-        }
+        return result
 
     def _notify_workers_of_queued(self, task_ids: list[str]) -> None:
         if not task_ids:
@@ -747,6 +760,15 @@ class RunsMixin:
             snapshot["dispatch_targets"] = self._brain_dispatch_targets(
                 policy, brain_id, self._brain_agent_id(brain_id), brain_config["allow_self_edit"],
             )
+            # B179: what a task runs when its spec names no command, and what runs once at the end of the run anyway.
+            own = self.storage.query_one("SELECT verification_json FROM runs WHERE run_id = ?", (run["run_id"],)) if run else None
+            defaults = (own and self.storage.loads(own["verification_json"], None)) or (
+                proj["config"].get("default_verification_commands") or []
+            )
+            snapshot["checks"] = {
+                "task_default": [command["cmd"] for command in defaults],
+                "closing_check": [command["cmd"] for command in closing_check_commands(proj["config"])],
+            }
             memory = self.memory_for_brain(project_id)  # F76
             if memory:
                 snapshot["memory"] = memory

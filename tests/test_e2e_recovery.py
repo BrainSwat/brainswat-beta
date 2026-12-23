@@ -150,13 +150,13 @@ class MergeConflictRecoveryTest(unittest.TestCase):
             sample_task(project_id=pid, run_id=run_id, task_id=tid, title=f"[MOCK_CONFLICT] edit {tid}", verify_cmd=verify)
             for tid in ("c-01", "c-02")
         ]
-        await _tool(mcp, "submit_task_dag", {"project_id": pid, "run_id": run_id, "tasks": tasks})
+        for spec in tasks:
+            spec["scope"] = {"paths": ["shared_conflict.txt"], "exclusive": False}
+        result = await _tool(mcp, "submit_task_dag", {"project_id": pid, "run_id": run_id, "tasks": tasks})
+        self.assertNotIn("scope_waits", result)
 
-        reports = []
-        for _ in range(4):  # a wave may claim one task at a time
-            reports += [w["report"] for w in await daemon.run_once()]
-            if len(reports) == 2:
-                break
+        reports = [w["report"] for w in await daemon.run_once()]
+        self.assertCountEqual([r["task_id"] for r in reports], ["c-01", "c-02"])
         self.assertEqual(sorted(r["status"] for r in reports), ["SUCCESS", "SUCCESS"])
         previous_head = next(r["git"]["head_commit"] for r in reports if r["task_id"] == "c-02")
 

@@ -299,6 +299,88 @@ class ChatCenterRenderTests(unittest.TestCase):
         self.assertIn("PR #12", result["opened"])
         self.assertRegex(result["loading"], r'<button[^>]*data-loading="1"[^>]*disabled><svg[^>]*>.*?</svg><span class="sync-label">交付</span></button>')
 
+    def test_up_to_date_pr_on_run_card_renders_single_pr_link_without_deliver_button(self) -> None:
+        done = {"kind": "run_completed", "run_id": "r1", "seq": 4, "counts": {"accepted": 2}}
+        url = "https://github.com/o/calc/pull/12"
+        feed = {
+            "conversation": {"conversation_id": "c1", "project_id": "p1"},
+            "cards": [done],
+            "state": {"pull_requests": {"r1": {"status": "OPENED", "pr_number": 12, "pr_url": url}}},
+        }
+        plan = {
+            "kind": "pull_request", "available": True, "run_id": "r1",
+            "details": {
+                "host": "github.com", "repository": "o/calc", "head": "bswat/r1", "base": "main",
+                "pull_request": {"status": "OPENED", "pr_number": 12, "pr_url": url, "up_to_date": True},
+            },
+        }
+        html = run_chat(
+            "deliveryPlans.set('p1|r1', { at: Date.now(), plan: __data.plan });"
+            "chatCardActionsHtml(__data.done, __data.feed)",
+            done=done, feed=feed, plan=plan,
+        )
+        self.assertNotIn("data-chat-deliver", html)
+        self.assertEqual(html.count(f'href="{url}"'), 1)
+        self.assertIn("在 GitHub 上看 PR #12", html)
+        self.assertIn("PR #12 已是这个批次的最新结果", html)
+
+    def test_chat_deliver_refetches_plan_once_when_pr_becomes_opened(self) -> None:
+        done = {"kind": "run_completed", "run_id": "r1", "seq": 4, "counts": {"accepted": 2}}
+        url = "https://github.com/o/calc/pull/12"
+        opened_feed = {
+            "conversation": {"conversation_id": "c1", "project_id": "p1"},
+            "cards": [done],
+            "state": {"pull_requests": {"r1": {"status": "OPENED", "pr_number": 12, "pr_url": url}}},
+        }
+        busy_plan = {
+            "kind": "pull_request", "available": False, "reason_code": "busy", "run_id": "r1",
+            "details": {"pull_request": {"status": "PUBLISHING", "pr_number": None, "pr_url": None, "up_to_date": False}},
+        }
+        fresh_plan = {
+            "kind": "pull_request", "available": True, "run_id": "r1",
+            "details": {
+                "host": "github.com", "repository": "o/calc", "head": "bswat/r1", "base": "main",
+                "pull_request": {"status": "OPENED", "pr_number": 12, "pr_url": url, "up_to_date": True},
+            },
+        }
+        res = run_chat(
+            """(async () => {
+              const calls = [];
+              let nextPlan = __data.busy_plan;
+              globalThis.apiFetch = async (u) => { calls.push(u); return nextPlan; };
+              globalThis.chatDeliveryLoaded = () => {};
+              deliveryPlans.set("p1|r1", { at: Date.now(), loading: false, plan: __data.busy_plan });
+              chatCardActionsHtml(__data.done, __data.opened_feed);
+              await Promise.resolve();
+              await Promise.resolve();
+              chatCardActionsHtml(__data.done, __data.opened_feed);
+              await Promise.resolve();
+              const callsAfterStaleRetry = calls.length;
+
+              nextPlan = __data.fresh_plan;
+              deliveryPlans.set("p1|r2", { at: Date.now(), loading: false, plan: __data.busy_plan });
+              const done2 = { ...__data.done, run_id: "r2" };
+              const opened2 = {
+                ...__data.opened_feed,
+                cards: [done2],
+                state: { pull_requests: { r2: { status: "OPENED", pr_number: 12, pr_url: __data.url } } },
+              };
+              chatCardActionsHtml(done2, opened2);
+              await Promise.resolve();
+              await Promise.resolve();
+              const htmlAfterRefresh = chatCardActionsHtml(done2, opened2);
+              return { calls, callsAfterStaleRetry, htmlAfterRefresh };
+            })()""",
+            done=done, opened_feed=opened_feed, busy_plan=busy_plan, fresh_plan=fresh_plan, url=url,
+        )
+        self.assertEqual(res["callsAfterStaleRetry"], 1)
+        self.assertEqual(res["calls"], [
+            "/api/live/projects/p1/delivery?run_id=r1",
+            "/api/live/projects/p1/delivery?run_id=r2",
+        ])
+        self.assertNotIn("data-chat-deliver", res["htmlAfterRefresh"])
+        self.assertEqual(res["htmlAfterRefresh"].count(f'href="{url}"'), 1)
+
     def test_pr_failure_outcomes_say_what_to_do(self) -> None:
         said = run_chat("[prOutcomeText('login_no_access'), prOutcomeText('login_reconnect')]")
         self.assertIn("把它选给 BrainSwat", said[0])
@@ -842,6 +924,37 @@ class ChatRunCardStateTests(unittest.TestCase):
         self.assertIn("tone-start", resumed)
         self.assertNotIn("data-chat-resume", resumed)
         self.assertNotIn("worker offline", resumed)
+
+    def test_plan_growth_reason_shown_in_chat_run_operator_block_zh_and_en(self) -> None:
+        base = _run_feed([{"kind": "plan_proposed", "tasks": [_task("a1", "追加1"), _task("a2", "追加2")]}],
+                         task_counts={"AWAITING_APPROVAL": 2})
+        base["state"]["awaiting_approval"] = [_task("a1", "追加1"), _task("a2", "追加2")]
+        growth_feed = {
+            **base,
+            "state": {**base["state"], "plan_growth": {"planned": 6, "added": 3, "waiting": 2}},
+        }
+        res = run_chat(
+            """(() => {
+              const entry = (f) => buildChatFeedEntries(f).find((e) => e.kind === "run_card");
+              setLang("zh");
+              const zhGrowth = chatRunCardHtml(entry(__data.growth), { feed: __data.growth, mappedRuns: [] });
+              const zhSuggest = chatRunCardHtml(entry(__data.suggest), { feed: __data.suggest, mappedRuns: [] });
+              setLang("en");
+              const enGrowth = chatRunCardHtml(entry(__data.growth), { feed: __data.growth, mappedRuns: [] });
+              const enSuggest = chatRunCardHtml(entry(__data.suggest), { feed: __data.suggest, mappedRuns: [] });
+              return { zhGrowth, zhSuggest, enGrowth, enSuggest };
+            })()""",
+            growth=growth_feed, suggest=base,
+        )
+        self.assertIn("2 个任务待批准 · 原计划 6 个任务，已追加 3 个，这次再加 2 个", res["zhGrowth"])
+        self.assertIn('data-chat-approve="r1"', res["zhGrowth"])
+        self.assertIn('data-chat-reject-plan="r1"', res["zhGrowth"])
+        self.assertNotIn("原计划", res["zhSuggest"])
+        self.assertIn("2 个任务待批准", res["zhSuggest"])
+        self.assertIn("2 tasks to approve · Original plan: 6 task(s), 3 added, 2 more now", res["enGrowth"])
+        self.assertIn('data-chat-approve="r1"', res["enGrowth"])
+        self.assertNotIn("Original plan", res["enSuggest"])
+        self.assertIn("2 tasks to approve", res["enSuggest"])
 
 
 if __name__ == "__main__":

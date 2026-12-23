@@ -64,7 +64,7 @@ When the task reaches "Review", click "View changes". The drawer on the right sh
 ![A task waiting for review](../assets/quickstart-en/15-task-review.png)
 
 - If it is right, click "Accept & Merge". The change goes into the integration branch, `agent/integration`.
-- If not, click "Reject" and say why. The executor continues in its original session.
+- If not, click "Reject" and say why. The executor continues in its original session (AGY starts a new one with the code so far and your comments).
 
 Your `main` has not been touched so far.
 

@@ -20,7 +20,7 @@ INTEGRATION = "agent/custom-integration"
 def git(repo, *args):
     return subprocess.check_output(
         ["git", "-C", str(repo), "-c", "user.name=Diff Test", "-c", "user.email=test@example.invalid", *args],
-        stderr=subprocess.PIPE, text=True,
+        stderr=subprocess.PIPE, text=True, encoding="utf-8", errors="replace",
     ).strip()
 
 

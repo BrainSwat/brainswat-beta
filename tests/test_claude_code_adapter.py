@@ -14,6 +14,7 @@ from ma_broker.storage import BrokerStorage
 from ma_core.config import BrokerConfig, WorkerConfig, utc_now_iso
 from ma_core.schemas import validate_payload
 from ma_worker.adapters import ClaudeCodeCliAdapter, CustomCliAdapter, ExecutionInvocation
+from ma_worker.brain_turns import turn_command
 from ma_worker.daemon import WorkerDaemon, build_adapters_from_config
 from ma_worker.discovery import discover_host_tools
 
@@ -97,6 +98,18 @@ def invocation(tmp_path):
     prompt = artifacts / "prompt.md"
     prompt.write_text("Original task instructions", encoding="utf-8")
     return ExecutionInvocation("task-1", 1, "lease-1", worktree, prompt, artifacts / "summary.json", artifacts)
+
+
+@pytest.mark.parametrize("configured,expected", [("ultra", ""), ("max", "max")])
+def test_effort_in_registration_and_task_and_brain_commands(invocation, configured, expected):
+    adapter = ClaudeCodeCliAdapter(claude_bin="claude-not-installed", reasoning_effort=configured)
+    assert asyncio.run(adapter.probe()).reasoning_effort == expected
+    brain, _ = turn_command(adapter, "claude_code", invocation, "prompt", claude_config=Path("mcp.json"))
+    for command in (adapter.build_command(invocation), brain):
+        if expected:
+            assert command[command.index("--effort") + 1] == expected
+        else:
+            assert "--effort" not in command
 
 
 def test_execute_and_resume(fake_claude, invocation):

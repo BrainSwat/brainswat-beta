@@ -1,7 +1,9 @@
 """Managed Brain prompts on the Broker and Worker turns through fake CLIs and real adapters."""
 
 import json
+import sys
 import time
+import tomllib
 
 import pytest
 
@@ -125,10 +127,10 @@ sys.exit(state.get("code", 0))
         path = tmp_path / "calls.jsonl"
         return [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
 
-    async def turn(adapter, cli, **fields):
+    async def turn(adapter, cli, review_dirs=(), **fields):
         payload = {"brain_id": BRAIN, "cli": cli, "workdir": str(workdir), "prompt": "handle #7", "timeout_sec": 30,
                    **fields}
-        return await run_brain_turn(payload, adapter, local_root=tmp_path / "worker")
+        return await run_brain_turn(payload, adapter, local_root=tmp_path / "worker", review_dirs=review_dirs)
 
     respond()
     with python_cli(script):
@@ -141,7 +143,8 @@ async def test_codex_first_turn_opens_a_read_only_session(fake_cli):
     result = await turn(CodexCliAdapter(BRAIN, codex_bin=str(script)), "codex")
     assert result == {"turn_state": "IDLE", "turn_detail": "Brain turn finished", "session_id": "thread-1"}
     (call,) = calls()
-    assert call["args"][:2] == ["exec", "-c"]
+    assert call["args"][:3] == ["exec", "--skip-git-repo-check", "-c"]
+    assert not any("command=" in arg for arg in call["args"])  # set up by hand: its own configuration has the server
     assert 'mcp_servers.ma-broker.default_tools_approval_mode="approve"' in call["args"]
     assert call["args"][call["args"].index("--sandbox") + 1] == "read-only"
     assert call["args"][call["args"].index("-C") + 1] == str(workdir)
@@ -155,10 +158,35 @@ async def test_codex_later_turn_resumes_the_session(fake_cli):
     result = await turn(CodexCliAdapter(BRAIN, codex_bin=str(script)), "codex", session_id="thread-1")
     assert result["turn_state"] == "IDLE"
     (call,) = calls()
-    assert call["args"][:4] == ["exec", "resume", "-c", 'mcp_servers.ma-broker.default_tools_approval_mode="approve"']
+    assert call["args"][:5] == [
+        "exec", "resume", "--skip-git-repo-check", "-c", 'mcp_servers.ma-broker.default_tools_approval_mode="approve"',
+    ]
     assert call["args"][-2:] == ["thread-1", "-"]
     assert 'sandbox_mode="read-only"' in call["args"]
     assert call["stdin"] == "handle #7"
+
+
+@pytest.mark.parametrize("session_id", ["", "thread-1"])
+async def test_codex_turn_brings_its_own_server_whatever_codex_reads_from_the_directory(fake_cli, tmp_path, session_id):
+    """B176: Codex ignores the project configuration of a directory the user has not trusted."""
+    script, _, _, calls, turn = fake_cli
+    token = store_brain_token(tmp_path / "worker", BRAIN, "secret-token")
+    await turn(CodexCliAdapter(BRAIN, codex_bin=str(script)), "codex", session_id=session_id, broker_url="http://b:1")
+    (call,) = calls()
+    given = [value for flag, value in zip(call["args"], call["args"][1:]) if flag == "-c"]
+    server = tomllib.loads("\n".join(v for v in given if v.startswith("mcp_servers.")))["mcp_servers"]["ma-broker"]
+    assert server["command"] == sys.executable and server["args"][-2:] == ["--brain-token-ref", f"file:{token}"]
+    assert "http://b:1" in server["args"] and server["env"]["PYTHONPATH"]
+    assert server["default_tools_approval_mode"] == "approve" and server["tool_timeout_sec"] == 330
+    assert "secret-token" not in json.dumps(call)
+
+
+async def test_a_failed_turn_shows_the_last_line_even_after_long_warnings(fake_cli):
+    script, _, respond, _, turn = fake_cli
+    respond(lines=["warning: " + "w" * 400, "Not inside a trusted directory"], code=1)
+    result = await turn(CodexCliAdapter(BRAIN, codex_bin=str(script)), "codex")
+    assert result["turn_detail"].startswith("codex exited with code 1: …")
+    assert result["turn_detail"].endswith("Not inside a trusted directory") and len(result["turn_detail"]) <= 300
 
 
 async def test_agy_turn_resumes_with_the_prompt_argument(fake_cli):
@@ -170,6 +198,94 @@ async def test_agy_turn_resumes_with_the_prompt_argument(fake_cli):
     assert call["args"][:2] == ["-p", "handle #7"]
     assert call["args"][call["args"].index("--resume") + 1] == "conv-1"
     assert call["args"][call["args"].index("--mode") + 1] == "plan"
+
+
+@pytest.mark.parametrize("session_id", [None, "conv-1"])
+async def test_agy_turn_may_use_mcp_tools_and_read_what_was_prepared_but_run_no_command(fake_cli, tmp_path, session_id):
+    script, _, _, calls, turn = fake_cli
+    prepared = (tmp_path / "copy", tmp_path / "review files")
+    await turn(AgyCliOrSdkAdapter(BRAIN, agy_bin=str(script)), "agy", session_id=session_id, review_dirs=prepared)
+    (call,) = calls()
+    args = call["args"]
+    assert json.loads(args[args.index("--settings") + 1]) == {
+        "permissions": {"allow": ["mcp(ma-env/*)", "mcp(ma-broker/*)"]},
+    }
+    assert "--sandbox" in args
+    assert [args[at + 1] for at, arg in enumerate(args) if arg == "--add-dir"] == [str(path) for path in prepared]
+
+
+_AGY_DENIED_LINE = (
+    'jetski: no output produced — a tool required the "mcp" permission that headless mode cannot prompt for, so it was '
+    "auto-denied. To allow it, rerun with --dangerously-skip-permissions."
+)
+
+
+def _agy_result(**result):
+    return json.dumps({"event": "result", "result": {"status": "SUCCESS", **result}})
+
+
+def _agy_step(index, kind, state="DONE", **fields):
+    return json.dumps({"event": "step_update", "step_update": {
+        "step_index": index, "step_type": kind, "state": state, **fields,
+    }})
+
+
+# Recorded with agy 1.6.1: the text before the refused command is the whole `response`, and no notice follows.
+_AGY_SPOKE_THEN_REFUSED = [
+    _agy_step(5, "user_input"),
+    _agy_step(6, "system_message"),
+    _agy_step(7, "agent_response", "ACTIVE", text_delta="I will try it now."),
+    _agy_step(7, "agent_response", text_delta="\n"),
+    _agy_step(8, "tool", "ACTIVE", tool_name="run_command"),
+    _agy_step(8, "tool", tool_name="run_command"),
+]
+_AGY_COMMAND_REFUSED = [{"action": "command", "display_name": "Bash"}]
+
+
+@pytest.mark.parametrize("lines, code, permission", [
+    ([*_AGY_SPOKE_THEN_REFUSED, _agy_result(response="I will try it now.\n", denied_actions=_AGY_COMMAND_REFUSED)],
+     0, "command"),
+    ([_agy_result(response=""), _AGY_DENIED_LINE], 0, "mcp"),
+    ([_agy_result(response="", denied_actions=[{"action": "write_file"}])], 0, "write_file"),
+    ([_AGY_DENIED_LINE], 1, "mcp"),
+], ids=["spoke-first", "notice", "denied-actions", "nonzero-exit"])
+async def test_agy_turn_stopped_by_a_refusal_fails_and_names_the_permission(fake_cli, lines, code, permission):
+    script, _, respond, _, turn = fake_cli
+    respond(lines=lines, code=code)
+    result = await turn(AgyCliOrSdkAdapter(BRAIN, agy_bin=str(script)), "agy")
+    assert result["turn_state"] == "FAILED"
+    assert f"denied permission for: {permission}" in result["turn_detail"]
+    assert "--dangerously-skip-permissions" not in json.dumps(result)
+
+
+@pytest.mark.parametrize("before", [[], [
+    *_AGY_SPOKE_THEN_REFUSED,
+    _agy_step(9, "agent_response", "ACTIVE", text_delta="完成"),
+    _agy_step(8, "tool", tool_name="run_command"),  # a late update of the refused step, not a new one
+    _agy_step(10, "system_message"),
+]], ids=["result-only", "steps"])
+async def test_agy_turn_that_answers_after_a_refusal_finishes_with_a_step_about_it(fake_cli, before):
+    script, _, respond, _, turn = fake_cli
+    respond(lines=[*before, _agy_result(response="完成", denied_actions=_AGY_COMMAND_REFUSED * 2)])
+    result = await turn(AgyCliOrSdkAdapter(BRAIN, agy_bin=str(script)), "agy")
+    assert (result["turn_state"], result["turn_reply"]) == ("IDLE", "完成")
+    assert result["turn_steps"][-1] == "⚠️ AGY was denied permission for: command"
+
+
+@pytest.mark.parametrize("cli, line", [
+    ("agy", _agy_result(response=_AGY_DENIED_LINE)),
+    ("agy", _agy_result(response=_AGY_DENIED_LINE)[:-1]),  # cut off: still not a line of AGY's own
+    ("codex", _AGY_DENIED_LINE),
+    ("agy", _agy_result(response="", denied_actions="mcp")),
+    ("agy", _agy_result(response="", denied_actions=["mcp", {}, {"action": []}])),
+], ids=["answer", "cut-answer", "codex", "not-a-list", "bad-items"])
+async def test_only_a_readable_agy_refusal_counts(fake_cli, cli, line):
+    script, _, respond, _, turn = fake_cli
+    adapter = (CodexCliAdapter(BRAIN, codex_bin=str(script)) if cli == "codex"
+               else AgyCliOrSdkAdapter(BRAIN, agy_bin=str(script)))
+    respond(lines=[line])
+    result = await turn(adapter, cli)
+    assert result["turn_state"] == "IDLE" and "turn_steps" not in result
 
 
 _TURN_STREAMS = {
@@ -362,6 +478,7 @@ async def _managed_turn_brain(broker, tmp_path, executor, projects=(PROJECT,)):
     await create_brain(studio, operator, BRAIN, list(projects))
     scheduler.register_worker({
         "schema_version": "1.0", "node_id": "brain-node", "host_os": "linux", "reported_at": utc_now_iso(),
+        "worker_capabilities": ["brain.code_copy"],
         "executors": [{
             "agent_id": BRAIN, "executor_type": executor, "adapter_mode": "cli_exec", "health": "READY",
             "health_detail": "", "capabilities": ["static_review"], "max_concurrency": 1, "current_load": 0,
@@ -385,6 +502,13 @@ def _finish(scheduler, diag, *, ok=True, session_id=None, **turn):
 
 def _payload(scheduler, diag):
     return scheduler.get_diagnostic(diag["diag_id"])["payload"]
+
+
+def _code_is_ready(scheduler, diag):
+    """What the Worker reports before the CLI starts; without it the turn may add no tasks."""
+    scheduler.record_brain_turn_progress(diag_id=diag["diag_id"], progress={"code_ready": {
+        item["project_id"]: item["integration_commit"] for item in _payload(scheduler, diag)["code"]
+    }})
 
 
 def _session_changes(scheduler):
@@ -798,6 +922,7 @@ async def test_a_conversation_turn_proposes_work_and_starts_it_only_when_full_au
     assert (planned(), scheduler.schedule_brain_turns()) == (1, []), "one request per run, never a loop of them"
     scheduler.post_conversation_message(conversation, "开始吧")
     (turn,) = scheduler.schedule_brain_turns()
+    _code_is_ready(scheduler, turn)
     scheduler.submit_task_dag(project_id=PROJECT, run_id=run_id, brain_id=BRAIN, tasks=[
         sample_task(project_id=PROJECT, run_id=run_id, task_id="f54-columns", title="Build the two-column login page"),
     ])
@@ -1055,6 +1180,140 @@ async def test_a_new_batch_replaces_a_large_session_and_carries_the_conversation
     assert _conversation_session(scheduler, conversation) == "conv-b"
 
 
+def _review_event(scheduler, conn, run_id, event_type, **payload):
+    scheduler._emit_event(
+        conn=conn, event_type=event_type, severity="INFO", project_id=PROJECT, run_id=run_id, task_id="check-0",
+        actor_kind="claude_brain", actor_id=BRAIN, summary="review", payload=payload,
+    )
+
+
+async def test_midrun_session_carries_progress_and_forgets_the_old_size(broker, tmp_path):
+    scheduler = await _managed_turn_brain(broker, tmp_path, "codex")
+    _instructions(scheduler, "DUTIES")
+    conversation = _conversation(scheduler)
+    run_id = scheduler.start_conversation_run(conversation, goal="Check every link", title="Links")["run"]["run_id"]
+    planning, prompt = _turn(scheduler)
+    assert prompt.count("Check every link") == 1
+    assert "## Run goal" not in prompt and "## Task status" not in prompt
+    _finish(scheduler, planning, session_id="conv-a", context_tokens=200_000)
+    scheduler.set_topology_policy(PROJECT, {"brain_dispatch": {BRAIN: ["local-mock-1"]}})
+    scheduler.submit_task_dag(project_id=PROJECT, run_id=run_id, brain_id=BRAIN, tasks=[
+        sample_task(project_id=PROJECT, run_id=run_id, task_id="check-0", title="Scan links"),
+    ])
+    with scheduler.storage.transaction() as conn:
+        _review_event(scheduler, conn, run_id, "task.rejected", feedback="Include redirects")
+        _review_event(scheduler, conn, run_id, "task.accepted", review_summary="All links verified")
+        _review_event(scheduler, conn, "other-run", "task.rejected", feedback="Unrelated feedback")
+        carried = scheduler._carried_context_in_tx(conn, conversation)
+        assert "Check every link" in carried and "Include redirects" in carried  # no messages or reports
+        assert "## Last report" not in carried and "## Recent messages" not in carried
+        status = conn.execute("SELECT status FROM tasks WHERE task_id = 'check-0'").fetchone()["status"]
+
+    scheduler.write_milestone_report(
+        project_id=PROJECT, run_id=run_id, brain_id=BRAIN, title="Links report", summary_md="- Scanned links",
+    )
+    scheduler.post_conversation_message(conversation, "Continue")
+    turn, prompt = _turn(scheduler)
+    assert _payload(scheduler, turn)["session_id"] == "conv-a" and "DUTIES" not in prompt
+    _finish(scheduler, turn, session_id="conv-a", context_tokens=200_001)
+    scheduler.post_conversation_message(conversation, "Progress?")
+    turn, prompt = _turn(scheduler)
+    assert _payload(scheduler, turn)["session_id"] is None
+    assert "DUTIES" in prompt and "Call get_project_snapshot first" in prompt
+    assert run_id in prompt and "Check every link" in prompt
+    assert f"check-0 {status} (local-mock-1, attempt 1): Scan links" in prompt
+    assert "## Run goal\nCheck every link\n\n## Task status\n- check-0" in prompt
+    assert (
+        "## Recent acceptances and rejections (oldest first)\n"
+        "- check-0 task.rejected: Include redirects\n"
+        "- check-0 task.accepted: All links verified\n\n## Last report\n"
+    ) in prompt
+    assert (
+        "- Scanned links\n\n## Recent messages (oldest first)\n- Operator: Continue\n- Operator: Progress?"
+    ) in prompt
+    assert "Unrelated feedback" not in prompt
+    _finish(scheduler, turn, session_id="conv-b")
+    scheduler.post_conversation_message(conversation, "Next?")
+    turn, prompt = _turn(scheduler)
+    assert _payload(scheduler, turn)["session_id"] == "conv-b" and "DUTIES" not in prompt
+
+
+@pytest.mark.parametrize("failure", ["ordinary", "quota", "restart"])
+async def test_midrun_retry_keeps_a_large_session(broker, tmp_path, failure):
+    scheduler = await _managed_turn_brain(broker, tmp_path, "codex")
+    conversation = _conversation(scheduler)
+    scheduler.start_conversation_run(conversation, goal="Check links")
+    planning, _ = _turn(scheduler)
+    _finish(scheduler, planning, session_id="conv-a", context_tokens=200_000)
+    scheduler.post_conversation_message(conversation, "Progress?")
+    turn, _ = _turn(scheduler)
+    if failure == "restart":
+        with scheduler.storage.transaction() as conn:
+            conn.execute("UPDATE conversations SET context_tokens = 200001 WHERE conversation_id = ?", (conversation,))
+            scheduler._finish_brain_turn(
+                conn, dict(_brain_row(scheduler)), turn["diag_id"], ok=False, detail="restart", session_id=None,
+                upto=None, now_ts=time.time(), counts=False,
+            )
+    else:
+        quota = {"detail": "limit", "resets_at": None} if failure == "quota" else None
+        _finish(scheduler, turn, session_id="conv-a", ok=False, context_tokens=200_001, quota=quota)
+    brain = _brain_row(scheduler)
+    assert brain["driver_state"] == "FAILED" and brain["turn_failures"] == int(failure == "ordinary")
+    assert brain["turn_quota_waits"] == int(failure == "quota")
+    retry, _ = _turn(scheduler, now_ts=time.time() + 86400)
+    assert _payload(scheduler, retry)["session_id"] == "conv-a"
+
+
+async def test_carried_context_prioritizes_goal_and_tasks_over_old_history(broker, tmp_path):
+    from ma_broker.scheduling.brain_turns import CARRIED_CONTEXT_CHARS, CARRIED_GOAL_CHARS, CARRIED_TASKS
+
+    scheduler = await _managed_turn_brain(broker, tmp_path, "codex")
+    conversation = _conversation(scheduler)
+    goal = "长" * CARRIED_GOAL_CHARS + "tail"
+    run_id = scheduler.start_conversation_run(conversation, goal=goal)["run"]["run_id"]
+    scheduler.set_topology_policy(PROJECT, {"brain_dispatch": {BRAIN: ["local-mock-1"]}})
+    tasks = [
+        sample_task(project_id=PROJECT, run_id=run_id, task_id=f"check-{i}", title="Scan " + "x" * 100)
+        for i in range(CARRIED_TASKS + 3)
+    ]
+    for offset in range(0, len(tasks), 10):
+        scheduler.submit_task_dag(project_id=PROJECT, run_id=run_id, brain_id=BRAIN, tasks=tasks[offset:offset + 10])
+    for i in range(12):
+        scheduler.post_conversation_message(conversation, f"message-{i} " + "y" * 500)
+    with scheduler.storage.transaction() as conn:
+        conn.execute("UPDATE tasks SET status = 'ACCEPTED' WHERE task_id IN ('check-0', 'check-1', 'check-2', 'check-3')")
+        for i in range(20):
+            _review_event(scheduler, conn, run_id, "task.rejected", feedback=f"reason-{i} " + "z" * 500)
+        carried = scheduler._carried_context_in_tx(conn, conversation)
+    assert len(carried) <= CARRIED_CONTEXT_CHARS
+    assert goal[:-4] in carried and "truncated" in carried
+    assert f"get_project_snapshot(run_id={run_id}, compact=false)" in carried
+    assert f"check-{CARRIED_TASKS - 1}" in carried and "3 more tasks omitted" in carried
+    assert f"- check-{CARRIED_TASKS + 2} " in carried
+    assert carried.count(" ACCEPTED (local-mock-1,") == 1
+    assert "reason-19 " in carried and "reason-0 " not in carried
+    assert "message-11 " in carried and "message-0 " not in carried
+
+
+async def test_carried_messages_are_cut_only_when_the_limit_is_reached(broker, tmp_path):
+    """B175: a promise at the end of a long message went missing although there was room for it."""
+    from ma_broker.scheduling.brain_turns import CARRIED_CONTEXT_CHARS
+
+    scheduler = await _managed_turn_brain(broker, tmp_path, "codex")
+    conversation = _conversation(scheduler)
+    scheduler.post_conversation_message(conversation, "p" * 3000 + " promise-A")
+    scheduler.post_conversation_message(conversation, "short one")
+    with scheduler.storage.transaction() as conn:
+        carried = scheduler._carried_context_in_tx(conn, conversation)
+    assert "promise-A" in carried and "…" not in carried
+    for i in range(3):
+        scheduler.post_conversation_message(conversation, f"long-{i} " + "q" * 3900)
+    with scheduler.storage.transaction() as conn:
+        carried = scheduler._carried_context_in_tx(conn, conversation)
+    assert CARRIED_CONTEXT_CHARS - 10 < len(carried) <= CARRIED_CONTEXT_CHARS
+    assert "promise-A" in carried and "short one" in carried and carried.count("…") == 3  # the longest share the cut
+
+
 async def test_reviews_wait_for_the_runs_other_work_but_hold_nothing_up(broker, tmp_path):
     from ma_broker.scheduling.brain_turns import REVIEW_HOLD_SEC
 
@@ -1062,6 +1321,7 @@ async def test_reviews_wait_for_the_runs_other_work_but_hold_nothing_up(broker, 
     run_id = _plan(scheduler)
     (planning,) = scheduler.schedule_brain_turns()
     scheduler.set_topology_policy(PROJECT, {"brain_dispatch": {BRAIN: ["local-mock-1"]}})
+    _code_is_ready(scheduler, planning)
     scheduler.submit_task_dag(project_id=PROJECT, run_id=run_id, brain_id=BRAIN, tasks=[
         sample_task(project_id=PROJECT, run_id=run_id, task_id=name, title=name, depends_on=deps)
         for name, deps in (("t-a", []), ("t-b", []), ("t-c", []), ("t-d", ["t-b"]))

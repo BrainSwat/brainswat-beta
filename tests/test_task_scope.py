@@ -14,10 +14,12 @@ from ma_brain.handoff_policy import compact_report
 from ma_brain.mcp_server import BrokerBrainClient, create_mcp_server
 from ma_broker.scheduler import ACTIONABLE_EVENT_TYPES, BrokerScheduler
 from ma_broker.scheduling.common import StateConflictError
+from ma_broker.scheduling.task_scope import review_blocks_queued_in_tx
 from ma_broker.storage import BrokerStorage
 from ma_core.config import BrokerConfig, WorkerConfig
 from ma_core.schemas import SchemaValidationError, validate_payload
 from ma_core.task_scope import overlapping_patterns, scope_matches
+from ma_git.integration_merger import MergeOutcome
 from ma_git.worktree_manager import ChangedFileStat, HygieneResult
 from ma_worker.adapters.base import ExecutionEvent
 from ma_worker.adapters.mock_adapter import MockAdapter
@@ -101,13 +103,40 @@ def test_directory_scope_matches_nested_files_and_uses_a_directory_boundary(brok
     assert claim(broker) == []
 
 
+@pytest.mark.parametrize("first_options,later_options,blocked", [
+    ({}, {"sandbox_mode": "read-only"}, False),
+    ({"task_type": "VERIFY"}, {}, False),
+    ({"sandbox_mode": "read-only"}, {"task_type": "RESEARCH"}, False),
+    ({}, {}, True),
+])
+def test_read_only_scopes_do_not_wait_or_block(broker, first_options, later_options, blocked):
+    run_id = run(broker)
+    first = {**task(run_id, "first", ["src/**"], target_agent="first-agent"), **first_options}
+    later = {**task(run_id, "later", ["src/main.py"]), **later_options}
+    submit(broker, run_id, first)
+    (item,) = claim(broker, "first-agent")
+    broker.submit_report(make_report(item, idempotency_key="first"))
+    result = submit(broker, run_id, later)
+    assert bool(result["scope_overlaps"]) is blocked
+    assert ("scope_waits" in result) is blocked
+    with broker.storage.transaction() as conn:
+        assert review_blocks_queued_in_tx(conn, ["first"]) is blocked
+    reason = broker.get_task_waiting_reason("later") or {}
+    assert (reason.get("reason") == "scope_overlap") is blocked
+    assert [item["task_spec"]["task_id"] for item in claim(broker)] == ([] if blocked else ["later"])
+
+
 def test_exclusive_task_waits_across_runs_until_earlier_task_is_accepted(broker):
     first_run, second_run = run(broker), run(broker)
-    first = task(first_run, "zz-first", ["src/**"], target_agent="first-agent", sandbox_mode="read-only")
+    first = task(first_run, "zz-first", ["src/**"], target_agent="first-agent")
     later = task(second_run, "aa-later", ["src/lib/*.py"])
     later["priority"] = 100
     assert submit(broker, first_run, first)["scope_overlaps"] == []
-    (overlap,) = submit(broker, second_run, later)["scope_overlaps"]
+    result = submit(broker, second_run, later)
+    (overlap,) = result["scope_overlaps"]
+    (wait,) = result["scope_waits"]
+    assert wait["task_id"] == "aa-later" and wait["waits_for"] == "zz-first"
+    assert submit(broker, second_run, later)["scope_waits"] == [wait]
     assert overlap == {
         "task_id": "aa-later", "other_task_id": "zz-first", "other_run_id": first_run, "other_run_owner": "operator",
         "same_run": False, "patterns": ["src/lib/*.py", "src/**"],
@@ -129,7 +158,10 @@ def test_exclusive_task_waits_across_runs_until_earlier_task_is_accepted(broker)
     assert event["task_id"] == "aa-later"
     assert event["payload"]["other_task_id"] == "zz-first"
     assert "task.scope_wait" not in ACTIONABLE_EVENT_TYPES
-    assert broker.accept_and_merge_task(project_id=PROJECT, task_id="zz-first")["merged"]
+    with patch("ma_broker.scheduling.review.accept_and_merge_branch",
+               return_value=MergeOutcome(merged=True, integration_commit="merged-head")):
+        assert broker.accept_and_merge_task(project_id=PROJECT, task_id="zz-first")["merged"]
+    assert "scope_waits" not in submit(broker, second_run, later)
     (released,) = claim(broker)
     assert released["task_spec"]["task_id"] == "aa-later"
     assert released["attempt_no"] == 1
@@ -148,7 +180,24 @@ def test_dag_batch_reports_one_pair_and_uses_submission_order_for_equal_timestam
         frozenset(("zz-first", "aa-later")), frozenset(("zz-first", "free-task")), frozenset(("aa-later", "free-task")),
     }
     assert len(result["scope_overlaps"]) == 3
+    (wait,) = result["scope_waits"]
+    assert wait["task_id"] == "aa-later" and wait["waits_for"] == "zz-first"
+    assert wait["patterns"] == ["src/lib?.py", "src/**"]
+    assert all(value in wait["note"] for value in ["aa-later", "zz-first", *wait["patterns"]])
     assert {item["task_spec"]["task_id"] for item in claim(broker)} == {"free-task", "unscoped", "disjoint"}
+
+
+def test_scope_waits_list_each_blocker_and_exclude_exploration_and_dependencies(broker):
+    run_id = run(broker)
+    first = task(run_id, "first", ["src/a.py"])
+    second = task(run_id, "second", ["src/b.py"])
+    explore = {**task(run_id, "explore", ["src/**"]), "explore": True}
+    dependent = task(run_id, "dependent", ["src/a.py"], depends_on=["first"])
+    assert "scope_waits" not in submit(broker, run_id, first, second, explore, dependent)
+    result = submit(broker, run_id, task(run_id, "later", ["src/**"]))
+    assert [(w["task_id"], w["waits_for"]) for w in result["scope_waits"]] == [
+        ("later", "first"), ("later", "second"),
+    ]
 
 
 def test_earlier_nonexclusive_scope_blocks_a_later_exclusive_task(broker):
@@ -186,6 +235,7 @@ def test_mcp_dispatch_preserves_scope_and_returns_overlaps(broker):
     second = task(run_id, "second", ["src/nested/main.py"])
     assert asyncio.run(call("submit_task_dag", tasks=[first]))["scope_overlaps"] == []
     result = asyncio.run(call("dispatch_single_task", task_spec=second))
+    assert result["scope_waits"][0]["waits_for"] == "first"
     assert result["scope_overlaps"] == [
         {"task_id": "second", "other_task_id": "first", "other_run_id": run_id, "other_run_owner": "operator",
          "same_run": True, "patterns": ["src/nested/main.py", "src/**"]},
@@ -283,6 +333,9 @@ def test_reject_policy_refuses_cross_run_overlap_only(broker):
     broker.set_scope_overlap_policy(PROJECT, "reject")
     first_run, second_run = run(broker), run(broker)
     submit(broker, first_run, task(first_run, "base", ["src/**"]))
+    reader = task(second_run, "reader", ["src/**", "lib/**"], sandbox_mode="read-only")
+    assert submit(broker, second_run, reader)["scope_overlaps"] == []
+    assert submit(broker, first_run, task(first_run, "writer", ["lib/**"]))["scope_overlaps"] == []
     # The same run keeps the dependency-chain behaviour: queue, not reject.
     same = submit(broker, first_run, task(first_run, "follow-up", ["src/a.py"]))
     assert same["queued_task_ids"] == ["follow-up"] and same["scope_overlaps"][0]["same_run"] is True

@@ -67,6 +67,7 @@
         "task.policy_blocked",
         "task.quota_stuck",
         "task.quota_rerouted",
+        "task.quota_wait_released",
         "task.scope_wait",
         "task.accepted",
         "task.rejected",

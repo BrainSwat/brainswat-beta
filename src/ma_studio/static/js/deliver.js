@@ -39,6 +39,23 @@ function deliveryPlanFor(projectId, runId, onLoaded, maxAgeMs = 15000) {
   return entry?.plan || null;
 }
 
+/** Whether this delivery plan's pull request already holds the run's latest result. Pure. */
+function deliveryPrUpToDate(plan) {
+  return Boolean(plan && plan.available && plan.kind === "pull_request" && plan.details?.pull_request?.up_to_date);
+}
+
+/** The https URL of an up-to-date pull request, or null. Pure. */
+function deliveryPrLinkUrl(plan) {
+  if (!deliveryPrUpToDate(plan)) return null;
+  const url = String(plan.details?.pull_request?.pr_url || "");
+  return /^https:\/\//.test(url) ? url : null;
+}
+
+/** Whether `deliverButtonHtml` renders this plan and ahead count as a PR link rather than a Deliver button. Pure. */
+function deliverIsPrLink(plan, ahead = null) {
+  return ahead !== 0 && Boolean(deliveryPrLinkUrl(plan));
+}
+
 /** What a click does, in one plain sentence with the real names; when it cannot, why. Pure. */
 function deliverySentence(plan) {
   if (!plan) return t("deliver.loading");
@@ -50,6 +67,9 @@ function deliverySentence(plan) {
     return t("deliver.cannot", { reason: text && text !== key ? text : plan.reason || t("deliver.why.unknown") });
   }
   if (plan.kind === "pull_request") {
+    if (d.pull_request?.up_to_date) {
+      return t("deliver.does.pull_request_up_to_date", { number: d.pull_request.pr_number ?? "" });
+    }
     // Asking again for a run whose pull request is open pushes the run's result to the same branch and updates it.
     const open = d.pull_request?.status === "OPENED" && d.pull_request.pr_number;
     return t(open ? "deliver.does.pull_request_update" : "deliver.does.pull_request", {
@@ -84,10 +104,30 @@ function arrowButtonHtml({ direction, label, count, sentence, disabled, loading,
  *  disables it with the reason. The run-finished card passes none: its run is what it delivers. Pure. */
 function deliverButtonHtml(plan, { attrs = "", cls = "btn-primary", size = "btn-xs", tipId, readOnly = false, ahead = null } = {}) {
   const nothing = plan && plan.available && ahead === 0;
-  const sentence = nothing ? t("deliver.cannot", { reason: t("deliver.why.nothing_ahead") }) : deliverySentence(plan);
+  if (nothing) {
+    return arrowButtonHtml({
+      direction: "up", label: t("deliver.btn"), count: 0,
+      sentence: t("deliver.cannot", { reason: t("deliver.why.nothing_ahead") }),
+      disabled: true, loading: false, attrs, cls, size, tipId, showWhy: false,
+    });
+  }
+  if (deliveryPrUpToDate(plan)) {
+    const pr = plan.details.pull_request;
+    const sentence = deliverySentence(plan);
+    const prUrl = deliveryPrLinkUrl(plan);
+    if (prUrl) {
+      const label = t("chat.action.viewPr", { number: pr.pr_number ?? "" });
+      return `<span class="deliver-wrap"><a class="btn ${cls} ${size} sync-btn" href="${esc(prUrl)}" target="_blank" rel="noopener noreferrer"${attrs ? ` ${attrs}` : ""} aria-describedby="${esc(tipId)}">${esc(label)}</a><span class="deliver-tip" role="tooltip" id="${esc(tipId)}">${esc(sentence)}</span></span>`;
+    }
+    return arrowButtonHtml({
+      direction: "up", label: t("deliver.btn"), count: Number.isFinite(ahead) ? ahead : null, sentence,
+      disabled: true, loading: false, attrs, cls, size, tipId, showWhy: false,
+    });
+  }
+  const sentence = deliverySentence(plan);
   return arrowButtonHtml({
     direction: "up", label: t("deliver.btn"), count: Number.isFinite(ahead) ? ahead : null, sentence,
-    disabled: !plan || !plan.available || readOnly || nothing, loading: !plan, attrs, cls, size, tipId,
+    disabled: !plan || !plan.available || readOnly, loading: !plan, attrs, cls, size, tipId,
     showWhy: Boolean(plan && !plan.available),
   });
 }
@@ -111,6 +151,9 @@ async function runDelivery(projectId, runId, onStep = () => {}) {
   const sentence = deliverySentence(plan);
   if (!plan.available) throw new Error(sentence);
   const d = plan.details || {};
+  if (deliveryPrUpToDate(plan)) {
+    return { ok: true, message: sentence, url: deliveryPrLinkUrl(plan) };
+  }
   const note = plan.kind === "land" ? `\n\n${t("deliver.note.land", { branch: d.branch })}`
     : plan.kind === "write_back" || (plan.kind === "node_export" && !d.is_git) ? `\n\n${t("deliver.note.files")}` : "";
   if (!confirm(t("deliver.confirm", { does: sentence }) + note)) return null;

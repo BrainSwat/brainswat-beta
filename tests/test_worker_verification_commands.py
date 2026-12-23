@@ -715,3 +715,20 @@ def test_a_read_only_tasks_full_report_goes_along_only_to_a_broker_that_takes_it
     validate_payload("task-report.schema.json", report)
     assert "details" not in run(2)
     assert "details" not in run(3, task_type="IMPLEMENT", report_details=True)
+
+
+def test_failed_check_keeps_trailing_output_when_last_lines_exceed_limit(tmp_path):
+    code = (
+        "import sys; "
+        "[print(f'line {i:02d} ' + 'x' * 120) for i in range(60)]; "
+        "print('FAILED tests/test_example.py::test_trailing_failure'); "
+        "print('1 failed in 1.23s'); "
+        "sys.exit(1)"
+    )
+    outcome = run_checks(tmp_path, [{"name": "pytest", "cmd": command_line("python", "-c", code)}])
+    assert not outcome.all_required_passed
+    (result,) = outcome.results
+    tail = result["output_tail"]
+    assert len(tail) <= 5800
+    assert "FAILED tests/test_example.py::test_trailing_failure" in tail
+    assert tail.endswith("1 failed in 1.23s")

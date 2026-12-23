@@ -23,6 +23,8 @@ from ma_worker.workspace_git import without_git_credential_helpers
 os.environ["GIT_CONFIG_PARAMETERS"] = without_git_credential_helpers(os.environ.get("GIT_CONFIG_PARAMETERS", ""))
 os.environ["GIT_TERMINAL_PROMPT"] = "0"
 os.environ["GCM_INTERACTIVE"] = "never"
+# Never inherit a task's env lock context; tests must not read the caller's current task lock.
+os.environ.pop("MA_ENV_LOCK_CONTEXT", None)
 
 
 def pytest_configure(config: pytest.Config) -> None:

@@ -202,10 +202,13 @@ def register_live_run_routes(
     @app.post("/api/live/brains/{brain_id}/revoke")
     async def live_revoke_brain(brain_id: str) -> dict[str, Any]:
         try:
-            sched.revoke_brain(brain_id)
+            cleanups = sched.revoke_brain(brain_id)
         except ValueError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
-        return {"brain_id": brain_id, "revoked": True}
+        return {
+            "brain_id": brain_id, "revoked": True,
+            "cleanups": [{"diag_id": diag["diag_id"], "node_id": diag["node_id"]} for diag in cleanups],
+        }
 
     @app.post("/api/live/brains/{brain_id}/activate")
     async def live_activate_brain(brain_id: str, body: dict[str, Any]) -> dict[str, Any]:
@@ -742,14 +745,19 @@ def register_live_run_routes(
                 plan["details"]["pull_request"] = {
                     "status": pr["status"], "pr_number": pr["pr_number"],
                     "pr_url": pr["pr_url"] if str(pr["pr_url"] or "").startswith("https://") else None,
+                    "up_to_date": False,
                 }
             try:
                 with sched.storage.transaction() as conn:
-                    sched.pull_request_commit(conn, run_id)
+                    commit = sched.pull_request_commit(conn, run_id)
             except StateConflictError as exc:
                 return refuse("run_not_finished", exc)
             except ValueError as exc:
                 return refuse("nothing_merged", exc)
+            if pr:
+                plan["details"]["pull_request"]["up_to_date"] = bool(
+                    pr["status"] == "OPENED" and pr["commit"] == commit
+                )
             if pr and pr["status"] in ("PENDING", "PUBLISHING"):
                 return refuse("busy", "The pull request is being opened.")
             return {**plan, "available": True}
@@ -823,6 +831,16 @@ def register_live_run_routes(
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
+    @app.put("/api/live/projects/{project_id}/closing-check-node")
+    async def live_set_closing_check_node(body: dict[str, Any], project_id: str) -> dict[str, Any]:
+        raw = body.get("node_id")
+        if raw is not None and not isinstance(raw, str):
+            raise HTTPException(status_code=400, detail=tr("closing_check.node_invalid"))
+        try:
+            return sched.set_closing_check_node(project_id, raw)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
     @app.put("/api/live/projects/{project_id}/prepare-commands")
     async def live_set_prepare_commands(body: dict[str, Any], project_id: str) -> dict[str, Any]:
         """F59: the project's environment prepare commands; an empty list clears them."""
@@ -845,6 +863,26 @@ def register_live_run_routes(
             raise HTTPException(status_code=400, detail="'seconds' must be a whole number")
         try:
             return sched.set_run_duration_limit(project_id, seconds)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.put("/api/live/projects/{project_id}/default-task-timeout")
+    async def live_set_default_task_timeout(body: dict[str, Any], project_id: str) -> dict[str, Any]:
+        seconds = body.get("seconds")
+        if isinstance(seconds, bool) or not isinstance(seconds, int):
+            raise HTTPException(status_code=400, detail="'seconds' must be a whole number")
+        try:
+            return sched.set_default_task_timeout(project_id, seconds)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.put("/api/live/projects/{project_id}/protected-paths")
+    async def live_set_protected_paths(body: dict[str, Any], project_id: str) -> dict[str, Any]:
+        paths = body.get("paths")
+        if not isinstance(paths, list) or not all(isinstance(p, str) for p in paths):
+            raise HTTPException(status_code=400, detail="'paths' must be a list of strings")
+        try:
+            return sched.set_protected_paths(project_id, paths)
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
@@ -991,6 +1029,7 @@ def register_live_run_routes(
         task["spec"] = st.loads(task.pop("spec_json"))
         decode_task_escalation(task)
         task.pop("dag_approval_required")
+        task.pop("plan_role")
         if task["status"] == "QUEUED":
             task["waiting"] = sched.get_task_waiting_reason(task_id)
         elif task["status"] == "BLOCKED_DEPS":

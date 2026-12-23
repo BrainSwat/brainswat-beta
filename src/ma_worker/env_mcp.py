@@ -13,6 +13,9 @@ import shutil
 import socket
 import subprocess
 import time
+import uuid
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
 
@@ -21,11 +24,12 @@ from mcp.types import ToolAnnotations
 
 from ma_core.messages import english, msg
 from ma_core.security import redact_secrets
+from ma_worker import env_remote
 from ma_worker.env_lock import (
-    DEFAULT_WAIT_SEC, MAX_COMMAND_SEC, EnvLockError, env_lock_client, run_with_env_lock,
+    DEFAULT_WAIT_SEC, MAX_COMMAND_SEC, EnvLockError, env_lock_client, run_with_env_lock, settle_abandoned,
 )
-from ma_worker.env_transfer import AUDIT_FILE_NAME, ENV_WORKTREE_VAR, register_transfer_tools
-from ma_worker.win_job import NO_WINDOW
+from ma_worker.env_log import log_dir_for_policy, write_env_log
+from ma_worker.env_transfer import ENV_WORKTREE_VAR, register_transfer_tools
 
 # Commands/patterns blocked when an agent only has `inspect-only` permission on an Env.
 _WRITE_OR_DANGEROUS_PATTERNS = (
@@ -156,6 +160,14 @@ def _resolve_ssh_target(env: dict[str, Any]) -> tuple[str, int | None]:
     return target, port_int
 
 
+def _run_probe(argv: list[str], *, timeout: float) -> subprocess.CompletedProcess[str]:
+    # Without its own stdin the child would read `ma-env`'s, which is the MCP connection to the CLI.
+    return subprocess.run(
+        argv, stdin=subprocess.DEVNULL, capture_output=True, text=True, encoding="utf-8", errors="replace",
+        timeout=timeout, check=False,
+    )
+
+
 def probe_env_from_worker(env: dict[str, Any]) -> dict[str, Any]:
     """Run a real connectivity + non-interactive auth dial test from this Worker machine."""
     started = time.perf_counter()
@@ -186,7 +198,7 @@ def probe_env_from_worker(env: dict[str, Any]) -> dict[str, Any]:
         else:
             distro = host_only if host_only and host_only.lower() not in ("localhost", "127.0.0.1", "wsl", "local") else ""
             cmd = [wsl_exe, "-d", distro, "--", "true"] if distro else [wsl_exe, "-l", "-q"]
-            proc = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=5.0, check=False)
+            proc = _run_probe(cmd, timeout=5.0)
             ok = proc.returncode == 0
             if ok:
                 say("probe.env.wsl_ok", distro=distro or "default")
@@ -199,28 +211,12 @@ def probe_env_from_worker(env: dict[str, Any]) -> dict[str, Any]:
         else:
             try:
                 if host_only and host_only.lower() not in ("localhost", "127.0.0.1", "local", "docker"):
-                    proc = subprocess.run(
-                        [docker_exe, "inspect", "-f", "{{.State.Status}}", host_only],
-                        capture_output=True,
-                        text=True,
-                        encoding="utf-8",
-                        errors="replace",
-                        timeout=5.0,
-                        check=False,
-                    )
+                    proc = _run_probe([docker_exe, "inspect", "-f", "{{.State.Status}}", host_only], timeout=5.0)
                     out = (proc.stdout or proc.stderr or "").strip()
                     ok = proc.returncode == 0 and out == "running"
                     say("probe.env.container", container=host_only, status=out or f"exit={proc.returncode}")
                 else:
-                    proc = subprocess.run(
-                        [docker_exe, "info", "--format", "{{.ServerVersion}}"],
-                        capture_output=True,
-                        text=True,
-                        encoding="utf-8",
-                        errors="replace",
-                        timeout=5.0,
-                        check=False,
-                    )
+                    proc = _run_probe([docker_exe, "info", "--format", "{{.ServerVersion}}"], timeout=5.0)
                     out = (proc.stdout or proc.stderr or "").strip()
                     ok = proc.returncode == 0 and bool(out)
                     if ok:
@@ -274,7 +270,7 @@ def probe_env_from_worker(env: dict[str, Any]) -> dict[str, Any]:
                         cmd.extend(["-p", str(ssh_port)])
                     cmd.extend([ssh_target, "echo MA_SSH_OK"])
                     try:
-                        proc = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=10.0, check=False)
+                        proc = _run_probe(cmd, timeout=10.0)
                         if proc.returncode == 0 and "MA_SSH_OK" in proc.stdout:
                             ssh_auth_ok = True
                             via_tag = "Windows OpenSSH" if ssh_exe.lower().endswith("ssh.exe") and _is_wsl() else ssh_target
@@ -330,21 +326,19 @@ def execute_on_env_from_worker(
 
     timeout = max(3, min(int(timeout_sec), MAX_COMMAND_SEC))
     env_type = str(env.get("env_type") or "local").strip().lower()
-    started = time.perf_counter()
-    cmd_argv: list[str]
-    use_shell = False
+    connect: list[str] = []  # argv that, with `sh` added, starts a shell on the Env; empty: the command runs here
+    direct: list[str] = []
+    interpreter: list[str] | None = None  # None: the Env's login shell
 
     if env_type == "local":
-        use_shell = True
-        cmd_argv = [command]
+        pass
     elif env_type in ("ssh", "tailscale", "cloud_sandbox"):
         ssh_exe, ssh_target, ssh_port = _resolve_ssh_runner_and_target(env)
         if not ssh_exe:
             return {"ok": False, "error": "Worker host has no `ssh` binary in PATH"}
         if not ssh_target:
             return {"ok": False, "error": "Env has no host / SSH alias configured"}
-        cmd_argv = [
-            ssh_exe,
+        options = [
             "-o",
             "BatchMode=yes",
             "-o",
@@ -355,8 +349,9 @@ def execute_on_env_from_worker(
             "StrictHostKeyChecking=accept-new",
         ]
         if ssh_port:
-            cmd_argv.extend(["-p", str(ssh_port)])
-        cmd_argv.extend([ssh_target, command])
+            options.extend(["-p", str(ssh_port)])
+        connect = [ssh_exe, "-T", *options, ssh_target]
+        direct = [ssh_exe, *options, ssh_target, command]
     elif env_type == "docker":
         docker_exe = shutil.which("docker")
         if not docker_exe:
@@ -364,56 +359,51 @@ def execute_on_env_from_worker(
         container = _strip_host(str(env.get("host") or ""))
         if not container or container.lower() in ("localhost", "127.0.0.1", "local", "docker"):
             return {"ok": False, "error": "Docker Env must specify container name in `host`"}
-        cmd_argv = [docker_exe, "exec", container, "sh", "-lc", command]
+        interpreter = ["sh", "-lc"]
+        connect = [docker_exe, "exec", "-i", container]
+        direct = [docker_exe, "exec", container, *interpreter, command]
     elif env_type == "wsl":
         wsl_exe = shutil.which("wsl") or shutil.which("wsl.exe")
         if wsl_exe:
             distro = _strip_host(str(env.get("host") or ""))
-            if distro and distro.lower() not in ("localhost", "127.0.0.1", "wsl", "local"):
-                cmd_argv = [wsl_exe, "-d", distro, "--", "bash", "-lc", command]
-            else:
-                cmd_argv = [wsl_exe, "--", "bash", "-lc", command]
-        else:
-            use_shell = True
-            cmd_argv = [command]
+            named = distro and distro.lower() not in ("localhost", "127.0.0.1", "wsl", "local")
+            interpreter = ["bash", "-lc"]
+            connect = [wsl_exe, *(["-d", distro] if named else []), "--"]
+            direct = [*connect, *interpreter, command]
     else:
         return {"ok": False, "error": f"Unsupported env_type for remote exec: {env_type}"}
 
+    env_id = env.get("id") or env.get("env_id") or ""
     try:
-        proc = subprocess.run(
-            command if use_shell else cmd_argv,
-            shell=use_shell,
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=timeout,
-            check=False,
-            creationflags=NO_WINDOW,
-        )
-        duration_ms = int((time.perf_counter() - started) * 1000)
-        return {
-            "ok": proc.returncode == 0,
-            "env_id": env.get("id") or env.get("env_id") or "",
-            "env_name": env.get("name") or "",
-            "permission": permission,
-            "exit_code": proc.returncode,
-            "duration_ms": duration_ms,
-            "stdout": redact_secrets(proc.stdout or "")[:8000],
-            "stderr": redact_secrets(proc.stderr or "")[:4000],
-        }
-    except subprocess.TimeoutExpired:
-        return {
-            "ok": False,
-            "env_id": env.get("id") or env.get("env_id") or "",
-            "error": f"Command timed out after {timeout}s",
-        }
+        if connect:
+            outcome = env_remote.run_on_env(connect, direct, command, timeout=timeout, interpreter=interpreter)
+        else:
+            outcome = env_remote.run_direct(command, shell=True, timeout=timeout)
     except Exception as exc:
-        return {
-            "ok": False,
-            "env_id": env.get("id") or env.get("env_id") or "",
-            "error": f"Execution failed: {exc}",
-        }
+        return {"ok": False, "env_id": env_id, "error": f"Execution failed: {exc}"}
+
+    output = {
+        "stdout": redact_secrets(outcome.stdout)[:8000],
+        "stderr": redact_secrets(outcome.stderr)[:4000],
+    }
+    about_env: dict[str, Any] = {}
+    if outcome.note:
+        about_env["note"] = outcome.note
+    if outcome.processes_ended is not None:
+        about_env["processes_ended"] = outcome.processes_ended
+    if outcome.error:
+        # A command on this machine answers as it always did, without the output so far.
+        return {"ok": False, "env_id": env_id, "error": outcome.error, **about_env, **(output if connect else {})}
+    return {
+        "ok": outcome.returncode == 0,
+        "env_id": env_id,
+        "env_name": env.get("name") or "",
+        "permission": permission,
+        "exit_code": outcome.returncode,
+        "duration_ms": outcome.duration_ms,
+        **output,
+        **about_env,
+    }
 
 
 class EnvPolicyReader:
@@ -495,6 +485,23 @@ async def _relay_env_request(
         return {"ok": False, "error": f"Broker could not relay {operation} for env '{payload['env_id']}': {exc}"}
 
 
+@asynccontextmanager
+async def _end_commands_with_the_server(_server: MCPServer) -> AsyncIterator[None]:
+    """When the CLI closes `ma-env`'s input, end the commands still running instead of waiting for them.
+
+    Their threads would otherwise keep this process, and the commands, alive to the end. The event loop still runs
+    here, so each call keeps its Env lock until its command's processes are gone and then releases it.
+    """
+    try:
+        yield
+    finally:
+        env_remote.stop_all()
+        deadline = time.monotonic() + env_remote.OVERRUN_SEC
+        while env_remote.any_running() and time.monotonic() < deadline:
+            await asyncio.sleep(0.05)
+        await settle_abandoned(timeout_sec=3.0)
+
+
 def create_env_mcp_server(
     policy_file: Path | None = None,
     *,
@@ -516,9 +523,11 @@ def create_env_mcp_server(
             "then use `probe_env` or `exec_on_env` strictly on authorized `env_id` targets. "
             "Move files with `upload_to_env`, `sync_dir_to_env` and `download_from_env` rather than through commands."
         ),
+        lifespan=_end_commands_with_the_server,
     )
+    command_log_dir = log_dir_for_policy(policy_file)
     register_transfer_tools(
-        mcp, reader, worktree=worktree, lock_context=lock_context, audit_file=policy_file.parent / AUDIT_FILE_NAME if policy_file else None,
+        mcp, reader, worktree=worktree, lock_context=lock_context, log_dir=command_log_dir,
     )
 
     @mcp.tool(
@@ -592,10 +601,12 @@ def create_env_mcp_server(
             "`exclusive=true` waits until nothing else runs on the Env and keeps others off it meanwhile "
             "(use it for performance measurements). `wait_sec` bounds the wait (default 1800, max 7200); "
             "when it passes, the command is not run and the call returns `busy` with who holds the Env. "
-            "`timeout_sec` bounds the command itself (max 1800; 180 when another node runs it). On an SSH Env, a "
-            "command that is still running when the call times out or the task is cancelled may keep running there: "
-            "start long jobs so that you can find and stop them, and check for leftovers before an exclusive "
-            "measurement."
+            "`timeout_sec` bounds the command itself (max 1800; 180 when another node runs it). When the call times "
+            "out or the task is cancelled, the processes the command started on the Env are ended: TERM first, KILL a "
+            "few seconds later (a command another node runs does not learn of the cancelled task and runs to its own "
+            "limit). What a command that has finished left in the background on purpose keeps running. When `note` in "
+            "the answer says that the end of the processes is not guaranteed or not confirmed, check for leftovers "
+            "yourself, above all before an exclusive measurement."
         ),
         annotations=ToolAnnotations(
             read_only_hint=False,
@@ -615,47 +626,188 @@ def create_env_mcp_server(
         aid = reader.resolve_agent_id(agent_id)
         envs = reader.authorized_envs_for(aid)
         target = next((e for e in envs if (e.get("id") or e.get("env_id")) == env_id or e.get("name") == env_id), None)
+        call_id = uuid.uuid4().hex[:12]
         if not target:
-            return {
-                "ok": False,
-                "error": f"Topology policy denies access to env '{env_id}'. Call list_authorized_envs to inspect allowed Envs.",
-            }
+            err = f"Topology policy denies access to env '{env_id}'. Call list_authorized_envs to inspect allowed Envs."
+            write_env_log(
+                command_log_dir,
+                {
+                    "op": "exec",
+                    "phase": "end",
+                    "call_id": call_id,
+                    "agent_id": aid,
+                    "env_id": env_id,
+                    "command": command,
+                    "ok": False,
+                    "outcome": "denied",
+                    "error": err,
+                },
+                lock_context=lock_context,
+            )
+            return {"ok": False, "error": err}
         perm = str(target.get("permission") or "inspect-only")
+        lock_env_id = str(target.get("id") or target.get("env_id") or env_id)
         if perm == "inspect-only":
             safe, reason = is_readonly_command_safe(command)
             if not safe:
+                write_env_log(
+                    command_log_dir,
+                    {
+                        "op": "exec",
+                        "phase": "end",
+                        "call_id": call_id,
+                        "agent_id": aid,
+                        "env_id": lock_env_id,
+                        "command": command,
+                        "ok": False,
+                        "outcome": "denied",
+                        "error": reason,
+                    },
+                    lock_context=lock_context,
+                )
                 return {"ok": False, "error": reason}
-        lock_env_id = str(target.get("id") or target.get("env_id") or env_id)
+        is_exclusive = exclusive or bool(target.get("exclusive_only"))
+        is_relayed = _should_route_via_broker(target, reader.node_id())
+        ran = False
 
         async def run() -> dict[str, Any]:
-            if _should_route_via_broker(target, reader.node_id()):
-                return await _relay_env_request(
-                    reader.broker_url(), "exec",
-                    {
-                        "env_id": lock_env_id,
-                        "agent_id": aid,
-                        "command": command,
-                        "timeout_sec": timeout_sec,
-                    },
-                    timeout_sec=max(10, min(timeout_sec, 180) + 8),
-                )
-            res = await asyncio.to_thread(
-                execute_on_env_from_worker,
-                target,
-                command,
-                permission=perm,
-                timeout_sec=timeout_sec,
+            nonlocal ran
+            ran = True
+            started = time.perf_counter()
+            write_env_log(
+                command_log_dir,
+                {
+                    "op": "exec",
+                    "phase": "start",
+                    "call_id": call_id,
+                    "agent_id": aid,
+                    "env_id": lock_env_id,
+                    "command": command,
+                    "exclusive": is_exclusive,
+                    "relayed": is_relayed,
+                },
+                lock_context=lock_context,
             )
-            return {**res, "executed_via": reader.node_id() or "local"}
+            try:
+                if is_relayed:
+                    res = await _relay_env_request(
+                        reader.broker_url(), "exec",
+                        {
+                            "env_id": lock_env_id,
+                            "agent_id": aid,
+                            "command": command,
+                            "timeout_sec": timeout_sec,
+                        },
+                        # Longer than the Broker waits for that Worker (`live_env_exec`), which includes the clean-up.
+                        timeout_sec=max(3, min(timeout_sec, 180)) + env_remote.OVERRUN_SEC + 8,
+                    )
+                else:
+                    local_res = await asyncio.to_thread(
+                        execute_on_env_from_worker,
+                        target,
+                        command,
+                        permission=perm,
+                        timeout_sec=timeout_sec,
+                    )
+                    res = {**local_res, "executed_via": reader.node_id() or "local"}
+            except BaseException as exc:
+                duration_ms = int((time.perf_counter() - started) * 1000)
+                write_env_log(
+                    command_log_dir,
+                    {
+                        "op": "exec",
+                        "phase": "end",
+                        "call_id": call_id,
+                        "agent_id": aid,
+                        "env_id": lock_env_id,
+                        "ok": False,
+                        "outcome": "error",
+                        "duration_ms": duration_ms,
+                        "error": str(exc),
+                        "relayed": is_relayed,
+                    },
+                    lock_context=lock_context,
+                )
+                raise
+
+            ok = bool(res.get("ok"))
+            err_text = str(res.get("error") or "")
+            if ok:
+                outcome = "ok"
+            elif is_relayed and err_text.startswith(("Broker could not relay", "Broker URL required")):
+                outcome = "relay_error"
+            elif "timed out" in err_text.lower():
+                outcome = "timeout"
+            elif "blocked by inspect-only" in err_text.lower() or "does not allow command execution" in err_text.lower():
+                outcome = "denied"
+            else:
+                outcome = "failed"
+            duration_ms = res.get("duration_ms")
+            if not isinstance(duration_ms, int):
+                duration_ms = int((time.perf_counter() - started) * 1000)
+            write_env_log(
+                command_log_dir,
+                {
+                    "op": "exec",
+                    "phase": "end",
+                    "call_id": call_id,
+                    "agent_id": aid,
+                    "env_id": lock_env_id,
+                    "ok": ok,
+                    "outcome": outcome,
+                    "exit_code": res.get("exit_code"),
+                    "duration_ms": duration_ms,
+                    "error": err_text if not ok else None,
+                    "relayed": is_relayed,
+                },
+                lock_context=lock_context,
+            )
+            return res
 
         # The Env lock is taken here, once, whichever node runs the command (this one, or relayed by the Broker).
         try:
             lock = env_lock_client(lock_context, reader.broker_url())
         except EnvLockError as exc:
-            return {"ok": False, "env_id": lock_env_id, "error": f"{exc}. The command was not run."}
-        return await run_with_env_lock(
-            lock, lock_env_id, run, exclusive=exclusive or bool(target.get("exclusive_only")), wait_sec=wait_sec,
+            err = f"{exc}. The command was not run."
+            write_env_log(
+                command_log_dir,
+                {
+                    "op": "exec",
+                    "phase": "end",
+                    "call_id": call_id,
+                    "agent_id": aid,
+                    "env_id": lock_env_id,
+                    "command": command,
+                    "ok": False,
+                    "outcome": "lock_error",
+                    "error": err,
+                    "exclusive": is_exclusive,
+                },
+                lock_context=lock_context,
+            )
+            return {"ok": False, "env_id": lock_env_id, "error": err}
+        result = await run_with_env_lock(
+            lock, lock_env_id, run, exclusive=is_exclusive, wait_sec=wait_sec,
         )
+        if not ran:
+            outcome = "busy" if result.get("busy") else "lock_error"
+            write_env_log(
+                command_log_dir,
+                {
+                    "op": "exec",
+                    "phase": "end",
+                    "call_id": call_id,
+                    "agent_id": aid,
+                    "env_id": lock_env_id,
+                    "command": command,
+                    "ok": False,
+                    "outcome": outcome,
+                    "error": result.get("error"),
+                    "exclusive": is_exclusive,
+                },
+                lock_context=lock_context,
+            )
+        return result
 
     return mcp
 

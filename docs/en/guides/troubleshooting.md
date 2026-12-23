@@ -29,10 +29,12 @@ It holds versions, the state of each machine's agents, the IDs and exit codes of
 | An agent says "Not logged in" | On the machine that runs it, run the sign-in command from the card as the user who runs the Worker, then click "Re-check" |
 | A CLI is installed but Studio does not find it | The background service uses the PATH from when it was installed: run `bswat service install` again with the same options |
 | A check cannot find pytest or another tool | The project has dependencies of its own and needs prepare commands; see [Verification](verification.md#when-the-project-has-its-own-dependencies) |
+| An AGY executor cannot install software or open a browser | AGY's commands run only in its sandbox: they reach other hosts only by name over HTTP or HTTPS (no SSH, no other ports), and write only in the task's workspace and the temporary directory. Put an installation elsewhere into the prepare commands, which the Worker runs, and browser tests into the verification commands |
 | The report says `FAILED_EXECUTOR` | The agent's own CLI failed. Run it directly on that machine and check that it is signed in and online |
 | A task is stuck after its machine went offline | Nothing: it is taken back after a while and queued again |
 | A run is paused by the circuit breaker | It failed several times in a row or used up its attempts. Look at the failed task, fix the cause, then resume |
 | The Claude card shows no quota | It appears after Claude has run a task, or a turn as a managed Brain |
+| An AGY task fails with `auto-denied` | AGY refused an action not allowed in this run (most commonly reading a file outside the workspace). For reads, put the file in the workspace or paste its contents into the task description; for file writes, write only inside the workspace (read-only tasks cannot write); for other actions, adjust the task so it does not need them. Do not bypass permission checks with `--dangerously-skip-permissions` or broad allow rules |
 
 ## The Brain
 

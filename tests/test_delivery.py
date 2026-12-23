@@ -317,3 +317,39 @@ async def test_projects_imported_before_the_record_get_their_source_once_at_star
         assert app.state.scheduler.backfill_project_sources({"card": str(plain)}) is None
     finally:
         await stop(app, client, lifespan)
+
+
+async def test_delivery_marks_opened_pull_request_up_to_date_only_when_commit_matches(broker, tmp_path):
+    _, client, sched = broker
+    token = tmp_path / "token"
+    token.write_text("t0ken", encoding="utf-8")
+    cfg = sample_project_cfg("pr")
+    cfg["upstream"] = {"url": "https://github.com/team/shop.git", "branch": "trunk"}
+    sched.register_project(cfg)
+    with sched.storage.transaction() as conn:
+        conn.execute("INSERT INTO project_sources (project_id, kind, recorded_at) VALUES ('pr', 'upstream', 'x')")
+    sched.set_github_pr("pr", {"enabled": True, "token_ref": f"file:{token}"})
+    merged_run(sched, tmp_path, "pr", "r1")
+    with sched.storage.transaction() as conn:
+        commit = sched.pull_request_commit(conn, "r1")
+        conn.execute(
+            "INSERT INTO run_pull_requests "
+            '(run_id, project_id, status, "commit", head_branch, base_branch, requested_by, pr_number, pr_url, created_at, updated_at) '
+            "VALUES ('r1', 'pr', 'OPENED', ?, 'bswat/r1', 'trunk', 'auto', 7, 'https://github.com/team/shop/pull/7', 'x', 'x')",
+            (commit,),
+        )
+    kind, available, _, body = await delivery(client, "pr", "r1")
+    assert (kind, available) == ("pull_request", True)
+    assert body["details"]["pull_request"] == {
+        "status": "OPENED", "pr_number": 7, "pr_url": "https://github.com/team/shop/pull/7", "up_to_date": True,
+    }
+    with sched.storage.transaction() as conn:
+        conn.execute('UPDATE run_pull_requests SET "commit" = ? WHERE run_id = \'r1\'', ("0" * 40,))
+    _, available, _, stale = await delivery(client, "pr", "r1")
+    assert available is True
+    assert stale["details"]["pull_request"]["up_to_date"] is False
+    with sched.storage.transaction() as conn:
+        conn.execute('UPDATE run_pull_requests SET "commit" = ?, status = \'FAILED\' WHERE run_id = \'r1\'', (commit,))
+    _, available, _, failed = await delivery(client, "pr", "r1")
+    assert available is True
+    assert failed["details"]["pull_request"]["up_to_date"] is False

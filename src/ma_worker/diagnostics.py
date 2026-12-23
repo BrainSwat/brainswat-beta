@@ -18,27 +18,30 @@ from typing import Any
 
 import httpx
 
+from ma_core.messages import english, msg
+from ma_core.security import redact_secrets
 from ma_network.tailscale_doctor import check_tailscale_health
 from ma_worker.adapters.agy_adapter import AGY_ENV_MCP_GLOBAL_NOTE, AgyCliOrSdkAdapter
 from ma_worker.adapters.base import ENV_MCP_NAME, EnvMcpServer, ExecutionInvocation, env_mcp_server
 from ma_worker.adapters.claude_code_adapter import ClaudeCodeCliAdapter
 from ma_worker.adapters.codex_adapter import CodexCliAdapter
 from ma_worker.adapters.custom_cli_adapter import CustomCliAdapter
-from ma_worker.brain_provision import provision_brain
+from ma_worker.brain_provision import BRAIN_ID_PATTERN, provision_brain, remove_brain_registration
 from ma_worker.brain_supervisor import supervise_brain
-from ma_worker.brain_turns import TurnTranscript, review_prompt, run_brain_turn
+from ma_worker.brain_turns import AGY_TURN_NOTE, TurnTranscript, code_prompt, review_prompt, run_brain_turn
 from ma_worker.discovery import discover_host_tools, probe_host_environment
 from ma_worker.env_lock import write_env_lock_context
 from ma_worker.env_mcp import probe_env_from_worker
-from ma_worker.env_probe import codex_sandbox_reads_commits
+from ma_worker.env_probe import codex_sandbox_reads_commits, codex_sandbox_reads_file
 from ma_worker.harness import _missing_verification_programs
 from ma_worker.workspace_git import remove_instruction_block, write_instruction_file
 
 
 # F55: how often a running Brain turn's latest steps go to the Broker (Studio refreshes every few seconds too).
 TURN_PROGRESS_INTERVAL_SEC = 3.0
-# B149: the code a turn reviews is fetched first, out of the turn's own time limit.
+# B149: the code a turn reads and reviews is prepared first, out of the turn's own time limit; all of it together.
 TURN_REVIEW_FETCH_SEC = 300
+_COMMIT = re.compile(r"[0-9a-f]{40}(?:[0-9a-f]{24})?")
 
 
 @dataclass
@@ -46,6 +49,10 @@ class DiagnosticResult:
     checks: list[dict[str, Any]] = field(default_factory=list)
     logs: list[str] = field(default_factory=list)
     extra: dict[str, Any] = field(default_factory=dict)
+
+
+class _CodeReadyUnconfirmed(RuntimeError):
+    """The Broker may still allow dispatch for a copy the Brain will not receive."""
 
 
 class WorkerDiagnostics:
@@ -121,12 +128,18 @@ class WorkerDiagnostics:
             lock_context=lock_context,
         )
 
-    def _env_lock_context_for(self, agent_id: str, *, task_id: str, lease_id: str) -> Path | None:
+    def _env_lock_context_for(
+        self, agent_id: str, *, task_id: str, lease_id: str, attempt_no: int | None = None,
+    ) -> Path | None:
         """Env lock: the task's lock context file when its agent holds an Env here (`ma_worker/env_lock.py`)."""
         if not self._agent_holds_env(agent_id):
             return None
         return write_env_lock_context(
-            self.config.local_root, task_id=task_id, lease_id=lease_id, hmac_secret=self._hmac_secret,
+            self.config.local_root,
+            task_id=task_id,
+            lease_id=lease_id,
+            hmac_secret=self._hmac_secret,
+            attempt_no=attempt_no,
         )
 
     def _global_env_mcp_clis(self) -> set[str]:
@@ -477,9 +490,14 @@ class WorkerDiagnostics:
             state = {"turn_state": "FAILED", "turn_detail": f"Agent '{diag.get('agent_id')}' is not on this node",
                      "session_id": payload.get("session_id")}
         else:
-            payload, review_dirs = await self._prepare_turn_review(diag["diag_id"], payload, adapter) \
-                if payload.get("review") else (payload, ())
             transcript = TurnTranscript()
+            try:
+                payload, review_dirs = await self._prepare_turn(diag["diag_id"], payload, adapter, transcript)
+            except _CodeReadyUnconfirmed as exc:
+                result.extra.update(turn_state="FAILED", turn_detail=str(exc), session_id=payload.get("session_id"),
+                                    **transcript.fields(finished=True))
+                result.checks.append({"name": "brain_turn", "passed": False, "detail": str(exc)})
+                return False
             reporter = asyncio.create_task(self._report_turn_progress(diag["diag_id"], transcript))
             try:
                 state = await run_brain_turn(
@@ -499,52 +517,205 @@ class WorkerDiagnostics:
         result.checks.append({"name": "brain_turn", "passed": passed, "detail": state["turn_detail"]})
         return passed
 
+    async def _prepare_turn(
+        self, diag_id: str, payload: dict[str, Any], adapter: Any, transcript: TurnTranscript,
+    ) -> tuple[dict[str, Any], tuple[Path, ...]]:
+        """The code a turn reads and the changes it reviews, within one time limit and one fetch per project."""
+        deadline = time.monotonic() + TURN_REVIEW_FETCH_SEC
+        fetched: set[str] = set()
+        code_dirs: tuple[Path, ...] = ()
+        review_dirs: tuple[Path, ...] = ()
+        brain_id = str(payload.get("brain_id") or "")
+        review_files: Path | None = None
+        if BRAIN_ID_PATTERN.fullmatch(brain_id):
+            # Every turn, whatever its CLI and whether it reviews: files of an earlier turn must not pass as current.
+            if await asyncio.to_thread(self.workspace.clear_review_files, brain_id):
+                review_files = self.workspace.review_files_path(brain_id)
+            else:
+                print(f"[ma-worker] Could not delete the old review files of Brain {brain_id}", flush=True)
+        if payload.get("cli") == "agy":
+            payload = {**payload, "prompt": f"{payload.get('prompt') or ''}\n{AGY_TURN_NOTE}"}
+        if isinstance(payload.get("code"), list) and BRAIN_ID_PATTERN.fullmatch(brain_id):
+            payload, code_dirs = await self._prepare_turn_code(
+                diag_id, payload, adapter, transcript, deadline=deadline, fetched=fetched,
+            )
+        if payload.get("review"):
+            payload, review_dirs = await self._prepare_turn_review(
+                diag_id, payload, adapter, deadline=deadline, fetched=fetched, review_files=review_files,
+            )
+        return payload, tuple(dict.fromkeys((*code_dirs, *review_dirs)))
+
+    async def _prepare_turn_code(
+        self, diag_id: str, payload: dict[str, Any], adapter: Any, transcript: TurnTranscript, *, deadline: float,
+        fetched: set[str],
+    ) -> tuple[dict[str, Any], tuple[Path, ...]]:
+        """Check out the integration commit the Broker pinned for each project of the turn, and tell the Broker which
+        are ready: it refuses new tasks for the others. Only uncertain dispatch permission stops the turn.
+
+        Only the fetch may outlive its time limit, and it touches no copy. The checkout ends at the limit by itself and
+        is awaited, so nothing changes a copy once it is given to the Brain or deleted.
+        """
+        started = time.monotonic()
+        brain_id = payload["brain_id"]
+        items = [item for item in payload["code"] if BRAIN_ID_PATTERN.fullmatch(str(item["project_id"]))]
+        await asyncio.to_thread(self.workspace.drop_code_copies, brain_id, payload.get("project_ids") or [])
+        copies: dict[str, Path] = {}
+        missing: dict[str, Any] = {}  # why, as a message or plain text
+        for item in items:
+            project_id, commit = item["project_id"], str(item["integration_commit"])
+            try:
+                if not _COMMIT.fullmatch(commit) or not await self.workspace.fetch_for_code(
+                    project_id, item["git_remote_path"], commit, fetched, deadline=deadline,
+                ):
+                    missing[project_id] = msg("brain.code_no_commit", commit=commit)
+                    continue
+                copy = await self.workspace.refresh_code_copy(brain_id, project_id, commit, deadline=deadline)
+                if isinstance(adapter, CodexCliAdapter):
+                    file = await asyncio.to_thread(self.workspace.a_tracked_file, copy)
+                    if not await asyncio.to_thread(
+                        codex_sandbox_reads_file, adapter.codex_bin, Path(str(payload["workdir"])).expanduser(),
+                        self.config.repos_dir.resolve() / project_id / ".git", file,
+                        max(1.0, min(30.0, deadline - time.monotonic())),
+                    ):
+                        missing[project_id] = msg("brain.code_sandbox")
+                        continue
+                copies[project_id] = copy
+            except TimeoutError:
+                missing[project_id] = msg("brain.code_timeout")
+            except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:
+                missing[project_id] = self._code_failure(exc, self.workspace.code_copy_path(brain_id, project_id))
+        clear_confirmed = True
+        if copies:
+            ready = {item["project_id"]: item["integration_commit"] for item in items if item["project_id"] in copies}
+            try:
+                await self._report_turn_ready(diag_id, {"code_ready": ready})
+            except httpx.HTTPError as exc:
+                detail = f"HTTP {exc.response.status_code}" if isinstance(exc, httpx.HTTPStatusError) else type(exc).__name__
+                missing.update(dict.fromkeys(copies, msg("brain.code_unreported", detail=detail)))
+                copies = {}
+                # The report may have arrived and only its answer was lost.
+                for attempt in range(3):
+                    try:
+                        await self._report_turn_ready(diag_id, {"code_ready": {}})
+                        break
+                    except httpx.HTTPError:
+                        if attempt < 2:
+                            await asyncio.sleep(0.2 * (attempt + 1))
+                else:
+                    clear_confirmed = False
+        for project_id, reason in missing.items():
+            if not await asyncio.to_thread(self.workspace.remove_code_copy, brain_id, project_id):
+                missing[project_id] = reason = msg("brain.code_left", reason=reason)
+            note = msg("brain.code_missing", project=project_id, reason=reason)
+            transcript.step(english(note), note)
+            line = f"[ma-worker] {english(note)}"
+            try:
+                print(line, flush=True)
+            except UnicodeEncodeError:
+                print(line.encode("ascii", "backslashreplace").decode("ascii"), flush=True)
+        if not clear_confirmed:
+            raise _CodeReadyUnconfirmed("The Broker did not confirm clearing code_ready after 3 attempts. CLI not started.")
+        # AGY reads the copies with its file tools and runs no git, so it never gets the repository cache.
+        agy = payload.get("cli") == "agy"
+        git_dirs = {} if agy else {
+            project_id: self.config.repos_dir.resolve() / project_id / ".git" for project_id in copies
+        }
+        prompt = str(payload.get("prompt") or "")
+        if items:
+            reasons = {project_id: english(reason) for project_id, reason in missing.items()}
+            prompt += "\n" + code_prompt(items, copies, git_dirs, reasons, resumed=bool(payload.get("session_id")))
+        return {
+            **payload, "prompt": prompt,
+            "timeout_sec": max(60, int(payload.get("timeout_sec") or 900) - int(time.monotonic() - started)),
+        }, tuple((copies if agy else git_dirs).values())
+
+    def _code_failure(self, exc: Exception, copy: Path) -> str:
+        """A git or file error for the prompt and the chat: one line, without credentials or the copy's path."""
+        text = str(exc) or type(exc).__name__
+        for path in (str(copy), copy.as_posix()):
+            text = text.replace(path, "<copy>")
+        text = re.sub(r"://[^/\s@]+@", "://", redact_secrets(text, [self._worker_token]))
+        return " ".join(text.split())[:300]
+
+    async def _report_turn_ready(self, diag_id: str, ready: dict[str, Any]) -> None:
+        """Tell the Broker, before the CLI starts, what this turn really has. Raises httpx.HTTPError."""
+        async with httpx.AsyncClient(
+            base_url=self.config.broker_url, transport=self._transport, timeout=10.0, trust_env=False,
+        ) as client:
+            response = await self._post_signed(
+                client, f"/api/v1/worker/diagnostics/{diag_id}/progress", ready, accepted_status=(404, 409),
+            )
+        response.raise_for_status()
+
     async def _prepare_turn_review(
-        self, diag_id: str, payload: dict[str, Any], adapter: Any,
+        self, diag_id: str, payload: dict[str, Any], adapter: Any, *, deadline: float | None = None,
+        fetched: set[str] | None = None, review_files: Path | None = None,
     ) -> tuple[dict[str, Any], tuple[Path, ...]]:
         """B149: fetch the changes this turn may review and tell the Broker which ones are here, so it lets the Brain
-        merge only those. A failure never fails the turn: the Brain can still plan and answer."""
+        merge only those. AGY gets them as files in `review_files`, an empty directory (None: not available). A failure
+        never fails the turn: the Brain can still plan and answer."""
         items = payload["review"]
         started = time.monotonic()
+        deadline = started + TURN_REVIEW_FETCH_SEC if deadline is None else deadline
+        fetched = set() if fetched is None else fetched
         dirs: dict[str, Path] = {}
         ready: set[str] = set()
-        # AGY's sandbox reads only its workspace, and adding the repository to it would allow writes too: its
-        # changes go to the operator until there is a read-only way.
-        projects = () if payload.get("cli") == "agy" else dict.fromkeys(item["project_id"] for item in items)
-        for project_id in projects:
+        agy = payload.get("cli") == "agy"
+        files: dict[tuple[str, str], tuple[Path, int]] = {}
+        projects = dict.fromkeys(item["project_id"] for item in items)
+        for project_id in () if agy and review_files is None else projects:
             own = [item for item in items if item["project_id"] == project_id]
             try:
-                async with asyncio.timeout(max(1.0, TURN_REVIEW_FETCH_SEC - (time.monotonic() - started))):
+                async with asyncio.timeout(max(1.0, deadline - time.monotonic())):
                     dirs[project_id], found = await self.workspace.fetch_for_review(
-                        project_id, own[0]["git_remote_path"], own,
+                        project_id, own[0]["git_remote_path"], own, fetched,
                     )
                     if found and isinstance(adapter, CodexCliAdapter) and not await asyncio.to_thread(
                         codex_sandbox_reads_commits, adapter.codex_bin, Path(str(payload["workdir"])).expanduser(),
                         dirs[project_id], sorted(found),
                     ):
                         raise RuntimeError("Codex's sandbox cannot read the repository cache")
+                if agy:
+                    await self._write_review_files(review_files, own, found, files, deadline=deadline)
                 ready |= found
             except (TimeoutError, OSError, RuntimeError, subprocess.SubprocessError) as exc:
                 print(f"[ma-worker] Could not fetch {project_id} for the Brain's review: {exc or type(exc).__name__}",
                       flush=True)
-        path = f"/api/v1/worker/diagnostics/{diag_id}/progress"
+        if agy:
+            # The Broker allows merges by commit, so every task with that commit must have its file.
+            ready -= {item["head"] for item in items if (item["project_id"], item["task_id"]) not in files}
         if ready:
             try:
-                async with httpx.AsyncClient(
-                    base_url=self.config.broker_url, transport=self._transport, timeout=10.0, trust_env=False,
-                ) as client:
-                    response = await self._post_signed(
-                        client, path, {"review_ready": sorted(ready)}, accepted_status=(404, 409),
-                    )
-                response.raise_for_status()
+                await self._report_turn_ready(diag_id, {"review_ready": sorted(ready)})
             except httpx.HTTPError as exc:
                 print(f"[ma-worker] Could not report the fetched review commits: {exc}", flush=True)
                 ready = set()  # the Broker will not let the Brain merge them, so do not tell it otherwise
         spent = int(time.monotonic() - started)
         return {
-            **payload, "prompt": f"{payload.get('prompt') or ''}\n{review_prompt(items, dirs, ready)}",
+            **payload,
+            "prompt": f"{payload.get('prompt') or ''}\n{review_prompt(items, dirs, ready, files if agy else None)}",
             "timeout_sec": max(60, int(payload.get("timeout_sec") or 900) - spent),
-        }, tuple(dirs.values())
+        }, ((review_files,) if ready else ()) if agy else tuple(dirs.values())
+
+    async def _write_review_files(
+        self, directory: Path, items: list[dict[str, Any]], found: set[str],
+        files: dict[tuple[str, str], tuple[Path, int]], *, deadline: float,
+    ) -> None:
+        """Write one file per change of a project that is `found`, adding the complete ones to `files`. What waits for
+        the operator is not written: the Brain does not review it."""
+        for item in items:
+            if item.get("with_operator") or item["head"] not in found:
+                continue
+            # The number keeps names apart; nothing of the task ID can lead out of the directory.
+            name = re.sub(r"[^A-Za-z0-9_-]+", "_", item["task_id"])[:60]
+            target = directory / f"{len(files) + 1:02d}-{name}.diff"
+            try:
+                count = await self.workspace.write_review_file(
+                    item["project_id"], target, item["base"], item["head"], deadline=deadline,
+                )
+                files[item["project_id"], item["task_id"]] = (target, count)
+            except (TimeoutError, OSError, subprocess.SubprocessError) as exc:
+                print(f"[ma-worker] Could not write the review file of {item['task_id']}: {type(exc).__name__}", flush=True)
 
     async def _report_turn_progress(self, diag_id: str, transcript: TurnTranscript) -> None:
         """F55: send the running turn's latest steps every few seconds, when they changed. Best effort: a refusal
@@ -603,6 +774,17 @@ class WorkerDiagnostics:
             extra_result["config_location"] = provisioned.config_location
         passed = provisioned.passed
         return passed
+
+    async def _diag_unprovision_brain(self, diag: dict[str, Any], result: DiagnosticResult) -> bool:
+        """B178: the operator revoked a Brain that was activated on this machine."""
+        payload = diag.get("payload") or {}
+        removed = await asyncio.to_thread(
+            remove_brain_registration, brain_id=str(payload.get("brain_id") or ""),
+            registrations=payload.get("registrations") or [], local_root=self.config.local_root,
+        )
+        result.checks.extend(removed.checks)
+        result.logs.extend(f"[unprovision] {check['detail']}" for check in removed.checks)
+        return removed.passed
 
     async def _diag_probe_env(self, diag: dict[str, Any], result: DiagnosticResult) -> bool:
         checks = result.checks

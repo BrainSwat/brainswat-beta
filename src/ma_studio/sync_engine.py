@@ -105,7 +105,7 @@ def compile_brain_instructions(
         # point to it. Repeated, they were close to half of a two-canvas Brain's text.
         block = compile_agent_prompt(
             section_state, agent_id, canvas["id"], brain_repo_hint=brain_repo_hint,
-            duties_in=str(_default_in_english(canvases[0]["name"])) if sections else None,
+            duties_in=str(_default_in_english(canvases[0]["name"])) if sections else None, as_brain=True,
         )
         sections.append(note + block.markdown)
     markdown = "\n".join(sections)

@@ -75,6 +75,7 @@ def create_broker_app(
         reapers = (
             ("reap_expired_leases", sched.reap_expired_leases),
             ("route_quota_stuck_tasks", sched.route_quota_stuck_tasks),
+            ("release_quota_waits", sched.release_quota_waits),
             ("reap_merge_checks", sched.reap_merge_checks),
             ("reap_env_locks", sched.reap_env_locks),
             ("reap_run_checks", sched.reap_run_checks),

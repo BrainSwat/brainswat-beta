@@ -8,6 +8,7 @@ import platform
 import re
 import subprocess
 import threading
+import time
 from collections.abc import Awaitable, Callable, Iterable
 from dataclasses import dataclass
 from pathlib import Path
@@ -19,7 +20,9 @@ from ma_core.instruction_files import (
     valid_instruction_filename,
 )
 from ma_core.task_scope import scope_matches
-from ma_git.worktree_manager import MAX_HYGIENE_FINDINGS, HygieneResult, WorktreeManager, _git
+from ma_git.worktree_manager import (
+    MAX_HYGIENE_FINDINGS, HygieneResult, WorktreeManager, _git, has_commit, remove_tree,
+)
 
 
 def without_git_credential_helpers(existing: str = "") -> str:
@@ -131,6 +134,12 @@ def remove_instruction_block(path: str) -> tuple[bool, str]:
     return True, f"{target}: file removed (it held only the block)"
 
 
+def must_stay_clean(spec: dict[str, Any]) -> bool:
+    """Whether the task must end without changes. The Broker plans retries by the same rule (B182, `must_stay_clean`
+    in `ma_broker.scheduling.recovery`)."""
+    return bool((spec.get("verification") or {}).get("require_clean_git_diff", spec["sandbox_mode"] == "read-only"))
+
+
 class GitWorkspace:
     """Apply the Worker's Git policy using the shared worktree manager."""
 
@@ -148,13 +157,21 @@ class GitWorkspace:
         with self._repo_locks_guard:
             return self._repo_locks.setdefault(project_id, threading.Lock())
 
-    async def _in_repo_thread(self, project_id: str, func: Callable[..., Any], /, *args: Any, **kwargs: Any) -> Any:
-        """Run blocking git work off the event loop, one call at a time per project repository."""
+    async def _in_repo_thread(
+        self, project_id: str, func: Callable[..., Any], /, *args: Any, lock_deadline: float | None = None, **kwargs: Any,
+    ) -> Any:
+        """Run blocking git work off the event loop, one call at a time per project repository. With `lock_deadline`
+        (`time.monotonic()`) it raises TimeoutError, having done nothing, when other work holds the repository then."""
         lock = self._repo_lock(project_id)
 
         def locked() -> Any:
-            with lock:
+            wait = -1 if lock_deadline is None else max(0.0, lock_deadline - time.monotonic())
+            if not lock.acquire(timeout=wait):
+                raise TimeoutError
+            try:
                 return func(*args, **kwargs)
+            finally:
+                lock.release()
 
         return await asyncio.to_thread(locked)
 
@@ -198,11 +215,14 @@ class GitWorkspace:
         git_env = self.auth_env()
         ctx_pack = spec.get("context_pack") or {}
         retry = claim.get("task_context") or {}
-        merge_update = retry.get("merge_base_update")
+        # B182: an older Broker may still ask to bring an earlier attempt's files into a task that must leave none.
+        clean_retry = attempt_no > 1 and must_stay_clean(spec)
+        merge_update = None if clean_retry else retry.get("merge_base_update")
         previous = retry.get("previous_attempt") or {}
         local_attempt = previous.get("attempt_no")
         reuse_local = (
             retry.get("reuse_worktree")
+            and not clean_retry
             and spec["sandbox_mode"] == "workspace-write"
             and previous.get("node_id") == self.config.node_id
             and previous.get("agent") == spec["target_agent"]
@@ -221,7 +241,7 @@ class GitWorkspace:
             attempt_no=attempt_no,
             agent_id=spec["target_agent"],
             base_commit=spec["base_commit"],
-            resume_from_branch=None if merge_update else ctx_pack.get("resume_from_branch"),
+            resume_from_branch=None if merge_update or clean_retry else ctx_pack.get("resume_from_branch"),
             resume_from_local_attempt=local_attempt if reuse_local and not merge_update else None,
             git_env=git_env,
         )
@@ -232,22 +252,129 @@ class GitWorkspace:
             return PreparedWorktree(path, branch, git_env, commit, conflicts)
         return PreparedWorktree(path, branch, git_env)
 
-    async def fetch_for_review(self, project_id: str, git_remote_path: str, items: list[dict[str, str]]) -> tuple[Path, set[str]]:
+    def _bring_commits(self, project_id: str, git_remote_path: str, commits: list[str], fetched: set[str]) -> Path:
+        """This node's repository cache of a project, fetched first when a commit is missing. `fetched` holds the
+        projects one Brain turn has fetched already: it asks for each at most once."""
+        repo = self.manager.repos_dir / project_id
+        cached = (repo / ".git").exists()
+        if cached and all(has_commit(repo, commit) for commit in commits):
+            return repo
+        if project_id not in fetched:
+            fetched.add(project_id)
+            return self.manager.ensure_base_repo(
+                project_id, f"{self.config.broker_url}{git_remote_path}", git_env=self.auth_env(),
+            )
+        if not cached:
+            raise RuntimeError("the project could not be fetched in this turn")
+        return repo
+
+    async def fetch_for_review(
+        self, project_id: str, git_remote_path: str, items: list[dict[str, str]], fetched: set[str] | None = None,
+    ) -> tuple[Path, set[str]]:
         """B149: bring a project's commits into this node's repository cache for a Brain to read.
 
         Returns its git directory and the `head` commits that are really there with their base. The Brain's own
         working directory, the operator's checkout, is not touched.
         """
         def fetch() -> tuple[Path, set[str]]:
-            repo = self.manager.ensure_base_repo(
-                project_id, f"{self.config.broker_url}{git_remote_path}", git_env=self.auth_env(),
+            repo = self._bring_commits(
+                project_id, git_remote_path, [item[key] for item in items for key in ("base", "head")],
+                set() if fetched is None else fetched,
             )
             return repo / ".git", {
-                item["head"] for item in items
-                if all(_git(repo, "cat-file", "-e", f"{item[key]}^{{commit}}").returncode == 0 for key in ("base", "head"))
+                item["head"] for item in items if all(has_commit(repo, item[key]) for key in ("base", "head"))
             }
 
         return await self._in_repo_thread(project_id, fetch)
+
+    # The code copies of managed Brain turns. They are worktrees of the repository cache, outside `worktrees_dir`,
+    # whose stale entries are deleted. One Brain runs one turn at a time, so a copy per Brain has one reader.
+
+    def code_copy_path(self, brain_id: str, project_id: str) -> Path:
+        return self.config.local_root.resolve() / "brain_code" / brain_id / project_id
+
+    async def fetch_for_code(
+        self, project_id: str, git_remote_path: str, commit: str, fetched: set[str], *, deadline: float,
+    ) -> bool:
+        """Whether the cache holds `commit`, fetching only when it does not. A caller may give up waiting: the thread
+        then finishes the fetch and touches no copy."""
+        def fetch() -> bool:
+            return has_commit(self._bring_commits(project_id, git_remote_path, [commit], fetched), commit)
+
+        async with asyncio.timeout(max(0.0, deadline - time.monotonic())):
+            return await self._in_repo_thread(project_id, fetch, lock_deadline=deadline)
+
+    async def refresh_code_copy(self, brain_id: str, project_id: str, commit: str, *, deadline: float) -> Path:
+        """Check `commit` out in the Brain's copy of the project. Ends by itself at `deadline`: await it to the end,
+        so that no thread changes the copy after its outcome is known."""
+        copy = self.code_copy_path(brain_id, project_id)
+        await self._in_repo_thread(
+            project_id, self.manager.refresh_code_copy, project_id, copy, commit, deadline=deadline, lock_deadline=deadline,
+        )
+        return copy
+
+    # The changes under review, as files for a Brain that cannot run git (AGY). One directory per Brain, emptied before
+    # every turn.
+
+    def review_files_path(self, brain_id: str) -> Path:
+        return self.config.local_root.resolve() / "brain_review" / brain_id
+
+    def clear_review_files(self, brain_id: str) -> bool:
+        """Delete what the last turn was given; whether nothing of it is left."""
+        return remove_tree(self.review_files_path(brain_id))
+
+    async def write_review_file(self, project_id: str, target: Path, base: str, head: str, *, deadline: float) -> int:
+        """Write one change, its commits and then its complete diff, to `target`; return the number of lines. The
+        repository cache must hold both commits. Ends by itself at `deadline`: await it to the end. An incomplete file
+        is deleted."""
+        git = [
+            "git", "--no-pager", "--git-dir", str(self.manager.repos_dir.resolve() / project_id / ".git"),
+            "-c", "core.quotePath=false", "-c", "log.showSignature=false", "-c", "i18n.logOutputEncoding=UTF-8",
+        ]
+        # The user's git configuration must not shorten or reshape what is reviewed.
+        log = ["log", "--no-color", "--no-decorate", "--no-patch", "--date=iso-strict",
+               "--format=commit %H%nAuthor: %an%nDate: %ad%n%n%w(0,4,4)%B", f"{base}..{head}"]
+        diff = ["diff", "--no-color", "--no-ext-diff", "--no-textconv", "--unified=3", "--submodule=short",
+                "--ignore-submodules=none", "--src-prefix=a/", "--dst-prefix=b/", base, head]
+
+        def write() -> int:
+            target.parent.mkdir(parents=True, exist_ok=True)
+            try:
+                with target.open("wb") as out:
+                    for title, args in ((f"Commits {base}..{head}", log), (f"Diff {base} {head}", diff)):
+                        out.write(f"=== {title} ===\n".encode())
+                        out.flush()
+                        # Run in the review directory, so that no checkout's .gitattributes hides a file's text.
+                        subprocess.run(
+                            [*git, *args], cwd=target.parent, stdin=subprocess.DEVNULL, stdout=out,
+                            stderr=subprocess.PIPE, timeout=max(0.0, deadline - time.monotonic()), check=True,
+                        )
+                        out.seek(0, os.SEEK_END)
+                with target.open("rb") as written:
+                    return sum(1 for _ in written)
+            except BaseException:
+                target.unlink(missing_ok=True)
+                raise
+
+        return await self._in_repo_thread(project_id, write, lock_deadline=deadline)
+
+    @staticmethod
+    def a_tracked_file(copy: Path) -> Path:
+        """An ordinary file of a code copy to test reading with; its `.git` file when the commit has none."""
+        listed = _git(copy, "ls-files", "--stage", "-z").stdout.split("\0")
+        names = [entry.split("\t", 1)[1] for entry in listed if entry.startswith("100")]
+        return copy / min(names, key=len, default=".git")
+
+    def remove_code_copy(self, brain_id: str, project_id: str) -> bool:
+        return remove_tree(self.code_copy_path(brain_id, project_id))
+
+    def drop_code_copies(self, brain_id: str, keep: Iterable[str]) -> None:
+        """Delete a Brain's copies of projects it no longer has."""
+        root = self.code_copy_path(brain_id, "_").parent
+        kept = set(keep)
+        for entry in list(root.iterdir()) if root.is_dir() else []:
+            if entry.name not in kept and not remove_tree(entry):
+                print(f"[ma-worker] Could not delete the code copy {entry}", flush=True)
 
     @staticmethod
     def _unmerged_paths(path: Path) -> tuple[str, ...]:
@@ -331,7 +458,7 @@ class GitWorkspace:
             forbidden_paths=ctx.get("forbidden_paths"),
             max_diff_lines=max_diff,
             scope_paths=spec.get("scope", {}).get("paths"),
-            require_clean_git_diff=bool(ver_cfg.get("require_clean_git_diff", spec["sandbox_mode"] == "read-only")),
+            require_clean_git_diff=must_stay_clean(spec),
         )
 
     async def publish(

@@ -208,6 +208,8 @@ def build_compact_snapshot(snapshot: dict[str, Any], *, max_bytes: int = 3800) -
             if len(json.dumps(result, ensure_ascii=False).encode("utf-8")) > max_bytes:
                 pending.pop()
                 break
+    if "checks" in snapshot:  # operator's settings, so outside the bound too, but shortened here
+        result["checks"] = {key: [cmd[:200] for cmd in cmds[:5]] for key, cmds in snapshot["checks"].items()}
     if snapshot.get("memory"):
         result["memory"] = snapshot["memory"]
     return result

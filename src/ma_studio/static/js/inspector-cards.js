@@ -269,6 +269,12 @@ function renderCoordinationRulesForm(slot, projectId, previousForm) {
   const pathsText = (data?.cross_review?.paths || []).join("\n");
   const guardrails = (appState.live.projects || []).find((p) => p.project_id === projectId)?.config?.guardrails || {};
   const runHours = (guardrails.max_run_duration_sec || 28800) / 3600;
+  let savedTaskTimeoutSec = guardrails.default_task_timeout_sec ?? 1200;
+  let savedTaskTimeoutMinText = String(Number((savedTaskTimeoutSec / 60).toFixed(2)));
+  let savedProtectedPaths = Array.isArray(guardrails.protected_paths)
+    ? guardrails.protected_paths.map((p) => String(p).trim()).filter(Boolean)
+    : [];
+  const protectedPathsText = savedProtectedPaths.join("\n");
   slot.innerHTML = `
     <form id="coordination-rules-form" class="info-card" data-project-id="${esc(projectId)}">
       <div class="form-label">${esc(t("inspCard.coordTitle"))}</div>
@@ -288,6 +294,14 @@ function renderCoordinationRulesForm(slot, projectId, previousForm) {
           <input class="input" type="number" name="max_run_hours" min="0.5" max="48" step="0.5" value="${esc(runHours)}" />
         </label>
         <div class="muted text-xs" style="margin:-2px 0 6px">${esc(t("inspCard.runHoursHint"))}</div>
+        <label>${esc(t("inspCard.taskTimeoutLabel"))}
+          <input class="input" type="number" name="default_task_timeout_min" min="1" max="120" step="any" value="${esc(savedTaskTimeoutMinText)}" />
+        </label>
+        <div class="muted text-xs" style="margin:-2px 0 6px">${esc(t("inspCard.taskTimeoutHint"))}</div>
+        <label>${esc(t("inspCard.protectedPathsLabel"))}
+          <textarea class="textarea" name="protected_paths" rows="3" placeholder="docs/**">${esc(protectedPathsText)}</textarea>
+        </label>
+        <div class="muted text-xs" style="margin:-2px 0 6px">${esc(t("inspCard.protectedPathsHint"))}</div>
         <button type="submit" class="btn btn-primary btn-xs">${esc(t("inspCard.saveCoord"))}</button>
       </fieldset>
       <div class="text-xs post-merge-error coordination-error" role="alert"></div>
@@ -305,6 +319,29 @@ function renderCoordinationRulesForm(slot, projectId, previousForm) {
       .split(/\r?\n/)
       .map((line) => line.trim())
       .filter(Boolean);
+    const timeoutRaw = form.elements.namedItem("default_task_timeout_min")?.value;
+    const timeoutTrimmed = timeoutRaw === undefined ? undefined : String(timeoutRaw).trim();
+    let nextTaskTimeoutSec = null;
+    if (timeoutTrimmed !== undefined && timeoutTrimmed !== savedTaskTimeoutMinText) {
+      const minutes = Number(timeoutTrimmed);
+      if (!timeoutTrimmed || !Number.isFinite(minutes) || minutes < 1 || minutes > 120) {
+        error.textContent = t("inspCard.taskTimeoutRangeErr");
+        return;
+      }
+      const rounded = Math.round(minutes * 60);
+      if (rounded !== savedTaskTimeoutSec) nextTaskTimeoutSec = rounded;
+    }
+    const protectedRaw = form.elements.namedItem("protected_paths")?.value;
+    const nextProtectedPaths = protectedRaw === undefined
+      ? null
+      : String(protectedRaw)
+          .split(/\r?\n/)
+          .map((line) => line.trim())
+          .filter(Boolean);
+    const protectedChanged =
+      nextProtectedPaths !== null &&
+      (nextProtectedPaths.length !== savedProtectedPaths.length ||
+        nextProtectedPaths.some((p, i) => p !== savedProtectedPaths[i]));
     form.dataset.dirty = form.dataset.saving = "true";
     error.textContent = "";
     updateCoordinationRulesAvailability(form);
@@ -323,6 +360,21 @@ function renderCoordinationRulesForm(slot, projectId, previousForm) {
           method: "PUT",
           body: JSON.stringify({ seconds: Math.round(hours * 3600) }),
         });
+      }
+      if (nextTaskTimeoutSec !== null) {
+        await apiFetch(`/api/live/projects/${encodeURIComponent(projectId)}/default-task-timeout`, {
+          method: "PUT",
+          body: JSON.stringify({ seconds: nextTaskTimeoutSec }),
+        });
+        savedTaskTimeoutSec = nextTaskTimeoutSec;
+        savedTaskTimeoutMinText = timeoutTrimmed;
+      }
+      if (protectedChanged) {
+        await apiFetch(`/api/live/projects/${encodeURIComponent(projectId)}/protected-paths`, {
+          method: "PUT",
+          body: JSON.stringify({ paths: nextProtectedPaths }),
+        });
+        savedProtectedPaths = nextProtectedPaths;
       }
       showToast(t("inspCard.coordSaved"), "success");
       await refreshLiveSnapshot({ silent: true });
@@ -348,6 +400,38 @@ function updateProjectVerificationFormAvailability(form) {
   fields.hidden = Boolean(reason && !form.dataset.dirty);
 }
 
+function closingCheckNodeSelectHtml(savedNodeId, workerNodes = appState.live.workerNodes || []) {
+  const saved = String(savedNodeId || "").trim();
+  const options = [
+    `<option value="" ${!saved ? "selected" : ""}>${esc(t("inspCard.closingCheckNodeAuto"))}</option>`,
+  ];
+  const seen = new Set();
+  for (const node of Array.isArray(workerNodes) ? workerNodes : []) {
+    const id = String(node?.node_id || "").trim();
+    if (!id || seen.has(id)) continue;
+    const status = String(node.node_status || "").toUpperCase();
+    if (status === "RETIRED" && id !== saved) continue;
+    seen.add(id);
+    const label = status === "ONLINE"
+      ? id
+      : status === "RETIRED"
+        ? t("inspCard.closingCheckNodeRetired", { node: id })
+        : t("inspCard.closingCheckNodeOffline", { node: id });
+    options.push(`<option value="${esc(id)}" ${id === saved ? "selected" : ""}>${esc(label)}</option>`);
+  }
+  if (saved && !seen.has(saved)) {
+    options.push(
+      `<option value="${esc(saved)}" selected>${esc(t("inspCard.closingCheckNodeMissing", { node: saved }))}</option>`,
+    );
+  }
+  return `
+    <div class="closing-check-node-field">
+      <label class="form-label" for="inp-closing-check-node">${esc(t("inspCard.closingCheckNodeLabel"))}</label>
+      <select id="inp-closing-check-node" class="select" name="closing_check_node_id">${options.join("")}</select>
+      <div class="muted text-xs">${esc(t("inspCard.closingCheckNodeHint"))}</div>
+    </div>`;
+}
+
 function renderProjectVerificationForm(slot, projectId, previousForm, { landing = false, prepare = false } = {}) {
   // F59 `prepare`: the project's environment prepare commands share this editor and its save flow.
   const endpoint = prepare ? "prepare-commands" : landing ? "land-verification" : "default-verification";
@@ -364,6 +448,7 @@ function renderProjectVerificationForm(slot, projectId, previousForm, { landing 
     : landing
       ? liveConfig.land_verification_commands || []
       : getLiveProjectDefaultVerificationCommands(projectId);
+  const savedNodeId = landing ? String(liveConfig.closing_check_node_id || "").trim() : "";
   slot.innerHTML = `
     <form id="${endpoint}-form" class="info-card" data-project-id="${esc(projectId)}">
       <div class="form-label">${esc(t(`inspCard.${key}Title`))}</div>
@@ -371,6 +456,7 @@ function renderProjectVerificationForm(slot, projectId, previousForm, { landing 
       <div class="muted text-xs default-verify-unavailable" role="status"></div>
       <fieldset class="post-merge-fields default-verify-fields">
         <div class="post-merge-command-list" data-verify-cmd-list>${commands.map((cmd, idx) => verificationCommandRowHtml(cmd, idx, rowOptions)).join("")}</div>
+        ${landing ? closingCheckNodeSelectHtml(savedNodeId) : ""}
         <div class="action-row" style="margin-top:8px">
           <button type="button" class="btn btn-secondary btn-xs" data-add-command>${esc(t("inspCard.addCmd"))}</button>
           <button type="submit" class="btn btn-primary btn-xs">${esc(t(`inspCard.${key}Save`))}</button>
@@ -381,6 +467,11 @@ function renderProjectVerificationForm(slot, projectId, previousForm, { landing 
   const form = slot.firstElementChild;
   const commandList = form.querySelector("[data-verify-cmd-list]");
   const error = form.querySelector(".default-verify-error");
+  const nodeSelect = landing ? form.querySelector('[name="closing_check_node_id"]') : null;
+  if (nodeSelect) {
+    nodeSelect.value = savedNodeId;
+    nodeSelect.addEventListener("change", () => { form.dataset.dirty = "true"; });
+  }
   updateProjectVerificationFormAvailability(form);
   bindVerificationCommandList(form, rowOptions);
   form.addEventListener("submit", async (event) => {
@@ -392,14 +483,33 @@ function renderProjectVerificationForm(slot, projectId, previousForm, { landing 
       error.textContent = validationErr;
       return;
     }
+    const nextNodeId = nodeSelect ? String(nodeSelect.value || "").trim() : savedNodeId;
+    const nodeChanged = landing && nextNodeId !== savedNodeId;
+    const sameCommand = (a, b) =>
+      a?.name === b?.name &&
+      a?.cmd === b?.cmd &&
+      Boolean(a?.required ?? true) === Boolean(b?.required ?? true) &&
+      Boolean(a?.shell) === Boolean(b?.shell) &&
+      (a?.cwd_relative || ".") === (b?.cwd_relative || ".") &&
+      (a?.timeout_sec ?? null) === (b?.timeout_sec ?? null);
+    const commandsChanged =
+      !landing || builtCommands.length !== commands.length || builtCommands.some((c, i) => !sameCommand(c, commands[i]));
     form.dataset.dirty = form.dataset.saving = "true";
     error.textContent = "";
     updateProjectVerificationFormAvailability(form);
     try {
-      await apiFetch(`/api/live/projects/${encodeURIComponent(projectId)}/${endpoint}`, {
-        method: "PUT",
-        body: JSON.stringify({ commands: builtCommands }),
-      });
+      if (commandsChanged || !nodeChanged) {
+        await apiFetch(`/api/live/projects/${encodeURIComponent(projectId)}/${endpoint}`, {
+          method: "PUT",
+          body: JSON.stringify({ commands: builtCommands }),
+        });
+      }
+      if (nodeChanged) {
+        await apiFetch(`/api/live/projects/${encodeURIComponent(projectId)}/closing-check-node`, {
+          method: "PUT",
+          body: JSON.stringify({ node_id: nextNodeId }),
+        });
+      }
       showToast(t(`inspCard.${key}Saved`), "success");
       await refreshLiveSnapshot({ silent: true });
       delete form.dataset.dirty;
@@ -755,9 +865,10 @@ function renderProjectInspector(titleEl, bodyEl, entity, placed, canvas) {
   const redrawDeliver = (plan) => {
     const box = ownsSlot("project-deliver");
     if (!box) return;
-    setSlot(box, deliverButtonHtml(plan, { attrs: 'id="btn-deliver"', size: "btn-sm", tipId: "project-deliver-tip", readOnly: !canIntegrationOps, ahead: currentSync()?.ahead ?? null }));
+    const ahead = currentSync()?.ahead ?? null;
+    setSlot(box, deliverButtonHtml(plan, { attrs: 'id="btn-deliver"', size: "btn-sm", tipId: "project-deliver-tip", readOnly: !canIntegrationOps, ahead }));
     document.getElementById("project-land-verify-hint")?.classList.toggle("hidden", plan?.reason_code !== "no_verification");
-    bind("btn-deliver", onDeliver);
+    if (plan && !deliverIsPrLink(plan, ahead)) bind("btn-deliver", onDeliver);
   };
   const redrawSync = (plan) => {
     const box = ownsSlot("project-sync");
@@ -883,7 +994,7 @@ function renderProjectInspector(titleEl, bodyEl, entity, placed, canvas) {
     syncPlanRedraw = { projectId: entity.project_id, redraw: redrawSync };
     document.getElementById("project-deliver").dataset.projectId = entity.project_id;
     document.getElementById("project-sync").dataset.projectId = entity.project_id;
-    if (deliverPlan) bind("btn-deliver", onDeliver);
+    if (deliverPlan && !deliverIsPrLink(deliverPlan, syncPlan?.ahead ?? null)) bind("btn-deliver", onDeliver);
     if (syncPlan) {
       bind("btn-sync", onSync);
       redrawConflict(syncPlan);

@@ -215,6 +215,90 @@ return { box, hintHidden, posts: posts(), confirms: __confirms, toasts: __toasts
                 }[name]
                 self.assertIn(want, res["box"])
 
+    def test_up_to_date_pr_renders_link_without_post_and_ahead_zero_stays_disabled(self) -> None:
+        pr_url = "https://github.com/o/calc/pull/7"
+        up_to_date = {
+            **PLANS["pull_request"],
+            "details": {
+                **PLANS["pull_request"]["details"],
+                "pull_request": {"status": "OPENED", "pr_number": 7, "pr_url": pr_url, "up_to_date": True},
+            },
+        }
+        for lang, label, tip in (
+            ("zh", "在 GitHub 上看 PR #7", "PR #7 已是这个批次的最新结果"),
+            ("en", "View PR #7 on GitHub", "Pull request #7 is already up to date with this run's result"),
+        ):
+            with self.subTest(lang=lang):
+                res = run("""
+globalThis.__apiHandler = async (url) => (url.includes("/delivery") ? __plans.p : {});
+appState.selection = { type: "card", id: "dir-p1" };
+renderInspector();
+await settle();
+const box = document.getElementById("project-deliver").innerHTML;
+await document.getElementById("btn-deliver").click();
+return { box, posts: posts(), confirms: __confirms, toasts: __toasts };
+""", {"p": up_to_date}, lang)
+                self.assertIn(f'<a class="btn btn-primary btn-sm sync-btn" href="{pr_url}" target="_blank" rel="noopener noreferrer" id="btn-deliver" aria-describedby="project-deliver-tip">{label}</a>', res["box"])
+                self.assertIn(f'<span class="deliver-tip" role="tooltip" id="project-deliver-tip">{tip}</span>', res["box"])
+                self.assertEqual(res["posts"], [])
+                self.assertEqual(res["confirms"], [])
+                self.assertEqual(res["toasts"], [])
+
+        no_url = {
+            **up_to_date,
+            "details": {**up_to_date["details"], "pull_request": {**up_to_date["details"]["pull_request"], "pr_url": None}},
+        }
+        res_no_url = run("""
+globalThis.__apiHandler = async (url) => (url.includes("/delivery") ? __plans.p : {});
+appState.selection = { type: "card", id: "dir-p1" };
+renderInspector();
+await settle();
+return { box: document.getElementById("project-deliver").innerHTML };
+""", {"p": no_url})
+        self.assertRegex(res_no_url["box"], r"<button[^>]*disabled><svg[^>]*>.*?</svg><span class=\"sync-label\">交付</span></button>")
+        self.assertIn("PR #7 已是这个批次的最新结果", res_no_url["box"])
+
+        res_zero = run("""
+globalThis.__apiHandler = async (url) => {
+  if (url.includes("/delivery")) return __plans.p;
+  if (url.endsWith("/sync")) return { kind: "upstream", available: false, reason_code: "up_to_date", ahead: 0, behind: 0, details: {} };
+  return {};
+};
+appState.selection = { type: "card", id: "dir-p1" };
+renderInspector();
+await settle();
+return { box: document.getElementById("project-deliver").innerHTML };
+""", {"p": up_to_date})
+        self.assertRegex(res_zero["box"], r"<button[^>]*disabled>")
+        self.assertNotIn("<a ", res_zero["box"])
+        self.assertIn("现在不能交付：集成分支没有目的地还没有的提交", res_zero["box"])
+
+    def test_stale_deliver_button_reports_up_to_date_without_confirm_or_post(self) -> None:
+        pr_url = "https://github.com/o/calc/pull/7"
+        up_to_date = {
+            **PLANS["pull_request"],
+            "details": {
+                **PLANS["pull_request"]["details"],
+                "pull_request": {"status": "OPENED", "pr_number": 7, "pr_url": pr_url, "up_to_date": True},
+            },
+        }
+        res = run("""
+let reads = 0;
+globalThis.__apiHandler = async (url) => {
+  if (url.includes("/delivery")) return (reads += 1) === 1 ? __plans.initial : __plans.fresh;
+  return {};
+};
+appState.selection = { type: "card", id: "dir-p1" };
+renderInspector();
+await settle();
+await document.getElementById("btn-deliver").click();
+return { posts: posts(), confirms: __confirms, toasts: __toasts };
+""", {"initial": PLANS["pull_request"], "fresh": up_to_date})
+        self.assertEqual(res["posts"], [])
+        self.assertEqual(res["confirms"], [])
+        self.assertEqual(res["toasts"][-1]["level"], "success")
+        self.assertIn("PR #7 已是这个批次的最新结果", res["toasts"][-1]["msg"])
+
 
 if __name__ == "__main__":
     unittest.main()

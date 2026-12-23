@@ -118,6 +118,7 @@ CREATE TABLE IF NOT EXISTS runs (
     finished_at TEXT,
     owner_brain_id TEXT,
     budget_started_at TEXT,
+    plan_turn TEXT,
     FOREIGN KEY(project_id) REFERENCES projects(project_id) ON DELETE CASCADE
 );
 
@@ -202,12 +203,14 @@ CREATE TABLE IF NOT EXISTS tasks (
     attempt_no INTEGER NOT NULL DEFAULT 1,
     max_retries INTEGER NOT NULL DEFAULT 3,
     environment_retries INTEGER NOT NULL DEFAULT 0,
+    conflict_retries INTEGER NOT NULL DEFAULT 0,
     not_before REAL,
     base_commit TEXT,
     current_lease_id TEXT,
     retry_context_json TEXT,
     restart_attempt INTEGER,
     dag_approval_required INTEGER NOT NULL DEFAULT 0,
+    plan_role TEXT NOT NULL DEFAULT 'none' CHECK (plan_role IN ('none', 'planned', 'added')),
     needs_operator INTEGER NOT NULL DEFAULT 0,
     escalation_reasons_json TEXT NOT NULL DEFAULT '[]',
     merge_commit TEXT,
@@ -577,6 +580,8 @@ class BrokerStorage:
                 columns = {row["name"] for row in conn.execute("PRAGMA table_info(tasks)")}
                 if "environment_retries" not in columns:
                     conn.execute("ALTER TABLE tasks ADD COLUMN environment_retries INTEGER NOT NULL DEFAULT 0")
+                if "conflict_retries" not in columns:
+                    conn.execute("ALTER TABLE tasks ADD COLUMN conflict_retries INTEGER NOT NULL DEFAULT 0")
                 if "not_before" not in columns:
                     conn.execute("ALTER TABLE tasks ADD COLUMN not_before REAL")
                 if "retry_context_json" not in columns:
@@ -589,6 +594,14 @@ class BrokerStorage:
                 # Keep the approval requirement if an unapproved task is cancelled or dropped.
                 if "dag_approval_required" not in columns:
                     conn.execute("ALTER TABLE tasks ADD COLUMN dag_approval_required INTEGER NOT NULL DEFAULT 0")
+                # F57: whether a task is in its run's original plan or was added later (`scheduling/plan_growth.py`).
+                if "plan_role" not in columns:
+                    conn.execute(
+                        "ALTER TABLE tasks ADD COLUMN plan_role TEXT NOT NULL DEFAULT 'none' "
+                        "CHECK (plan_role IN ('none', 'planned', 'added'))"
+                    )
+                    # What a run already had at the upgrade is its plan, whoever dispatched it.
+                    conn.execute("UPDATE tasks SET plan_role = 'planned'")
                 if "needs_operator" not in columns:
                     conn.execute("ALTER TABLE tasks ADD COLUMN needs_operator INTEGER NOT NULL DEFAULT 0")
                 if "escalation_reasons_json" not in columns:
@@ -641,6 +654,9 @@ class BrokerStorage:
                 # B58: a resume restarts the run's duration clock.
                 if "budget_started_at" not in run_columns:
                     conn.execute("ALTER TABLE runs ADD COLUMN budget_started_at TEXT")
+                # F57: the managed Brain turn that first dispatched tasks to the run (NULL: it was in no such turn).
+                if "plan_turn" not in run_columns:
+                    conn.execute("ALTER TABLE runs ADD COLUMN plan_turn TEXT")
                 if "attempt_budget_baseline" not in run_columns:
                     conn.execute("ALTER TABLE runs ADD COLUMN attempt_budget_baseline INTEGER NOT NULL DEFAULT 0")
                 if "autonomy" not in run_columns:

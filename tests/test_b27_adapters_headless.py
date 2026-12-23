@@ -1,6 +1,6 @@
 """B73 / B80: headless executor permissions.
 
-B73: AGY's per-run `--settings` replace the user's allow list, so they must allow the Worker's `ma-env` MCP tools.
+B187: what an AGY command may read outside the worktree.
 B80: a read-only run cannot write the summary file outside the worktree, so it returns the summary as its final
 message and the adapter saves it; Codex also gets its approval policy per run instead of from the user's config.
 """
@@ -9,6 +9,8 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
+import subprocess
 import sys
 from dataclasses import replace
 from pathlib import Path
@@ -17,7 +19,7 @@ from unittest.mock import patch
 import pytest
 
 from ma_worker.adapters import AgyCliOrSdkAdapter, CodexCliAdapter, ExecutionInvocation
-from ma_worker.adapters.agy_adapter import AGY_RUN_SETTINGS
+from ma_worker.adapters.agy_adapter import sandbox_read_dirs
 from ma_worker.adapters.base import (
     READ_ONLY_SUMMARY_NOTE,
     ExecutionHandle,
@@ -52,16 +54,40 @@ def _pairs(cmd: list[str], flag: str) -> list[str]:
     return [cmd[i + 1] for i, arg in enumerate(cmd[:-1]) if arg == flag]
 
 
-# --- B73 -------------------------------------------------------------------------------------------------------
+# --- B187 ------------------------------------------------------------------------------------------------------
 
 
-@pytest.mark.parametrize("sandbox", ["read-only", "workspace-write"])
-def test_agy_run_settings_allow_ma_env_mcp(invocation, sandbox):
-    allow = json.loads(AGY_RUN_SETTINGS)["permissions"]["allow"]
-    assert "command(*)" in allow
-    assert "mcp(ma-env/*)" in allow
-    cmd = AgyCliOrSdkAdapter("a1", agy_bin="agy").build_command(replace(invocation, sandbox_mode=sandbox), "hi")
-    assert _pairs(cmd, "--settings") == [AGY_RUN_SETTINGS]
+def test_agy_commands_can_read_git_data_and_the_python_environment_but_not_home(tmp_path, monkeypatch):
+    home = tmp_path / "home"
+    monkeypatch.setattr(Path, "home", lambda: home)
+    repo, worktree = tmp_path / "repos" / "p", tmp_path / "wt"
+    repo.mkdir(parents=True)
+    for args in (["init", "-q"], ["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--allow-empty", "-m", "i"],
+                 ["worktree", "add", "-q", str(worktree), "-b", "w"]):
+        subprocess.run(["git", *args], cwd=repo, check=True, capture_output=True)
+    windows = os.name == "nt"
+    python, venv = tmp_path / "python-3.12", tmp_path / "venv"
+    python_home, scripts = (python if windows else python / "bin"), venv / ("Scripts" if windows else "bin")
+    cache, tools = tmp_path / "cache", home / ".local" / "bin"
+    for path in (python / "bin", python / "lib", scripts, cache, tools, home / "bin"):
+        path.mkdir(parents=True)
+    (venv / "pyvenv.cfg").write_text(f"home = {python_home}\nversion_info = 3.12\n", encoding="utf-8")
+    path = os.pathsep.join(map(str, [scripts, tools, home, home / "gone", "relative/bin", tmp_path / "elsewhere"]))
+
+    dirs = sandbox_read_dirs(worktree, {"PATH": path, "BSWAT_PROJECT_CACHE": str(cache)})
+
+    expected = {(repo / ".git").resolve(), cache, venv, python_home, tools} | (set() if windows else {python / "lib"})
+    assert {p.resolve() for p in dirs} == {p.resolve() for p in expected}
+    # A plain checkout has its git data inside the workspace.
+    assert sandbox_read_dirs(repo, {}) == []
+    # An agent can rewrite the pointer: a directory that is no repository stays hidden.
+    private = tmp_path / "private"
+    private.mkdir()
+    (worktree / "fake").mkdir()
+    (worktree / "fake" / "commondir").write_text(str(private), encoding="utf-8")
+    (worktree / ".git").unlink()  # hidden on Windows, where a hidden file cannot be opened for writing
+    (worktree / ".git").write_text(f"gitdir: {worktree / 'fake'}", encoding="utf-8")
+    assert sandbox_read_dirs(worktree, {}) == []
 
 
 # --- B80: command lines ---------------------------------------------------------------------------------------

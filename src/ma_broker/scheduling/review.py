@@ -738,8 +738,14 @@ class ReviewMixin:
             spec["target_agent"] = target_agent
             spec.pop("reasoning_effort", None)  # F72: rework runs with the card's own effort
             restart_attempt = None
+            conflict_credit = 0
             if conflict:
-                retry = self._merge_conflict_retry_context_in_tx(conn, task, feedback=review_feedback, fresh=fresh)
+                result = self._merge_conflict_payload_in_tx(conn, task_id)
+                if not fresh and result.get("kind") != "post_merge_verification" and task["conflict_retries"] < 2:
+                    conflict_credit = 1
+                retry = self._merge_conflict_retry_context_in_tx(
+                    conn, task, feedback=review_feedback, fresh=fresh, result=result,
+                )
                 self._apply_retry_context(spec, retry, (retry.get("previous_attempt") or {}).get("node_id", ""))
                 if "merge_base_update" in retry:
                     retry_context = self.storage.dumps(retry)
@@ -770,7 +776,7 @@ class ReviewMixin:
 
             events: list[dict[str, Any]] = []
             now = utc_now_iso()
-            if _budgeted_attempt_no(conn, task_id, attempt_no) >= int(task["max_retries"]):
+            if _budgeted_attempt_no(conn, task_id, attempt_no) >= int(task["max_retries"]) + conflict_credit:
                 new_status = "FAILED_EXHAUSTED"
                 next_attempt = attempt_no
             else:
@@ -784,12 +790,14 @@ class ReviewMixin:
                 UPDATE tasks
                 SET status = ?, attempt_no = ?, target_agent = ?, dispatcher = ?, spec_json = ?, updated_at = ?,
                     base_commit = CASE WHEN ? THEN NULL ELSE base_commit END, retry_context_json = ?,
-                    restart_attempt = COALESCE(?, restart_attempt)
+                    restart_attempt = COALESCE(?, restart_attempt),
+                    conflict_retries = conflict_retries + ?, max_retries = max_retries + ?
                 WHERE task_id = ? AND status = ? AND attempt_no = ?
                 """,
                 (
                     new_status, next_attempt, spec["target_agent"], brain_id or "operator", self.storage.dumps(spec), now,
                     conflict, retry_context, restart_attempt if new_status == "QUEUED" else None,
+                    conflict_credit, conflict_credit,
                     task_id, task["status"], attempt_no,
                 ),
             )

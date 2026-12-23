@@ -36,6 +36,44 @@ async def test_scope_overlap_policy_and_cross_review_settings(tmp_path):
     assert config["scope_overlap_policy"] == "reject" and "cross_review" not in config
 
 
+async def test_default_task_timeout_and_protected_paths_routes(tmp_path):
+    app = create_unified_app(BrokerConfig(data_dir=tmp_path / "broker"), auto_seed_project=False)
+    sched = app.state.scheduler
+    sched.register_project(sample_project_cfg("demo"))
+    before = dict(sched.get_project("demo")["config"]["guardrails"])
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://localhost") as client:
+        base = "/api/live/projects/demo"
+        saved_timeout = await client.put(f"{base}/default-task-timeout", json={"seconds": 1800})
+        assert saved_timeout.status_code == 200
+        assert saved_timeout.json() == {"project_id": "demo", "default_task_timeout_sec": 1800}
+
+        for bad in ({"seconds": 59}, {"seconds": 7201}, {"seconds": True}, {"seconds": 120.5}, {"seconds": "120"}, {}):
+            res = await client.put(f"{base}/default-task-timeout", json=bad)
+            assert res.status_code == 400, (bad, res.status_code, res.text)
+        assert sched.get_project("demo")["config"]["guardrails"]["default_task_timeout_sec"] == 1800
+
+        saved_paths = await client.put(
+            f"{base}/protected-paths", json={"paths": ["  docs/** ", "", "   ", "README.md"]},
+        )
+        assert saved_paths.status_code == 200
+        assert saved_paths.json() == {"project_id": "demo", "protected_paths": ["docs/**", "README.md"]}
+
+        for bad in ({"paths": "docs/**"}, {"paths": [123]}, {"paths": ["docs/**", None]}, {}):
+            res = await client.put(f"{base}/protected-paths", json=bad)
+            assert res.status_code == 400, (bad, res.status_code, res.text)
+        assert sched.get_project("demo")["config"]["guardrails"]["protected_paths"] == ["docs/**", "README.md"]
+
+        cleared = await client.put(f"{base}/protected-paths", json={"paths": []})
+        assert cleared.status_code == 200
+        assert cleared.json() == {"project_id": "demo", "protected_paths": []}
+
+    after = sched.get_project("demo")["config"]["guardrails"]
+    assert after["default_task_timeout_sec"] == 1800
+    assert after["protected_paths"] == []
+    assert after["max_retries_per_task"] == before["max_retries_per_task"]
+    assert after["max_run_duration_sec"] == before["max_run_duration_sec"]
+
+
 async def test_merge_checks_view_carries_the_coordination_settings(tmp_path):
     app = create_unified_app(BrokerConfig(data_dir=tmp_path / "broker"), auto_seed_project=False)
     sched = app.state.scheduler

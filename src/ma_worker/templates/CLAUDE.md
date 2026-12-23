@@ -25,8 +25,9 @@ questions during the run, so decide what you can and report what you cannot.
 3. Cover each behaviour you changed with one test that would fail if your change were reverted. Prefer adding a
    case to an existing test file over creating a new one, and do not stack several tests on the same behaviour.
    Test an error or edge case only where your change handles one.
-4. Check yourself: run the verification commands listed below, or the test files they cover. Run targeted tests,
-   not the whole suite, unless the task asks for it. Read the output; do not assume it passed.
+4. Check yourself: run only the tests relevant to your changes and cheap checks (such as `git diff --check`), and
+   read the output; do not assume it passed. Leave any full-suite verification command for the Harness to run after
+   you exit, unless the task explicitly asks you to run it.
 5. Review your own diff (`git diff`) for stray edits, debug output, and anything outside the scope.
 
 For a large task, commit working checkpoints locally as you go (`git add -A && git commit -m "..."` in the worktree,

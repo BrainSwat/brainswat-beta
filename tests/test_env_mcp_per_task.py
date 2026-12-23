@@ -221,7 +221,9 @@ def test_daemon_passes_env_mcp_only_to_agents_with_an_env(tmp_path: Path, home: 
     )
     # The lock context names this task's lease and holds a token for it, never the Worker's own credentials.
     context = json.loads(lock_context.read_text(encoding="utf-8"))
-    assert context == {"task_id": "t1", "lease_id": "l1", "token": env_lock_token(daemon._hmac_secret, "t1", "l1")}
+    assert context == {
+        "task_id": "t1", "lease_id": "l1", "token": env_lock_token(daemon._hmac_secret, "t1", "l1"), "attempt_no": 1,
+    }
     assert with_env._launch_env(got)["MA_ENV_LOCK_CONTEXT"] == str(lock_context)
     assert with_env._launch_env(got)["MA_ENV_WORKTREE"] == str((tmp_path / "repo").resolve())
     assert _run_executor(daemon, without, tmp_path).env_mcp is None

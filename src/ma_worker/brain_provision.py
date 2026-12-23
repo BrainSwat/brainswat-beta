@@ -19,6 +19,7 @@ import shutil
 import subprocess
 import sys
 import threading
+import tomllib
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable
@@ -28,6 +29,8 @@ from ma_core.secret_files import open_secret_file, protect_secret_acl
 from ma_worker.win_job import NO_WINDOW
 
 SERVER_NAME = "ma-broker"
+# Longer than the longest `await_events` wait.
+CODEX_TOOL_TIMEOUT_SEC = 330
 NO_PROXY = "127.0.0.1,localhost,100.64.0.0/10"
 VALID_SCOPES = ("user", "project")
 SUPPORTED_CLIS = ("claude", "codex", "agy", "cursor")
@@ -330,16 +333,20 @@ def _toml_string(value: str) -> str:
     return json.dumps(value)
 
 
+def _strip_codex_server(text: str) -> str:
+    pattern = rf"(?m)^\[mcp_servers\.{re.escape(SERVER_NAME)}(?:\.[^\]]+)?\][^\r\n]*\r?\n?(?:(?!\[)[^\r\n]*\r?\n?)*"
+    return re.sub(pattern, "", text)
+
+
 def upsert_codex_server(cfg_path: Path, launch: ServerLaunch) -> Path:
     """Write the server into a Codex config.toml (user: ~/.codex, project: <dir>/.codex), replacing an older entry."""
     existing = cfg_path.read_text(encoding="utf-8") if cfg_path.is_file() else ""
-    pattern = rf"(?m)^\[mcp_servers\.{re.escape(SERVER_NAME)}(?:\.[^\]]+)?\][^\r\n]*\r?\n(?:(?!\[)[^\r\n]*\r?\n?)*"
-    cleaned = re.sub(pattern, "", existing).rstrip()
+    cleaned = _strip_codex_server(existing).rstrip()
     lines = [
         f"[mcp_servers.{SERVER_NAME}]",
         f"command = {_toml_string(launch.command)}",
         f"args = {json.dumps(launch.args)}",
-        "tool_timeout_sec = 330",
+        f"tool_timeout_sec = {CODEX_TOOL_TIMEOUT_SEC}",
         "",
         f"[mcp_servers.{SERVER_NAME}.env]",
         *(f"{k} = {_toml_string(v)}" for k, v in sorted(launch.env.items())),
@@ -500,3 +507,166 @@ def prepare_managed_claude_config(workdir: Path, *, local_root: Path, brain_id: 
         config["mcpServers"][SERVER_NAME] = entry
         path.write_text(json.dumps(config, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     return path
+
+
+def managed_codex_overrides(*, local_root: Path, brain_id: str, broker_url: str) -> list[str]:
+    """This Brain's server as `-c key=value` options (TOML values) for one `codex exec`; empty for a Brain set up by
+    hand, which has no token file here and brings its own Codex configuration."""
+    token_file = local_root / "brain_tokens" / brain_id
+    if not token_file.is_file():
+        return []
+    launch = build_launch(broker_url=broker_url, token_file=token_file.resolve())
+
+    def toml(value: Any) -> str:
+        return json.dumps(value, ensure_ascii=False).replace("\x7f", r"\u007f")
+
+    env = "{" + ", ".join(f"{toml(k)} = {toml(v)}" for k, v in sorted(launch.env.items())) + "}"
+    values = {
+        "command": toml(launch.command), "args": toml(launch.args), "env": env,
+        "tool_timeout_sec": str(CODEX_TOOL_TIMEOUT_SEC),
+    }
+    return [part for key, value in values.items() for part in ("-c", f"mcp_servers.{SERVER_NAME}.{key}={value}")]
+
+
+# --- B178: a revoked Brain takes its registrations with it ------------------------------------------------------------
+
+
+def _names_token(entry: Any, token_file: Path) -> bool:
+    """Whether a CLI's `ma-broker` entry starts the server with this Brain's token. The entry is shared by name, so
+    another Brain may have replaced it since; that one is left alone."""
+    args = entry.get("args") if isinstance(entry, dict) else None
+    refs = [arg[5:] for arg in args if isinstance(arg, str) and arg.startswith("file:")] if isinstance(args, list) else []
+    return any(os.path.normcase(os.path.normpath(ref)) == os.path.normcase(os.path.normpath(token_file)) for ref in refs)
+
+
+def _json_servers(path: Path) -> tuple[dict[str, Any], dict[str, Any]]:
+    document = json.loads(path.read_text(encoding="utf-8")) if path.is_file() else {}
+    servers = document.get("mcpServers") if isinstance(document, dict) else None
+    return (document if isinstance(document, dict) else {}), (servers if isinstance(servers, dict) else {})
+
+
+def _drop_from_json(path: Path, token_file: Path) -> bool:
+    document, servers = _json_servers(path)
+    if not _names_token(servers.get(SERVER_NAME), token_file):
+        return False
+    del servers[SERVER_NAME]
+    if document == {"mcpServers": {}}:
+        path.unlink()  # it held nothing else
+    else:
+        path.write_text(json.dumps(document, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    return True
+
+
+def _drop_from_codex(path: Path, token_file: Path) -> bool:
+    if not path.is_file():
+        return False
+    text = path.read_text(encoding="utf-8")
+    config = tomllib.loads(text)
+    servers = config.get("mcp_servers") or {}
+    if not _names_token(servers.get(SERVER_NAME), token_file):
+        return False
+    del servers[SERVER_NAME]
+    if not servers:
+        config.pop("mcp_servers")
+    kept = _strip_codex_server(text).strip()
+    if tomllib.loads(kept) != config:
+        raise ValueError(f"{path} is laid out in a way that cannot be edited safely")
+    if kept:
+        path.write_text(kept + "\n", encoding="utf-8")
+    else:
+        path.unlink()
+    return True
+
+
+def _drop_with_cli(cli: str, extra: list[str], config: Path, token_file: Path, *, runner: Runner) -> bool:
+    """For a file the CLI itself keeps writing to: read it to see whose entry it is, let the CLI remove it."""
+    if not _names_token(_json_servers(config)[1].get(SERVER_NAME), token_file):
+        return False
+    exe = shutil.which(cli)
+    if not exe:
+        raise ValueError(f"'{cli}' is not on PATH")
+    res = _run([exe, "mcp", "remove", *extra, SERVER_NAME], runner=runner)
+    if res.returncode != 0:
+        raise ValueError((res.stderr or res.stdout).strip() or f"{cli} mcp remove exited with code {res.returncode}")
+    return True
+
+
+def _drop_gateway_credential(workdir: Path, token_file: Path) -> bool:
+    """Undo `install_gateway_credential` in this directory's repository, if its helper reads this Brain's token."""
+    def git(*args: str) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            ["git", "-C", str(workdir), "config", "--local", *args], capture_output=True, text=True, encoding="utf-8",
+            errors="replace", check=False, timeout=30,
+        )
+
+    keys = {
+        line.split(" ", 1)[0]
+        for line in git("--get-regexp", rf"^credential\..*{GATEWAY_USER}@.*\.helper$").stdout.splitlines()
+        if token_file.as_posix() in line
+    }
+    for key in keys:
+        if git("--unset-all", key).returncode != 0:
+            raise ValueError(f"git could not remove {key} in {workdir}")
+    return bool(keys)
+
+
+def remove_brain_registration(
+    *, brain_id: str, registrations: list[dict[str, Any]], local_root: Path,
+    runner: Runner = subprocess.run, home: Path | None = None,
+) -> ProvisionResult:
+    """Undo what activating this Brain wrote on this machine: its `ma-broker` entry in the CLI's configuration, the
+    Git credential in its working directory, and its token file. `registrations`: what each activation asked for
+    (`cli_type`, `scope`, `project_dir`). Nothing that does not point at this Brain's token is touched."""
+    result = ProvisionResult()
+    if not BRAIN_ID_PATTERN.match(brain_id):
+        result.check("brain_id", False, f"Invalid brain id: {brain_id!r}")
+        return result
+    token_file = (local_root / "brain_tokens" / brain_id).resolve()
+    base = home or Path.home()
+    claude_home = Path(os.environ["CLAUDE_CONFIG_DIR"]) if os.environ.get("CLAUDE_CONFIG_DIR") and home is None else base
+    places: dict[tuple[str, str], tuple[str, Callable[[], bool]]] = {}
+    for item in registrations:
+        cli = str(item.get("cli_type") or "").lower()
+        directory = Path(str(item["project_dir"])).expanduser() if item.get("project_dir") else None
+        if directory is not None and not (directory.is_absolute() and directory.is_dir()):
+            directory = None
+        in_project = item.get("scope") == "project"
+        for name in (cli,) if cli in SUPPORTED_CLIS else SUPPORTED_CLIS:
+            # Bound per iteration: the calls run after the loop.
+            if name == "agy":
+                path = base / ".gemini" / "config" / "mcp_config.json"
+                action = lambda path=path: _drop_with_cli("agy", [], path, token_file, runner=runner)
+            elif in_project and directory is None:
+                continue  # the directory is gone, and the entry with it
+            elif name == "codex":
+                path = (directory if in_project else base) / ".codex" / "config.toml"
+                action = lambda path=path: _drop_from_codex(path, token_file)
+            elif name == "cursor":
+                path = (directory if in_project else base) / ".cursor" / "mcp.json"
+                action = lambda path=path: _drop_from_json(path, token_file)
+            elif in_project:
+                path = directory / ".mcp.json"
+                action = lambda path=path: _drop_from_json(path, token_file)
+            else:
+                path = claude_home / ".claude.json"
+                action = lambda path=path: _drop_with_cli("claude", ["--scope", "user"], path, token_file, runner=runner)
+            places[name, str(path)] = (f"{SERVER_NAME} entry in {path}", action)
+        if directory is not None:
+            places["git", str(directory)] = (
+                f"Git credential in {directory}",
+                lambda directory=directory: _drop_gateway_credential(directory, token_file),
+            )
+    for (name, _), (what, action) in places.items():
+        try:
+            removed = action()
+        except (OSError, ValueError, subprocess.SubprocessError) as exc:
+            result.check(f"{name}_removed", False, f"Could not remove the {what}: {exc}")
+        else:
+            result.check(f"{name}_removed", True, f"Removed the {what}" if removed else f"No {what} of this Brain")
+    try:
+        token_file.unlink(missing_ok=True)
+    except OSError as exc:
+        result.check("token_removed", False, f"Could not delete {token_file}: {exc}")
+    else:
+        result.check("token_removed", True, f"The token file {token_file} is gone")
+    return result

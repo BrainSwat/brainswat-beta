@@ -22,6 +22,36 @@ BRANCH_CLEANED_NOTE = (
     "The previous attempt's branch was cleaned up after the task ended, so this attempt starts again from the base "
     "commit."
 )
+CLEAN_START_NOTE = (
+    "This attempt starts from a clean worktree at the task's starting commit: the files your previous attempt left are "
+    "gone. The task must also leave no changes in the worktree when it ends."
+)
+TIMED_OUT_NOTE = "The previous attempt ran out of time."
+# B57: the Worker pushed the timed-out attempt's files; the next attempt checks out that branch.
+TIMED_OUT_PUSHED_NOTE = (
+    "The previous attempt ran out of time. Its unfinished changes are already in your worktree "
+    "(committed on the branch you start from): continue from them instead of redoing the work."
+)
+TIMED_OUT_LOCAL_NOTE = (
+    "The previous attempt ran out of time and its changes could not be pushed. Check git status: "
+    "if its changes are in your worktree, continue from them instead of redoing the work."
+)
+MERGE_PREVIOUS_NOTE = (
+    "Continue the previous attempt on the current integration head. Resolve any conflicts "
+    "while preserving both the task's intent and the integration changes."
+)
+MERGE_EXPLORED_NOTE = (
+    "Redo the task on the current integration head, with the exploration it continues merged in. "
+    "Resolve any conflicts while preserving both the exploration's changes and the integration changes."
+)
+REDO_ON_INTEGRATION_NOTE = "Redo the task on the current integration head."
+# Sentences that promise an earlier attempt's files, and what a task that must leave no changes is told instead.
+CLEAN_TASK_NOTES = {
+    TIMED_OUT_PUSHED_NOTE: TIMED_OUT_NOTE,
+    TIMED_OUT_LOCAL_NOTE: TIMED_OUT_NOTE,
+    MERGE_PREVIOUS_NOTE: REDO_ON_INTEGRATION_NOTE,
+    MERGE_EXPLORED_NOTE: REDO_ON_INTEGRATION_NOTE,
+}
 TOPOLOGY_HEADING = "\n\n## Canvas Topology & Agent Prompt\n"
 AMENDMENT_HEADING = "\n\n## Amendment ("
 # The project schema's default for guardrails.max_run_duration_sec, used when a project leaves it out.
@@ -53,6 +83,33 @@ def _parse_utc_ts(value: str | None) -> float | None:
         return None
     return parsed.timestamp() if parsed.tzinfo else None
 
+
+def must_stay_clean(spec: dict[str, Any]) -> bool:
+    """B182: whether the task must end without changes, so that no retry may start with an earlier attempt's files.
+
+    The same rule as the Worker's hygiene check (`must_stay_clean` in `ma_worker.workspace_git`).
+    """
+    return bool((spec.get("verification") or {}).get("require_clean_git_diff", spec.get("sandbox_mode") == "read-only"))
+
+
+# B174: executor types whose CLI ties a session to the directory it started in. AGY starts every command of a resumed
+# session there, and its sandbox lets commands write only there, whatever the prompt says; the next attempt has
+# another worktree and the old one is deleted.
+_DIRECTORY_BOUND_SESSIONS = frozenset({"agy"})
+
+
+def _followup_text(spec: dict[str, Any], message: str) -> str:
+    """The feedback for the next attempt, true to what its worktree will hold (B182)."""
+    if not must_stay_clean(spec):
+        return message
+    for note, clean_note in CLEAN_TASK_NOTES.items():
+        message = message.replace(note, clean_note)
+    # A continued session remembers files that are gone. First, so that a long message cannot cut the note off.
+    if spec["context_pack"].get("resume_session_id") and CLEAN_START_NOTE not in message:
+        message = f"{CLEAN_START_NOTE}\n\n{message}".strip()
+    return message
+
+
 def retry_start(
     spec: dict[str, Any], retry: dict[str, Any] | None, base_commit: str | None, *, on_integration: bool = False,
 ) -> dict[str, Any]:
@@ -62,13 +119,15 @@ def retry_start(
     `new`. `code`: `branch` (the earlier attempt's pushed branch, with its head and how many files it changed),
     `worktree` (unpushed work left on that machine), `merge` (the earlier branch merged onto the new base),
     `base` (a clean worktree at the task's base commit) or `integration` (a clean worktree at the integration head
-    of the moment it is claimed: a redo after a merge conflict, `on_integration`).
+    of the moment it is claimed: a redo after a merge conflict, `on_integration`). A task that must leave no changes
+    keeps at most the session (B182).
     """
     retry = retry or {}
     ctx = spec.get("context_pack") or {}
     session = "continue" if ctx.get("resume_session_id") else "new"
+    clean = must_stay_clean(spec)
     merge = retry.get("merge_base_update")
-    if merge:
+    if merge and not clean:
         return {"session": session, "code": "merge", "branch": merge.get("from_branch")}
     branch = ctx.get("resume_from_branch")
     if branch:
@@ -79,7 +138,7 @@ def retry_start(
             if isinstance(retry.get("previous_files"), int):
                 start["files"] = retry["previous_files"]
         return start
-    if retry.get("reuse_worktree"):
+    if retry.get("reuse_worktree") and not clean:
         return {"session": session, "code": "worktree"}
     if on_integration:
         return {"session": session, "code": "integration"}
@@ -201,9 +260,7 @@ class RecoveryMixin:
                 context.update(merge_base_update=pending_merge, reuse_worktree=False)
         return context
 
-    def _merge_conflict_retry_context_in_tx(
-        self, conn: Connection, task: Row, *, feedback: str, fresh: bool,
-    ) -> dict[str, Any]:
+    def _merge_conflict_payload_in_tx(self, conn: Connection, task_id: str) -> dict[str, Any]:
         # Both direct acceptance and merge checks emit the conflict paths in this event.
         event = conn.execute(
             """
@@ -211,9 +268,15 @@ class RecoveryMixin:
             WHERE task_id = ? AND event_type = 'task.merge_conflict'
             ORDER BY seq DESC LIMIT 1
             """,
-            (task["task_id"],),
+            (task_id,),
         ).fetchone()
-        result = self.storage.loads(event["event_json"])["payload"] if event else {}
+        return self.storage.loads(event["event_json"])["payload"] if event else {}
+
+    def _merge_conflict_retry_context_in_tx(
+        self, conn: Connection, task: Row, *, feedback: str, fresh: bool, result: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        if result is None:
+            result = self._merge_conflict_payload_in_tx(conn, task["task_id"])
         paths = result.get("conflict_files", [])
         details = ["Files reported by the previous merge:", *[f"- {path!r}" for path in paths[:20]]] if paths else []
         if result.get("failed_checks"):
@@ -223,24 +286,19 @@ class RecoveryMixin:
             conn, task, feedback=feedback, merge_conflict=True,
         )
         if "merge_base_update" in context:
-            instruction = (
-                "Continue the previous attempt on the current integration head. Resolve any conflicts "
-                "while preserving both the task's intent and the integration changes."
-            )
             context["feedback"] = "\n\n".join(filter(None, (
-                instruction, "\n".join(details), feedback or context["feedback"],
+                MERGE_PREVIOUS_NOTE, "\n".join(details), feedback or context["feedback"],
             )))[:RETRY_FEEDBACK_LIMIT]
             return context
         explored = self._exploration_merge_in_tx(conn, task)
         if explored:
             # F69: a redo on the integration head would lose the exploration this task continues; merge it in first.
             return {"merge_base_update": explored, "reuse_worktree": False, "feedback": "\n\n".join(filter(None, (
-                "Redo the task on the current integration head, with the exploration it continues merged in. "
-                "Resolve any conflicts while preserving both the exploration's changes and the integration changes.",
+                MERGE_EXPLORED_NOTE,
                 "\n".join(details), feedback,
             )))[:RETRY_FEEDBACK_LIMIT]}
         return {"feedback": "\n\n".join(filter(None, (
-            "\n".join(details), feedback or "Redo the task on the current integration head.",
+            "\n".join(details), feedback or REDO_ON_INTEGRATION_NOTE,
         )))[:RETRY_FEEDBACK_LIMIT]}
 
     def _exploration_merge_in_tx(self, conn: Connection, task: Row) -> dict[str, str] | None:
@@ -267,17 +325,11 @@ class RecoveryMixin:
         digest = _report_digest(report, [])
         text = [f"Previous attempt status: {status}"]
         if status == "TIMED_OUT":
-            # B57: the Worker pushed the timed-out attempt's files; the next attempt checks out that branch.
-            if (report.get("git") or {}).get("pushed"):
-                text.append(
-                    "The previous attempt ran out of time. Its unfinished changes are already in your worktree "
-                    "(committed on the branch you start from): continue from them instead of redoing the work."
-                )
+            if must_stay_clean(spec):
+                text.append(TIMED_OUT_NOTE)
             else:
-                text.append(
-                    "The previous attempt ran out of time and its changes could not be pushed. Check git status: "
-                    "if its changes are in your worktree, continue from them instead of redoing the work."
-                )
+                pushed = (report.get("git") or {}).get("pushed")
+                text.append(TIMED_OUT_PUSHED_NOTE if pushed else TIMED_OUT_LOCAL_NOTE)
         if digest["summary"]:
             text.append(digest["summary"])
         results = {result["name"]: result for result in report.get("verification_results", [])}
@@ -325,10 +377,16 @@ class RecoveryMixin:
     ) -> dict[str, Any]:
         if retry.get("preserve_resume_context"):
             # A review retry can already carry its continuation in the stored TaskSpec.
+            ctx = spec.setdefault("context_pack", {})
             if "feedback" in retry:
-                ctx = spec.setdefault("context_pack", {})
                 ctx["followup_prompt"] = retry["feedback"]
                 ctx["previous_attempt_feedback"] = retry["feedback"]
+            if must_stay_clean(spec):
+                # The revision may be what made it so: the stored continuation can still name a branch.
+                ctx.pop("resume_from_branch", None)
+                for key, limit in (("followup_prompt", 5800), ("previous_attempt_feedback", 3800)):
+                    if ctx.get(key):
+                        ctx[key] = _followup_text(spec, ctx[key])[:limit]
             return {"spec_amended": True} if retry.get("spec_amended") else {}
 
         previous = retry.get("previous_attempt", {})
@@ -336,7 +394,9 @@ class RecoveryMixin:
             previous.get("node_id") == node_id and previous.get("agent") == spec["target_agent"]
         )
         pushed_branch = retry.get("pushed_branch")
-        merge_base_update = retry.get("merge_base_update")
+        # B182: judged by the spec as it is now; the operator may have amended it since the last attempt.
+        clean = must_stay_clean(spec)
+        merge_base_update = None if clean else retry.get("merge_base_update")
         previous_base = retry.get("previous_base_commit")
         self._apply_resume_context(
             spec,
@@ -351,7 +411,8 @@ class RecoveryMixin:
         task_context = {
             "previous_attempt": previous or None,
             "reuse_worktree": (
-                same_location and spec["sandbox_mode"] == "workspace-write" and retry.get("reuse_worktree", False)
+                same_location and spec["sandbox_mode"] == "workspace-write" and not clean
+                and retry.get("reuse_worktree", False)
                 and bool(previous_base) and previous_base == spec.get("base_commit")
             ),
         }
@@ -860,8 +921,6 @@ class RecoveryMixin:
                     restart_attempt = resume_from_attempt  # a given-up attempt named on purpose is taken up again
                 if conflict and not update_conflict_base and not retry_context["previous_attempt"]["pushed"]:
                     raise StateConflictError(f"Task '{task_id}' attempt #{resume_from_attempt} has no pushed branch")
-                previous_node = (retry_context.get("previous_attempt") or {}).get("node_id", "")
-                self._apply_retry_context(spec, retry_context, previous_node)
 
                 # Tasks dispatched before U5 carry a topology copy in the summary; drop it, the claim attaches the
                 # current one. Amendments after it are kept.
@@ -880,6 +939,10 @@ class RecoveryMixin:
             self._check_recovery_verification_in_tx(conn, spec)
             if spec_patch is not None:
                 retry_context["spec_amended"] = True
+            if not in_place:
+                # After the amendment, which may decide what the next attempt starts from (B182).
+                previous_node = (retry_context.get("previous_attempt") or {}).get("node_id", "")
+                self._apply_retry_context(spec, retry_context, previous_node)
             if in_place:
                 if target_changed and brain_id is None:
                     # A Brain's delegate edge identifies its target. Operator reassignment has no such edge.
@@ -1021,7 +1084,9 @@ class RecoveryMixin:
             spec["objective"]["summary"] = summary + appendix
         if "verification" in patch:
             verification = patch["verification"]
-            spec["verification"] = dict(verification) if isinstance(verification, dict) else verification
+            if not isinstance(verification, dict):
+                raise ValueError("spec_patch.verification must be an object")
+            spec["verification"] = dict(verification)
 
     def _close_task_in_tx(
         self, conn: Connection, *, project_id: str, task_id: str, status: str, now: str,
@@ -1184,9 +1249,23 @@ class RecoveryMixin:
             "worktree_cleanups": cleanups,
         }
 
-    @staticmethod
+    def _session_to_continue(self, prev_report: dict[str, Any], target_agent: str) -> str:
+        """The CLI session a new attempt (in a new worktree) by `target_agent` can continue, or "" for a new one.
+
+        Fix rounds inside one attempt stay in its worktree and never ask here. Without a session the Worker sends the
+        whole task with the earlier summary and the feedback.
+        """
+        session_id = str(prev_report.get("session_id") or "")
+        if not session_id or prev_report.get("agent_id") != target_agent:
+            return ""
+        for node in self.storage.query_all("SELECT registration_json FROM worker_nodes"):
+            for executor in (self.storage.loads(node["registration_json"], {}) or {}).get("executors") or []:
+                if executor.get("agent_id") == target_agent and executor.get("executor_type") in _DIRECTORY_BOUND_SESSIONS:
+                    return ""
+        return session_id
+
     def _apply_resume_context(
-        spec: dict[str, Any], prev_report: dict[str, Any], *, target_agent: str, message: str,
+        self, spec: dict[str, Any], prev_report: dict[str, Any], *, target_agent: str, message: str,
     ) -> tuple[str, str | None]:
         """Point the next attempt at the previous one: same CLI session (same worker only) and its pushed branch.
 
@@ -1194,8 +1273,7 @@ class RecoveryMixin:
         the Broker's repository, so any worker can continue from it; a CLI session only exists on the worker that
         ran it. Returns (resumed session id or "", resumed branch or None).
         """
-        same_agent = bool(prev_report and prev_report.get("agent_id") == target_agent)
-        resume_sid = str(prev_report.get("session_id") or "") if same_agent else ""
+        resume_sid = self._session_to_continue(prev_report, target_agent)
         prev_summary = str(prev_report.get("summary") or "")
         prev_git = prev_report.get("git") or {}
         prev_branch = str(prev_git.get("branch") or "")
@@ -1203,8 +1281,6 @@ class RecoveryMixin:
 
         spec["target_agent"] = target_agent
         ctx = spec.setdefault("context_pack", {})
-        ctx["followup_prompt"] = message[:5800]
-        ctx["previous_attempt_feedback"] = message[:3800]
         if prev_summary:
             ctx["previous_summary"] = prev_summary[:3800]
         else:
@@ -1213,7 +1289,12 @@ class RecoveryMixin:
             ctx["resume_session_id"] = resume_sid[:128]
         else:
             ctx.pop("resume_session_id", None)
-        if prev_branch and prev_pushed and spec.get("sandbox_mode") == "workspace-write":
+        message = _followup_text(spec, message)
+        ctx["followup_prompt"] = message[:5800]
+        ctx["previous_attempt_feedback"] = message[:3800]
+        if (
+            prev_branch and prev_pushed and spec.get("sandbox_mode") == "workspace-write" and not must_stay_clean(spec)
+        ):
             ctx["resume_from_branch"] = prev_branch[:200]
         else:
             ctx.pop("resume_from_branch", None)
@@ -1257,8 +1338,7 @@ class RecoveryMixin:
         prev_report = self.storage.loads(latest_att["report_json"], {}) if latest_att else {}
         spec = self.storage.loads(task["spec_json"])
         target_agent = (next_target_agent or task["target_agent"]).strip()
-        same_agent = bool(prev_report and prev_report.get("agent_id") == target_agent)
-        resume_sid = str(prev_report.get("session_id") or "") if same_agent else ""
+        resume_sid = self._session_to_continue(prev_report, target_agent)
         prev_summary = str(prev_report.get("summary") or "")
 
         if task["status"] == "ACCEPTED":
@@ -1315,6 +1395,7 @@ class RecoveryMixin:
                 "status": "QUEUED" if child_id in dag["queued_task_ids"] else "AWAITING_APPROVAL",
                 "target_agent": target_agent,
                 "resumed_session_id": resume_sid,
+                **({"awaiting_approval": dag["awaiting_approval"]} if "awaiting_approval" in dag else {}),
             }
 
         # In-place session resume on existing unmerged task
@@ -1325,13 +1406,13 @@ class RecoveryMixin:
             # B107 ③: the branch (and so the session's work) is gone: start again from the base with the full task.
             prev_report = {**prev_report, "session_id": "", "git": {**(prev_report.get("git") or {}), "pushed": False}}
             msg = f"{BRANCH_CLEANED_NOTE}\n\n{msg}"
+        now = utc_now_iso()
+        if spec_patch is not None:
+            self._amend_task_spec(spec, spec_patch, now)
         resume_sid, resumed_branch = self._apply_resume_context(
             spec, prev_report, target_agent=target_agent, message=msg,
         )
 
-        now = utc_now_iso()
-        if spec_patch is not None:
-            self._amend_task_spec(spec, spec_patch, now)
         events = []
         with self.storage.transaction() as conn:
             conn.execute("BEGIN IMMEDIATE")

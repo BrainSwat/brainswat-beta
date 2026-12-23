@@ -18,6 +18,15 @@ The rule, run by the Broker's watchdog:
 - A run with `full` autonomy moves the task (`task.quota_rerouted`), at most once per task. Otherwise the Brain is
   told once per task and executor (`task.quota_stuck`) and moves it with `retry_task`.
 
+B181: a task that did run and hit the limit waits in `not_before` for the reset its executor reported. The provider
+may give quota back earlier, so `release_quota_waits` ends that wait when a later reading shows quota left:
+
+- The reading is the one of the executor that failed, on the node where it failed (the same Agent ID elsewhere may be
+  another account), observed after the failure. Every window must report more than 0%, also after merging the readings
+  of executors with the same account label. Anything unclear leaves the wait as it is.
+- An attempt that began with such a release and hit the limit again shows that the readings and the provider disagree:
+  the wait that follows is served in full. So a wrong reading costs one extra attempt, not the environment retries.
+
 Executors keep the account their CLI is logged into: this chooses between executors, it never switches accounts.
 """
 
@@ -69,6 +78,12 @@ def remaining_quota_percent(windows: list[dict[str, Any]]) -> float | None:
 def _observed_ts(executor: dict[str, Any]) -> float | None:
     # `checked_at` is the time of the probe; windows read from a cache or an old session are older than that.
     return _utc_timestamp((executor.get("account") or {}).get("observed_at"))
+
+
+def _every_window_has_quota(account: dict[str, Any]) -> bool:
+    """Stricter than `not account_exhausted(...)`, which also holds without windows or with one model group left."""
+    windows = account.get("windows") or []
+    return bool(windows) and all((window.get("remaining_percent") or 0) > 0 for window in windows)
 
 
 def _different_account(candidate: dict[str, Any], target: dict[str, Any]) -> bool:
@@ -180,6 +195,117 @@ class QuotaRoutingMixin:
         if moved_ids:
             self._notify_workers_of_queued(moved_ids)
         return results
+
+    def release_quota_waits(self, *, now_ts: float | None = None) -> list[str]:
+        """B181: end the quota waits that a newer reading shows to be over. Returns the released task IDs."""
+        current = now_ts if now_ts is not None else time.time()
+        events: list[dict[str, Any]] = []
+        with self.storage.transaction() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            rows = conn.execute(
+                """
+                SELECT t.task_id, t.project_id, t.run_id, t.attempt_no, t.target_agent FROM tasks t
+                JOIN runs r ON r.run_id = t.run_id
+                JOIN projects p ON p.project_id = t.project_id
+                WHERE t.status = 'QUEUED' AND t.current_lease_id IS NULL AND t.not_before > ?
+                  AND r.status = 'ACTIVE' AND p.circuit_state = 'CLOSED' AND p.archived_at IS NULL
+                ORDER BY t.priority DESC, t.created_at ASC, t.rowid ASC
+                """,
+                (current,),
+            ).fetchall()
+            for row in rows:
+                failure = self._releasable_quota_failure_in_tx(conn, row["task_id"])
+                if failure is None:
+                    continue
+                lease = conn.execute(
+                    "SELECT node_id, agent_id FROM leases WHERE task_id = ? AND attempt_no = ? ORDER BY rowid DESC LIMIT 1",
+                    (row["task_id"], failure["attempt_no"]),
+                ).fetchone()
+                if lease is None or lease["agent_id"] != row["target_agent"]:  # reassigned while it waited
+                    continue
+                node_id, agent_id = lease["node_id"], lease["agent_id"]
+                observed_at = self._quota_seen_since_in_tx(
+                    conn, node_id, agent_id, _utc_timestamp(failure["occurred_at"]), current,
+                )
+                if observed_at is None:
+                    continue
+                conn.execute(
+                    "UPDATE tasks SET not_before = NULL, updated_at = ? WHERE task_id = ?",
+                    (utc_now_iso(), row["task_id"]),
+                )
+                reset_at = failure["payload"]["quota_reset_at"]
+                events.append(self._emit_event(
+                    conn=conn, event_type="task.quota_wait_released", severity="INFO",
+                    project_id=row["project_id"], run_id=row["run_id"], task_id=row["task_id"],
+                    attempt_no=int(row["attempt_no"]), actor_kind="broker", actor_id="broker",
+                    summary=f"Task '{row['task_id']}' no longer waits until {reset_at}: '{agent_id}' on '{node_id}' "
+                    f"has quota left (observed at {observed_at})",
+                    payload={
+                        "agent_id": agent_id, "node_id": node_id, "quota_reset_at": reset_at, "observed_at": observed_at,
+                    },
+                ))
+        for project_id in dict.fromkeys(evt["project_id"] for evt in events):
+            self._broadcast_events([evt for evt in events if evt["project_id"] == project_id], project_id)
+        released = [evt["task_id"] for evt in events]
+        self._notify_workers_of_queued(released)
+        return released
+
+    def _releasable_quota_failure_in_tx(self, conn: Connection, task_id: str) -> dict[str, Any] | None:
+        """The `task.environment_retry` event that began the task's current quota wait.
+
+        None for any other back-off, and for a wait that must be served in full: the attempt before it began with an
+        early release. An ordinary environment interruption in between does not make that attempt a new one.
+        """
+        failure: dict[str, Any] | None = None
+        newer = ""
+        for row in conn.execute(
+            """
+            SELECT event_type, event_json FROM events
+            WHERE task_id = ? AND event_type IN ('task.environment_retry', 'task.leased', 'task.quota_wait_released')
+            ORDER BY seq DESC
+            """,
+            (task_id,),
+        ):
+            kind = row["event_type"]
+            event = self.storage.loads(row["event_json"], {}) or {}
+            # The same test as in `_task_waiting_reasons_in_tx`: only a quota wait records a reset time.
+            quota_wait = (
+                kind == "task.environment_retry"
+                and _utc_timestamp((event.get("payload") or {}).get("quota_reset_at")) is not None
+            )
+            if failure is None:
+                if not quota_wait:
+                    return None
+                failure = event
+            elif kind == "task.quota_wait_released":
+                return None
+            elif quota_wait or kind == newer == "task.leased":
+                break  # the attempt followed a wait served in full, or one that ended in some other way
+            newer = kind
+        return failure
+
+    def _quota_seen_since_in_tx(
+        self, conn: Connection, node_id: str, agent_id: str, failed_ts: float, now_ts: float,
+    ) -> str | None:
+        """When this executor, able to claim now, was seen with quota in every window after `failed_ts`; else None."""
+        node = conn.execute(
+            "SELECT registration_json FROM worker_nodes WHERE node_id = ? AND status = 'ONLINE' AND last_seen_at >= ?",
+            (node_id, now_ts - _WORKER_STALE_AFTER_SEC),
+        ).fetchone()
+        if node is None or not self._claimable_executors_in_tx(conn, node_id, [agent_id], now_ts):
+            return None
+        for executor in (self.storage.loads(node["registration_json"], {}) or {}).get("executors") or []:
+            if executor.get("agent_id") != agent_id or executor.get("health") == "OFFLINE":
+                continue
+            observed = _observed_ts(executor)
+            # Event times are whole seconds: a reading from the second of the failure may be older than the failure.
+            if observed is None or int(observed) <= failed_ts:
+                return None
+            account = executor["account"]
+            merged = self._shared_accounts(conn).get((node_id, agent_id), {}).get("account") or account
+            if _every_window_has_quota(account) and _every_window_has_quota(merged):
+                return account["observed_at"]
+        return None
 
     def _online_executors_in_tx(self, conn: Connection, now_ts: float) -> dict[str, list[tuple[str, dict[str, Any]]]]:
         """Per Agent ID, its (host OS, executor profile) on every node that may claim for it now."""

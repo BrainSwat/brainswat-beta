@@ -440,7 +440,7 @@ class DispatchMixin:
             spec = self.storage.loads(queued_row["spec_json"])
             scope = spec.get("scope")
             if isinstance(scope, dict):
-                overlap = earlier_scope_overlap(conn, queued_row, scope, explore=bool(spec.get("explore")))
+                overlap = earlier_scope_overlap(conn, queued_row, spec)
                 if overlap:
                     reasons[tid] = {
                         "reason": "scope_overlap",
@@ -834,7 +834,7 @@ class DispatchMixin:
                 # F59: an older Worker would ignore the prepare commands and verify in its own environment.
                 if not supports_prepare and (self.storage.loads(row["config_json"]) or {}).get("prepare_commands"):
                     continue
-                overlap = earlier_scope_overlap(conn, row, spec.get("scope", {}), explore=bool(spec.get("explore")))
+                overlap = earlier_scope_overlap(conn, row, spec)
                 if overlap:
                     self._note_scope_wait_in_tx(conn, row, overlap, events)
                     continue

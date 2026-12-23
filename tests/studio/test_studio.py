@@ -20,7 +20,7 @@ from ma_studio.agent_prompts import default_agent_prompt
 from ma_studio.compiler import compile_agent_prompt, compile_canvas_prompts
 from ma_studio.models import StudioStore, build_empty_state
 from ma_studio.policy_compiler import compile_project_policies, compile_topology_policy
-from ma_studio.sync_engine import is_brain_agent, preview_canvas_sync
+from ma_studio.sync_engine import compile_brain_instructions, is_brain_agent, preview_canvas_sync
 
 SAMPLE_STATE = Path(__file__).resolve().parents[1] / "fixtures" / "studio_sample_state.json"
 
@@ -282,6 +282,23 @@ class CompilerTests(unittest.TestCase):
             "local-agy": [],
             "planner": ["ops-ssh-agent", "worker-z"],
         })
+
+    def test_an_auto_card_shown_as_a_brain_may_dispatch_and_is_told_its_duties(self) -> None:
+        """B177: Studio showed the card as a Brain and the Broker refused its first dispatch."""
+        state = build_sample_state()
+        canvas = next(c for c in state["canvases"] if c["id"] == "canvas-web-ops")
+        agents = {agent["id"]: agent for agent in state["inventory"]["agents"]}
+        canvas["edges"].append(
+            {"source": "local-agy", "target": "ops-ssh-agent", "permission": "delegate", "direction": "directed"},
+        )
+        agents["local-agy"].update(role="auto", brain_id="planner")
+        agents["ops-ssh-agent"].update(role="auto")
+        dispatch = compile_topology_policy(state, canvas["id"])["brain_dispatch"]
+        self.assertEqual(dispatch["planner"], ["ops-ssh-agent"])
+        self.assertNotIn("ops-ssh-agent", dispatch)
+        self.assertIn("#### Brain Duties", compile_brain_instructions(state, "local-agy").markdown)
+        agents["local-agy"]["role"] = "worker"
+        self.assertNotIn("planner", compile_topology_policy(state, canvas["id"])["brain_dispatch"])
 
     def test_hierarchical_1hop_and_2hop_for_remote_claude(self) -> None:
         state = build_sample_state()

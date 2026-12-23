@@ -170,6 +170,26 @@ class ProjectsMixin:
             project_id, "land_verification_commands", commands, clear=commands == [],
         )
 
+    def set_closing_check_node(self, project_id: str, node_id: str | None) -> dict[str, Any]:
+        """B172: pin a project's closing check to a known, non-retired Worker node; empty/None restores Auto."""
+        if node_id is not None and not isinstance(node_id, str):
+            raise ValueError(tr("closing_check.node_invalid"))
+        cleaned = (node_id or "").strip()
+        if cleaned:
+            row = self.storage.query_one(
+                "SELECT w.node_id, a.retired_at FROM worker_nodes w "
+                "LEFT JOIN node_admin a ON a.node_id = w.node_id "
+                "WHERE w.node_id = ?",
+                (cleaned,),
+            )
+            if not row:
+                raise ValueError(tr("closing_check.node_unknown", node_id=cleaned))
+            if row["retired_at"]:
+                raise ValueError(tr("closing_check.node_retired", node_id=cleaned))
+        return self._set_project_config_field(
+            project_id, "closing_check_node_id", cleaned or None, clear=not cleaned,
+        )
+
     def set_prepare_commands(self, project_id: str, commands: list[dict[str, Any]]) -> dict[str, Any]:
         """F59: commands that prepare the project's environment in each task worktree; [] clears them. Operator only.
 
@@ -199,6 +219,28 @@ class ProjectsMixin:
             project_id, "guardrails", {"max_run_duration_sec": int(seconds)}, clear=False,
         )
         return {"project_id": project_id, "max_run_duration_sec": result["guardrails"]["max_run_duration_sec"]}
+
+    def set_default_task_timeout(self, project_id: str, seconds: int) -> dict[str, Any]:
+        """Default timeout for tasks that do not set their own. Applies to tasks claimed after the change."""
+        if isinstance(seconds, bool) or not isinstance(seconds, int):
+            raise ValueError("'seconds' must be a whole number")
+        result = self._set_project_config_field(
+            project_id, "guardrails", {"default_task_timeout_sec": seconds}, clear=False,
+        )
+        return {
+            "project_id": project_id,
+            "default_task_timeout_sec": result["guardrails"]["default_task_timeout_sec"],
+        }
+
+    def set_protected_paths(self, project_id: str, paths: list[str]) -> dict[str, Any]:
+        """F57: path rules Brain-dispatched writable tasks may not touch; [] protects no files."""
+        if not isinstance(paths, list) or not all(isinstance(p, str) for p in paths):
+            raise ValueError("'paths' must be a list of strings")
+        cleaned = [p.strip() for p in paths if p.strip()]
+        result = self._set_project_config_field(
+            project_id, "guardrails", {"protected_paths": cleaned}, clear=False,
+        )
+        return {"project_id": project_id, "protected_paths": result["guardrails"]["protected_paths"]}
 
     def _set_project_config_field(
         self, project_id: str, field: str, value: Any, *, clear: bool,

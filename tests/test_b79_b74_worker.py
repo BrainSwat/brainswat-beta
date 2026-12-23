@@ -253,28 +253,39 @@ class PrepareHeartbeatTests(unittest.TestCase):
 
     def test_heartbeats_continue_during_a_slow_blocking_prepare(self) -> None:
         threads: list[threading.Thread] = []
-        window: list[float] = []
+        started = threading.Event()
+        third_beat = threading.Event()
+        count = 0
+
+        async def record(task_id, lease_id, stage, message=""):
+            nonlocal count
+            if started.is_set() and stage == "PREPARING_WORKTREE":
+                count += 1
+                if count == 3:
+                    third_beat.set()
+            await self.record(task_id, lease_id, stage, message)
 
         def slow_prepare(**kwargs):
             threads.append(threading.current_thread())
-            window.append(time.monotonic())
-            time.sleep(0.6)  # blocking, like a first clone over a slow link
-            window.append(time.monotonic())
+            started.set()
+            self.assertTrue(third_beat.wait(timeout=30), "timed out waiting for three PREPARING_WORKTREE heartbeats")
             return Path(self._tmp.name) / "wt", "agent/b79/t1/a1"
+
+        async def prepare():
+            prepared = await self.daemon._prepare_workspace(self.claim, 1)
+            beats_after_return = len(self.beats)
+            await asyncio.sleep(0.2)
+            self.assertEqual(len(self.beats), beats_after_return, "heartbeats stop once preparation ends")
+            return prepared
 
         with (
             patch.object(self.daemon.worktree_mgr, "prepare_worktree", side_effect=slow_prepare),
-            patch.object(self.daemon, "_send_heartbeat", side_effect=self.record),
+            patch.object(self.daemon, "_send_heartbeat", side_effect=record),
         ):
-            prepared = asyncio.run(self.daemon._prepare_workspace(self.claim, 1))
-            beats_after_return = len(self.beats)
-            asyncio.run(asyncio.sleep(0.2))
+            prepared = asyncio.run(prepare())
         self.assertEqual(prepared.branch, "agent/b79/t1/a1")
         self.assertIsNot(threads[0], threading.main_thread(), "git work must run off the event loop")
-        start, end = window
-        during = [b for b in self.beats if start < b[0] < end and b[1] == "PREPARING_WORKTREE"]
-        self.assertGreaterEqual(len(during), 3, self.beats)
-        self.assertEqual(len(self.beats), beats_after_return, "heartbeats stop once preparation ends")
+        self.assertGreaterEqual(count, 3, self.beats)
 
     def test_concurrent_prepares_of_one_project_do_not_overlap(self) -> None:
         # They share the project's repository cache; parallel git runs collide on its lock files.
@@ -313,13 +324,21 @@ class PrepareHeartbeatTests(unittest.TestCase):
         from ma_worker.workspace_git import PreparedWorktree
 
         threads: list[threading.Thread] = []
-        window: list[float] = []
+        started, third_beat = threading.Event(), threading.Event()
+        count = 0
+
+        async def record(task_id, lease_id, stage, message=""):
+            nonlocal count
+            if started.is_set() and stage == "PUSHING":
+                count += 1
+                if count == 3:
+                    third_beat.set()
+            await self.record(task_id, lease_id, stage, message)
 
         def slow_push(**kwargs):
             threads.append(threading.current_thread())
-            window.append(time.monotonic())
-            time.sleep(0.6)
-            window.append(time.monotonic())
+            started.set()
+            self.assertTrue(third_beat.wait(timeout=30), "timed out waiting for three PUSHING heartbeats")
             raise RuntimeError("stop after the push")  # the rest of the deliverable is not under test
 
         claim = {**self.claim, "task_spec": {**self.claim["task_spec"], "run_id": "r1", "title": "t"}}
@@ -332,7 +351,7 @@ class PrepareHeartbeatTests(unittest.TestCase):
         with (
             patch.object(self.daemon.workspace, "merge_failure", return_value=None),
             patch.object(self.daemon.worktree_mgr, "commit_and_push", side_effect=slow_push),
-            patch.object(self.daemon, "_send_heartbeat", side_effect=self.record),
+            patch.object(self.daemon, "_send_heartbeat", side_effect=record),
         ):
             with self.assertRaisesRegex(RuntimeError, "stop after the push"):
                 asyncio.run(self.daemon._collect_and_publish_deliverable(
@@ -341,9 +360,6 @@ class PrepareHeartbeatTests(unittest.TestCase):
             beats_after_return = len(self.beats)
             asyncio.run(asyncio.sleep(0.2))
         self.assertIsNot(threads[0], threading.main_thread(), "the push must run off the event loop")
-        start, end = window
-        during = [b for b in self.beats if start < b[0] < end and b[1] == "PUSHING"]
-        self.assertGreaterEqual(len(during), 3, self.beats)
         self.assertEqual(len(self.beats), beats_after_return, "heartbeats stop once the push ends")
 
     def test_heartbeat_loop_stops_when_prepare_fails(self) -> None:

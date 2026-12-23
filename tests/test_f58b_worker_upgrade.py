@@ -645,6 +645,15 @@ def test_helper_installs_checks_health_and_rolls_back(fake_install, tmp_path, mo
     def start(plan, local_root):
         process = start_worker(plan, local_root)
         spawned.append(process)
+        if mode == "timeout" and len(spawned) == 1:
+            # Keep candidate startup outside the helper's short health-check window.
+            deadline = time.monotonic() + 60
+            while not (candidate_pid.is_file() and candidate_pid.read_text().strip()):
+                if process.poll() is not None:
+                    pytest.fail(f"candidate exited with code {process.returncode} before writing its PID")
+                if time.monotonic() >= deadline:
+                    pytest.fail("candidate did not write its PID within 60 seconds")
+                time.sleep(0.05)
         return process
 
     monkeypatch.setattr(upgrade_helper.subprocess, "run", run)

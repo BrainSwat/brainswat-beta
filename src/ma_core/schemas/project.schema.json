@@ -254,6 +254,12 @@
       "description": "Studio 一键合入前运行的完整验收命令；设置后每个批次的任务都结束时，也在集成分支上跑一次（收尾验收）。留空时一键合入沿用默认验收命令或合并后验收命令，批次不做收尾验收。",
       "items": { "$ref": "#/$defs/verification_command" }
     },
+    "closing_check_node_id": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 64,
+      "description": "可选：指定收尾检查在哪台 Worker 节点上运行；不设置时自动选择在线节点。"
+    },
     "prepare_commands": {
       "type": "array",
       "maxItems": 10,

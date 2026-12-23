@@ -9,6 +9,7 @@ import logging
 import os
 import re
 import shutil
+import stat
 import subprocess
 import tempfile
 import time
@@ -63,7 +64,9 @@ class HygieneResult:
         )
 
 
-def _git(repo_dir: Path, *args: str, env: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
+def _git(
+    repo_dir: Path, *args: str, env: dict[str, str] | None = None, timeout: float | None = None,
+) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
         ["git", "-C", str(repo_dir), *args],
         capture_output=True,
@@ -71,8 +74,49 @@ def _git(repo_dir: Path, *args: str, env: dict[str, str] | None = None) -> subpr
         encoding="utf-8",
         errors="replace",
         env=env,
+        timeout=timeout,
         check=False,
     )
+
+
+def has_commit(repo_dir: Path, commit: str) -> bool:
+    return _git(repo_dir, "cat-file", "-e", f"{commit}^{{commit}}").returncode == 0
+
+
+def _link_info(path: Path) -> os.stat_result | None:
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        return None
+    if stat.S_ISLNK(info.st_mode) or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+        return info
+    return None
+
+
+def remove_tree(path: Path, *, retries: int = 4) -> bool:
+    """Delete a directory (or a link in its place) without git; return whether its path is absent afterwards."""
+    # Keep the last component intact: resolving a junction would delete its target.
+    if os.name == "nt":
+        full = os.path.abspath(path)
+        if not full.startswith("\\\\"):
+            path = Path("\\\\?\\" + full)
+    for attempt in range(retries):
+        try:
+            link = _link_info(path)
+            if link is not None:
+                if os.name == "nt" and link.st_file_attributes & stat.FILE_ATTRIBUTE_DIRECTORY:
+                    path.rmdir()
+                else:
+                    path.unlink()
+            else:
+                shutil.rmtree(path)
+            return True
+        except FileNotFoundError:
+            if not os.path.lexists(path):
+                return True
+        except OSError:
+            time.sleep(0.15 * (attempt + 1))
+    return False
 
 
 def _match_any_glob(rel_path: str, patterns: Iterable[str]) -> bool:
@@ -300,6 +344,60 @@ class WorktreeManager:
             raise RuntimeError(f"git worktree add failed: {res.stderr.strip()}")
         configure_cross_platform_git_repo(wt_path, is_bare=False)
         return wt_path
+
+    def refresh_code_copy(self, project_id: str, copy: Path, commit: str, *, deadline: float) -> None:
+        """Make `copy` a clean detached checkout of `commit`, which the repository cache must already hold.
+
+        Uses no network. Every git call is one process without children, killed at `deadline` (`time.monotonic()`), so
+        when this raises (TimeoutError, RuntimeError, OSError) nothing is left running that could change the copy.
+        """
+        base_dir = self.repos_dir / project_id
+
+        def run(repo: Path, *args: str) -> subprocess.CompletedProcess[str]:
+            left = deadline - time.monotonic()
+            if left <= 0:
+                raise TimeoutError
+            try:
+                return _git(
+                    repo, "-c", f"core.hooksPath={os.devnull}", "-c", "submodule.recurse=false", *args, timeout=left,
+                )
+            except subprocess.TimeoutExpired:
+                raise TimeoutError from None
+
+        def must(repo: Path, *args: str) -> str:
+            result = run(repo, *args)
+            if result.returncode:
+                raise RuntimeError(f"git {args[0]} failed: {result.stderr.strip()}")
+            return result.stdout
+
+        def checkout() -> None:
+            must(copy, "checkout", "--quiet", "--force", "--detach", commit)
+            must(copy, "clean", "-ffdxq")
+            if must(copy, "rev-parse", "HEAD").strip() != commit:
+                raise RuntimeError("the copy is not at the expected commit")
+            changed = must(copy, "status", "--porcelain", "--untracked-files=all", "--ignored").splitlines()
+            # A file committed with other line ends than its .gitattributes asks for shows as changed right after a
+            # checkout; its text is still the commit's.
+            if changed and (
+                any(not line.startswith(" M ") for line in changed)
+                or run(copy, "diff", "--quiet", "--no-ext-diff", "--no-textconv", "--ignore-cr-at-eol", "HEAD").returncode
+            ):
+                raise RuntimeError(f"the copy differs from the commit in {len(changed)} file(s)")
+
+        # Only a worktree of this project's cache is reused: git run in any other directory could act on a repository
+        # around it.
+        if _link_info(copy) is None and self._owning_project(copy) == project_id:
+            try:
+                return checkout()
+            except RuntimeError:
+                logger.warning("Rebuilding the code copy of %s after checkout failed", project_id)
+        if not remove_tree(copy):
+            raise RuntimeError("the old copy could not be deleted")
+        copy.parent.mkdir(parents=True, exist_ok=True)
+        must(base_dir, "worktree", "prune")
+        # `worktree add` checks out in a child process, which would outlive a killed parent: check out separately.
+        must(base_dir, "worktree", "add", "--no-checkout", "--detach", str(copy), commit)
+        checkout()
 
     def collect_changed_files(self, wt_path: Path, base_commit: str) -> list[ChangedFileStat]:
         # Stage untracked files intentionally with -N so diff stats cover new files without altering commit state

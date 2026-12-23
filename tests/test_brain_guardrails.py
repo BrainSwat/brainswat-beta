@@ -94,6 +94,26 @@ def test_protected_path_does_not_limit_the_operator(broker_factory):
     assert submit(broker, run_id, roadmap, brain_id=None)["queued_task_ids"] == ["edit-roadmap"]
 
 
+def test_set_protected_paths_updates_and_clears_brain_guardrail(broker_factory):
+    broker = broker_factory()
+    before = dict(broker.get_project(PROJECT)["config"]["guardrails"])
+    run_id = brain_run(broker)
+
+    broker.set_protected_paths(PROJECT, [" docs/** ", "  "])
+    assert_rejected(
+        broker, run_id, [task(run_id, "edit-roadmap", scope_paths=["docs/ROADMAP.md"])],
+        "protected_paths", "'edit-roadmap'", "docs/ROADMAP.md", "docs/**",
+    )
+
+    broker.set_protected_paths(PROJECT, [])
+    assert submit(broker, run_id, task(run_id, "edit-roadmap", scope_paths=["docs/ROADMAP.md"]))["queued_task_ids"] == [
+        "edit-roadmap"
+    ]
+    after = broker.get_project(PROJECT)["config"]["guardrails"]
+    assert after["max_retries_per_task"] == before["max_retries_per_task"]
+    assert after["max_run_duration_sec"] == before["max_run_duration_sec"]
+
+
 # Rule 2: writable tasks need a specific scope
 
 

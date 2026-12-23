@@ -17,7 +17,7 @@ from ma_broker.server import create_broker_app
 from ma_core.config import BrokerConfig, utc_now_iso
 from ma_core.serve import create_unified_app
 from ma_studio.policy_compiler import compile_topology_policy
-from ma_worker import env_mcp
+from ma_worker import env_mcp, env_remote
 from ma_worker.env_lock import EnvLockClient, env_lock, env_lock_client, run_with_env_lock, write_env_lock_context
 from tests.helpers import sample_project_cfg, sample_studio_state, sample_task
 
@@ -28,6 +28,11 @@ ENV = {"id": "env-1", "name": "bench", "env_type": "local", "worker_node_id": "n
 def _policy(**env_fields) -> dict:
     env = {**ENV, **env_fields}
     return {"envs": {"env-1": env}, "agent_envs": {AGENT: [env]}}
+
+
+@pytest.fixture(autouse=True)
+def _clear_ma_agent_id(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("MA_AGENT_ID", raising=False)
 
 
 @pytest.fixture
@@ -390,9 +395,39 @@ def test_a_command_may_run_long_enough_for_a_benchmark_under_one_hold(monkeypatc
 
     def run(*_args, timeout, **_kwargs):
         limits.append(timeout)
-        return SimpleNamespace(returncode=0, stdout="", stderr="")
+        return env_remote.Outcome(returncode=0, stdout="", stderr="", duration_ms=1)
 
-    monkeypatch.setattr(env_mcp.subprocess, "run", run)
+    monkeypatch.setattr(env_remote, "run_direct", run)
     for asked in (1200, 99999):
         assert env_mcp.execute_on_env_from_worker(ENV, "bench", timeout_sec=asked)["ok"]
     assert limits == [1200, 1800]
+
+
+def test_attempt_no_in_lock_context_is_optional_and_not_sent_to_broker(tmp_path: Path):
+    sent_bodies: list[dict] = []
+
+    def capture(request: httpx.Request) -> httpx.Response:
+        sent_bodies.append(json.loads(request.content))
+        return httpx.Response(200, json={"granted": True, "mode": "shared", "heartbeat_sec": 20.0})
+
+    signing_key = "dev-hmac" + "-key"
+    with_attempt = write_env_lock_context(
+        tmp_path, task_id="t1", lease_id="l1", hmac_secret=signing_key, attempt_no=3,
+    )
+    assert json.loads(with_attempt.read_text(encoding="utf-8"))["attempt_no"] == 3
+
+    without_attempt = write_env_lock_context(
+        tmp_path, task_id="t1", lease_id="l2", hmac_secret=signing_key,
+    )
+    assert "attempt_no" not in json.loads(without_attempt.read_text(encoding="utf-8"))
+
+    for ctx_path in (with_attempt, without_attempt):
+        client = env_lock_client(ctx_path, "http://broker")
+        assert client is not None
+        client.transport = httpx.MockTransport(capture)
+        asyncio.run(client.acquire("h1", "env-1", "shared"))
+
+    assert len(sent_bodies) == 2
+    for body in sent_bodies:
+        assert set(body) == {"task_id", "lease_id", "token", "hold_id", "env_id", "mode"}
+        assert "attempt_no" not in body

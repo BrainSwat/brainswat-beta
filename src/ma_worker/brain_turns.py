@@ -19,12 +19,14 @@ from pathlib import Path, PureWindowsPath
 from typing import Any
 
 from ma_core.usage import CONTEXT_DROP_RATIO
-from ma_worker.adapters.agy_adapter import AgyCliOrSdkAdapter, agy_result_usage
+from ma_worker.adapters.agy_adapter import AGY_BRAIN_ALLOW, PERMISSION_DENIED_MARKER, AgyCliOrSdkAdapter, AgyRoundUsage
 from ma_worker.adapters.base import ExecutionInvocation
 from ma_worker.adapters.claude_code_adapter import ClaudeCodeCliAdapter, claude_result_usage
 from ma_worker.adapters.codex_adapter import CodexCliAdapter, codex_turn_usage, rollout_usage
 from ma_worker.adapters.custom_cli_adapter import CustomCliAdapter
-from ma_worker.brain_provision import BRAIN_ID_PATTERN, SERVER_NAME, prepare_managed_claude_config
+from ma_worker.brain_provision import (
+    BRAIN_ID_PATTERN, SERVER_NAME, managed_codex_overrides, prepare_managed_claude_config,
+)
 from ma_worker.brain_supervisor import CLAUDE_BRAIN_PERMISSIONS, quota_from_text
 from ma_worker.progress import summarize_action
 from ma_worker.win_job import spawn_managed_process
@@ -45,16 +47,36 @@ def review_git(git_dir: Path) -> str:
     return f"git --git-dir {shlex.quote(git_dir.as_posix())}"
 
 
-def review_prompt(items: list[dict[str, str]], dirs: dict[str, Path], ready: set[str]) -> str:
-    """B149: tell the Brain how to read each change the Worker fetched, and which ones it could not."""
+# AGY's turn allows no command: its sandbox can be bypassed (see agy_adapter), and a refused command ends the turn.
+AGY_TURN_NOTE = """
+This turn has no terminal: a command, any `git` command included, is refused, and the refusal stops the turn. The steps
+of your Brain instructions that run `git fetch`, `git diff` or another command do not apply here. Read with your file
+tools, in your working directory and in the directories named below; use the `ma-broker` tools for everything else."""
+
+
+def review_prompt(
+    items: list[dict[str, str]], dirs: dict[str, Path], ready: set[str],
+    files: dict[tuple[str, str], tuple[Path, int]] | None = None,
+) -> str:
+    """B149: tell the Brain how to read each change the Worker fetched, and which ones it could not. With `files`
+    (project and task to a file and its number of lines) it reads files; otherwise it runs git."""
     if not items:
         return ""
-    lines = ["", "Code to review. The Worker fetched it to this machine; nothing needs fetching. Read each change in full "
-             "before you accept it (if the output is cut, read it file by file with `-- <path>`):"]
+    if files is None:
+        intro = ("Code to review. The Worker fetched it to this machine; nothing needs fetching. Read each change in full "
+                 "before you accept it (if the output is cut, read it file by file with `-- <path>`):")
+    else:
+        intro = ("Code to review. The Worker wrote each change to a file of its own for this turn: its commits, then the "
+                 "complete diff. Read the whole file, to its last line, before you accept the change (in several parts "
+                 "when one read does not show all of it):")
+    lines = ["", intro]
     missing = []
     for item in items:
         if item.get("with_operator"):
             lines.append(f"- {item['task_id']}: already passed to the operator; do not review or report it again.")
+        elif item["head"] in ready and files is not None:
+            path, count = files[item["project_id"], item["task_id"]]
+            lines.append(f"- {item['task_id']}: `{path.as_posix()}` ({count} lines)")
         elif item["head"] in ready:
             lines.append(f"- {item['task_id']}: `{review_git(dirs[item['project_id']])} diff {item['base']} {item['head']}`")
         else:
@@ -65,20 +87,69 @@ def review_prompt(items: list[dict[str, str]], dirs: dict[str, Path], ready: set
     return "\n".join(lines)
 
 
+def code_prompt(
+    items: list[dict[str, Any]], copies: dict[str, Path], git_dirs: dict[str, Path], missing: dict[str, str], *, resumed: bool,
+) -> str:
+    """Tell the Brain where this turn's code copies are, and for which projects there is none and why. `git_dirs`: the
+    repositories it may run git in, for the history; none for a Brain without a terminal."""
+    lines = [""]
+    if copies:
+        lines.append(
+            "Code of this turn. The Worker checked out the exact integration commit of each project below on this "
+            "machine. Read code there and in no older copy elsewhere (your working directory may hold one). The "
+            "directories are read-only for you and are restored every turn; work merged during this turn is not in them."
+        )
+    for item in items:
+        project_id, commit = item["project_id"], item["integration_commit"]
+        if project_id not in copies:
+            continue
+        line = f"- {project_id}: `{copies[project_id].as_posix()}`, branch {item['integration_branch']}, commit {commit}."
+        if project_id in git_dirs:
+            git = review_git(git_dirs[project_id])
+            line += f" History: `{git} log {commit}`, `{git} show <commit>`."
+        lines.append(line)
+        previous = item.get("previous_commit")
+        if previous and previous != commit:
+            lines.append(
+                f"  Changed since this session last got it: {previous} → {commit}. What you read of it before is out of "
+                "date: read again what you rely on."
+            )
+        elif resumed and not previous:
+            lines.append("  What you read of it earlier in this session may be out of date.")
+    for project_id, reason in missing.items():
+        lines.append(
+            f"- {project_id}: NO code copy in this turn: {reason}. Do not plan from code you remember or find elsewhere. "
+            "The Broker refuses new tasks for it in this turn: tell the operator with reply_to_operator, and end the "
+            "turn when nothing else is left to do."
+        )
+    return "\n".join(lines)
+
+
 def turn_command(
     adapter: Any, cli: str, invocation: ExecutionInvocation, prompt: str, *, claude_config: Path | None = None,
-    review_dirs: tuple[Path, ...] = (),
+    review_dirs: tuple[Path, ...] = (), codex_server: list[str] | None = None,
 ) -> tuple[list[str], bool]:
-    """The adapter's own command for this turn and whether the prompt goes to stdin."""
+    """The adapter's own command for this turn and whether the prompt goes to stdin. `review_dirs`: what the Worker
+    prepared for the turn to read; git directories for Claude Code, code copies and the review files for AGY.
+    `codex_server`: the Brain's `ma-broker` server as per-run Codex options."""
     if cli == "codex" and isinstance(adapter, CodexCliAdapter):
         cmd = adapter.build_command(invocation)
         # Headless: the Brain's ma-broker tools must not wait for an approval nobody can give. Per run, like
-        # the sandbox settings, so the user's config.toml is untouched.
+        # the sandbox settings, so the user's config.toml is untouched. The server itself travels the same way (B176):
+        # Codex ignores a project's own config until the user trusts the directory, and then only the approval setting
+        # would be left, which it rejects. The operator chose the directory, which need not be a Git repository.
         at = 3 if cmd[2:3] == ["resume"] else 2
-        cmd[at:at] = ["-c", f'mcp_servers.{SERVER_NAME}.default_tools_approval_mode="approve"']
+        cmd[at:at] = [
+            "--skip-git-repo-check", *(codex_server or []),
+            "-c", f'mcp_servers.{SERVER_NAME}.default_tools_approval_mode="approve"',
+        ]
         return cmd, True
     if cli == "agy" and isinstance(adapter, AgyCliOrSdkAdapter):
-        cmd = adapter.build_command(invocation, prompt, resume_session_id=invocation.resume_session_id)
+        # Headless AGY auto-denies everything its settings do not name: a Brain's turn gets MCP tools and no command.
+        cmd = adapter.build_command(
+            invocation, prompt, resume_session_id=invocation.resume_session_id, allow=AGY_BRAIN_ALLOW,
+            add_dirs=review_dirs,
+        )
         return cmd, False
     if cli == "claude_code" and claude_config is not None:
         if isinstance(adapter, ClaudeCodeCliAdapter):
@@ -106,6 +177,12 @@ def turn_command(
             cmd += ["--resume", invocation.resume_session_id]
         return cmd, True
     raise ValueError(f"Agent '{getattr(adapter, 'agent_id', '?')}' is not a {cli} executor on this node")
+
+
+def _last_words(tail: list[str], limit: int = 240) -> str:
+    """The end of a failed CLI's output: the reason is its last line, often after long warnings."""
+    text = " | ".join(tail)
+    return text if len(text) <= limit else "…" + text[1 - limit:]
 
 
 def _session_from(evt: dict[str, Any]) -> str | None:
@@ -141,6 +218,7 @@ class TurnUsage:
         self.cli = cli
         # Codex reports the thread's running total: what it was before this turn is subtracted.
         self._before = rollout_usage(session_id) if cli == "codex" and session_id else {}
+        self._agy = AgyRoundUsage()
         self.usage: dict[str, Any] = {}
         self._context = 0
         self._first_context = 0
@@ -164,8 +242,10 @@ class TurnUsage:
             self.usage.pop("cost_usd", None)  # a resumed session's cost includes its earlier turns
         elif self.cli == "codex" and evt.get("type") == "turn.completed":
             self.usage = codex_turn_usage(evt.get("usage"), self._before)
-        elif self.cli == "agy" and evt.get("event") == "result":
-            self.usage = agy_result_usage(evt.get("result"))
+        elif self.cli == "agy":
+            self._agy.note(evt)
+            if evt.get("event") == "result":
+                self.usage = self._agy.total(evt.get("result"))
 
     def note_safely(self, evt: dict[str, Any]) -> None:
         try:
@@ -191,15 +271,20 @@ class TurnTranscript:
 
     def __init__(self) -> None:
         self._lines: list[str] = []
+        self._notes: dict[str, dict[str, Any]] = {}
         self._message = ""
         self._message_at: int | None = None
         self._agy_text = ""
         self._agy_seen: set[str] = set()
 
-    def step(self, text: str) -> None:
+    def step(self, text: str, message: dict[str, Any] | None = None) -> None:
+        """`message`: the step as a `ma_core.messages.msg()`, for the Worker's own notes. Studio shows it in the
+        operator's language, and it stays among the kept steps however many follow."""
         line = summarize_action(text)
         if line:
             self._lines.append(line)
+            if message is not None:
+                self._notes[line] = message
 
     def say(self, text: str) -> None:
         text = text.strip()
@@ -257,16 +342,84 @@ class TurnTranscript:
 
     def live(self) -> dict[str, Any]:
         """The running turn's latest steps, messages included, for Studio's "Brain 正在：…" line (F55 ③)."""
-        return {"steps": self._lines[-TURN_LIVE_STEPS:], "count": len(self._lines)}
+        steps = self._lines[-TURN_LIVE_STEPS:]
+        notes = {line: self._notes[line] for line in steps if line in self._notes}
+        return {"steps": steps, "count": len(self._lines), **({"messages": notes} if notes else {})}
 
     def fields(self, *, finished: bool) -> dict[str, Any]:
         """The turn result's share: its last steps with their total, and its reply when the turn finished."""
         steps = [line for index, line in enumerate(self._lines) if index != self._message_at]
-        out: dict[str, Any] = {"turn_steps": steps[-TURN_STEPS_KEPT:], "turn_step_count": len(steps)} if steps else {}
+        notes = list(self._notes)[:TURN_STEPS_KEPT]  # written before the CLI starts, so they come first
+        others = [line for line in steps if line not in self._notes]
+        kept = notes + others[max(0, len(others) - (TURN_STEPS_KEPT - len(notes))):]
+        out: dict[str, Any] = {"turn_steps": kept, "turn_step_count": len(steps)} if steps else {}
+        if notes:
+            out["turn_step_messages"] = {line: self._notes[line] for line in notes}
         if finished and self._message:
             cut = len(self._message) > TURN_REPLY_LIMIT
             out["turn_reply"] = self._message[: TURN_REPLY_LIMIT - 1] + "…" if cut else self._message
         return out
+
+
+class AgyDenials:
+    """What headless AGY refused in one turn. It exits 0 either way: a refusal that ended the turn leaves no answer.
+
+    What the model wrote before the refusal is in the final `response` too, and a refused tool step ends as `DONE`
+    (agy 1.6.1), so the order of the events decides: an answer is text after the last tool step."""
+
+    _NAME = re.compile(r"[\w.:-]{1,64}")
+    _LINE_NAME = re.compile(r'"([\w.:-]{1,64})" permission')
+
+    def __init__(self) -> None:
+        self._names: list[str] = []
+        self._line_seen = False
+        self._answered = False
+        self._tool_steps: set[str] = set()
+        self._text_after_tool = False
+
+    def _add(self, name: Any) -> None:
+        if isinstance(name, str) and self._NAME.fullmatch(name) and name not in self._names:
+            self._names.append(name)
+
+    def note(self, evt: dict[str, Any]) -> None:
+        update = evt.get("step_update")
+        if evt.get("event") == "step_update" and isinstance(update, dict):
+            step = str(update.get("step_index"))
+            if update.get("step_type") == "tool" or update.get("tool_name"):
+                if step not in self._tool_steps:  # a later update of the same step is not a new one
+                    self._tool_steps.add(step)
+                    self._text_after_tool = False
+            elif str(update.get("text_delta") or "").strip():
+                self._text_after_tool = True
+            return
+        result = evt.get("result")
+        if evt.get("event") != "result" or not isinstance(result, dict):
+            return
+        self._answered = self._text_after_tool if self._tool_steps else bool(str(result.get("response") or "").strip())
+        denied = result.get("denied_actions")
+        for item in denied if isinstance(denied, list) else []:
+            if isinstance(item, dict):
+                self._add(item.get("action"))
+
+    def note_line(self, line: str) -> bool:
+        """Read one line of plain output; True when it is AGY's notice that a refusal ended the turn."""
+        if PERMISSION_DENIED_MARKER not in line:
+            return False
+        self._line_seen = True
+        if match := self._LINE_NAME.search(line):
+            self._add(match[1])
+        return True
+
+    @property
+    def stopped_turn(self) -> bool:
+        return self._line_seen or bool(self._names and not self._answered)
+
+    def text(self) -> str:
+        """The refused permissions in our own words (AGY's notice recommends switching its permission checks off);
+        empty when nothing was refused."""
+        if self._names:
+            return "AGY was denied permission for: " + ", ".join(self._names)
+        return "AGY was denied a permission it did not name" if self._line_seen else ""
 
 
 def _claude_tool_step(block: dict[str, Any]) -> str:
@@ -336,7 +489,12 @@ async def run_brain_turn(
                 invocation.worktree_path, local_root=local_root, brain_id=brain_id,
                 broker_url=payload.get("broker_url") or broker_url,
             )
-        cmd, use_stdin = turn_command(adapter, cli, invocation, prompt, claude_config=config, review_dirs=review_dirs)
+        codex_server = managed_codex_overrides(
+            local_root=local_root, brain_id=brain_id, broker_url=payload.get("broker_url") or broker_url,
+        ) if cli == "codex" else None
+        cmd, use_stdin = turn_command(
+            adapter, cli, invocation, prompt, claude_config=config, review_dirs=review_dirs, codex_server=codex_server,
+        )
         managed = await spawn_managed_process(
             cmd, cwd=invocation.worktree_path, env={**os.environ, "MA_AGENT_ID": adapter.agent_id},
             stdin_pipe=use_stdin,
@@ -346,6 +504,7 @@ async def run_brain_turn(
 
     error: str | None = None
     claude_result = False
+    denials = AgyDenials() if cli == "agy" else None
     tail: list[str] = []
     try:
         if use_stdin:
@@ -367,11 +526,16 @@ async def run_brain_turn(
                     seen_session = _session_from(evt) or seen_session
                     transcript.note_safely(evt)
                     usage.note_safely(evt)
+                    if denials:
+                        denials.note(evt)
                     error = _error_from(evt) or error
                     claude_result = claude_result or evt.get("type") == "result"
                     if evt.get("type") == "rate_limit_event":
                         _observe_quota(adapter, evt)
                 elif line:
+                    # A cut-off JSON line may hold the model's own words, so it is never read as AGY's notice.
+                    if denials and not line.startswith("{") and denials.note_line(line):
+                        line = denials.text()
                     tail = (tail + [line])[-_TAIL_LINES:]
             code = await managed.proc.wait()
     except TimeoutError:
@@ -382,11 +546,15 @@ async def run_brain_turn(
     finally:
         await managed.reap()
     if code != 0 or error:
-        detail = error or " | ".join(tail) or "no output"
+        detail = error or _last_words(tail) or "no output"
         # A used-up limit is reported apart from other failures: the Broker waits for its reset instead of counting it.
         # Raw output may hold the model's own words, so there only a short line of its own counts.
         quota = quota_from_text(error, synthetic=True) if error else next(filter(None, map(quota_from_text, reversed(tail))), None)
         return {**result("FAILED", f"{cli} exited with code {code}: {detail}"), **({"quota": quota} if quota else {})}
     if cli == "claude_code" and not claude_result:
         return result("FAILED", "Claude turn exited without a result")
+    if denials and denials.stopped_turn:
+        return result("FAILED", f"{denials.text()}; the turn stopped there")
+    if denials and denials.text():
+        transcript.step(f"⚠️ {denials.text()}")
     return result("IDLE", "Brain turn finished")

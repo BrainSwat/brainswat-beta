@@ -424,6 +424,77 @@ return { emptyTitle, emptyHtml, agentActiveHtml, agentCustomModelHtml, agentInac
         ):
             self.assertIn(tok, res["envHtml"], f"Env inspector missing {tok}")
 
+    def test_agent_env_edge_inspect_only_note_toggles_on_permission_change_and_i18n(self) -> None:
+        """B64: Agent-Env edge shows a non-isolation note only for inspect-only, updating immediately on change."""
+        res = _run_node(
+            [str(JS_DIR / n) for n in ("i18n.js", "core.js", "inspector.js")],
+            """
+renderCanvas = () => {};
+appState.data = {
+  active_canvas_id: "c1",
+  inventory: {
+    agents: [{ id: "ag-1", kind: "agent", name: "Agent 1" }],
+    projects: [{ id: "dir-1", kind: "project", name: "Proj 1" }],
+    envs: [{ id: "env-1", kind: "env", name: "Env 1" }],
+  },
+  canvases: [{
+    id: "c1", name: "Main", description: "",
+    cards: [
+      { entity_id: "ag-1", kind: "agent", x: 0, y: 0 },
+      { entity_id: "dir-1", kind: "project", x: 100, y: 0 },
+      { entity_id: "env-1", kind: "env", x: 200, y: 0 },
+    ],
+    edges: [
+      { id: "e-env", source: "ag-1", target: "env-1", direction: "bidirectional", permission: "inspect-only", note: "" },
+      { id: "e-proj", source: "ag-1", target: "dir-1", direction: "bidirectional", permission: "read-only", note: "" },
+    ],
+  }],
+};
+const bodyEl = document.getElementById("inspector-body");
+setLang("zh");
+appState.selection = { type: "edge", id: "e-env" };
+renderInspector();
+const zhInspectHtml = bodyEl.innerHTML;
+
+document.getElementById("inp-edge-perm").dispatch("change", "exec");
+const afterExecHtml = bodyEl.innerHTML;
+
+document.getElementById("inp-edge-perm").dispatch("change", "hosted-on");
+const afterHostedHtml = bodyEl.innerHTML;
+
+document.getElementById("inp-edge-perm").dispatch("change", "inspect-only");
+const afterBackToInspectHtml = bodyEl.innerHTML;
+
+setLang("en");
+renderInspector();
+const enInspectHtml = bodyEl.innerHTML;
+
+appState.selection = { type: "edge", id: "e-proj" };
+renderInspector();
+const projEdgeHtml = bodyEl.innerHTML;
+
+return {
+  zhInspectHtml,
+  afterExecHtml,
+  afterHostedHtml,
+  afterBackToInspectHtml,
+  enInspectHtml,
+  projEdgeHtml,
+  zhText: I18N_MESSAGES.zh["insp.edgeInspectNote"],
+  enText: I18N_MESSAGES.en["insp.edgeInspectNote"],
+};
+""",
+        )
+        self.assertIn('id="edge-inspect-note"', res["zhInspectHtml"])
+        self.assertIn(res["zhText"], res["zhInspectHtml"])
+        self.assertNotIn('id="edge-inspect-note"', res["afterExecHtml"])
+        self.assertNotIn('id="edge-inspect-note"', res["afterHostedHtml"])
+        self.assertIn('id="edge-inspect-note"', res["afterBackToInspectHtml"])
+        self.assertIn(res["zhText"], res["afterBackToInspectHtml"])
+        self.assertIn('id="edge-inspect-note"', res["enInspectHtml"])
+        self.assertIn(res["enText"], res["enInspectHtml"])
+        self.assertNotIn('id="edge-inspect-note"', res["projEdgeHtml"])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -172,6 +172,21 @@ async def test_every_snapshot_carries_the_notes_without_taking_room_from_tasks_a
     assert "memory" not in sched.get_project_snapshot(PID), "the operator's view is not a Brain's"
 
 
+async def test_every_snapshot_says_what_a_task_and_the_closing_check_run(env):
+    """B179: the Brain leaves the whole suite to the closing check, so it must see whether there is one."""
+    sched = env["sched"]
+    sched.set_default_verification_commands(PID, [{"name": "fast", "cmd": "pytest -m fast", "required": True}])
+    assert (await env["snapshot"]())["checks"] == {"task_default": ["pytest -m fast"], "closing_check": []}
+    sched.set_land_verification_commands(PID, [{"name": "all", "cmd": "pytest " + "x" * 300, "required": True}])
+    seen = await env["snapshot"]()
+    assert seen["checks"]["closing_check"] == ["pytest " + "x" * 193]
+    run_id = sched.create_or_update_run(project_id=PID, goal="g", brain_id=BRAIN)["run_id"]
+    with sched.storage.transaction() as conn:  # a conversation may choose its own default for its run
+        conn.execute("UPDATE runs SET verification_json = ? WHERE run_id = ?", ('[{"name": "own", "cmd": "own"}]', run_id))
+    assert (await env["snapshot"]())["checks"]["task_default"] == ["own"]
+    assert "checks" not in sched.get_project_snapshot(PID)
+
+
 async def test_the_brains_tools_record_and_delete_a_note(env):
     sched = env["sched"]
     token = env["brain"]["Authorization"].removeprefix("Bearer ")

@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "brainswat"
-version = "0.5.0b4"
+version = "0.5.0b5"
 description = "BrainSwat: a Brain-led squad of coding agents across your machines. Cross-machine multi-agent orchestration framework with Tailscale split-tunnel verification, Git Smart HTTP sync, MCP brain control plane, and Visual Topology Studio."
 readme = "README.md"
 license = "Apache-2.0"

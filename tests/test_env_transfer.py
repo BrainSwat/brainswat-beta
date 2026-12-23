@@ -69,6 +69,12 @@ class Lab:
         return names
 
 
+@pytest.fixture(autouse=True)
+def _clear_ma_agent_id(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("MA_AGENT_ID", raising=False)
+    monkeypatch.delenv(env_lock.ENV_LOCK_CONTEXT_VAR, raising=False)
+
+
 @pytest.fixture
 def lab(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Lab:
     return Lab(tmp_path, monkeypatch)
@@ -278,6 +284,8 @@ def test_local_env_copies_under_the_same_rules(lab: Lab):
 
 @needs_linux
 def test_audit_lines_and_replies_hold_paths_sizes_and_hashes_but_no_contents(lab: Lab):
+    from ma_worker.env_log import log_dir_for_policy
+
     secret = b"TOP-SECRET-LINE"
     _tree(lab.worktree / "src", {"f.txt": secret})
     replies = [
@@ -286,15 +294,22 @@ def test_audit_lines_and_replies_hold_paths_sizes_and_hashes_but_no_contents(lab
         lab.call("upload_to_env", local_path="../x", remote_path="src"),
     ]
     assert secret.decode() not in json.dumps(replies)
-    raw = lab.audit.read_text(encoding="utf-8")
+    assert not lab.audit.exists()
+    log_dir = log_dir_for_policy(lab.policy)
+    assert log_dir is not None
+    (log_file,) = list(log_dir.glob("*.jsonl"))
+    raw = log_file.read_text(encoding="utf-8")
     assert secret.decode() not in raw
-    up, down, refused = map(json.loads, raw.splitlines())
+    records = [json.loads(line) for line in raw.splitlines()]
+    assert len(records) == 6
+    up, down, refused = (r for r in records if r["phase"] == "end")
     sha = hashlib.sha256(secret).hexdigest()
     manifest = hashlib.sha256(f"f.txt\0{len(secret)}\0{sha}\n".encode()).hexdigest()
     assert (up["agent_id"], up["op"], up["env_id"], up["local_path"], up["files_sent"], up["bytes_sent"]) == (
         AGENT, "upload", "env-1", "src", 1, len(secret))
     assert up["manifest_sha256"] == down["manifest_sha256"] == manifest
     assert (refused["ok"], refused["agent_id"]) == (False, AGENT)
+    assert isinstance(refused["duration_ms"], int)
 
 
 @needs_linux

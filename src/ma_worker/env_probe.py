@@ -309,10 +309,29 @@ def _sandbox_checks(
             pass  # Another probe is still using it, or it was never created.
 
 
-def _codex_sandbox_command(program: Path, env: dict[str, str], cwd: Path) -> list[str]:
+def _probe_output(
+    stage: str, result: subprocess.CompletedProcess[str] | Exception, details: list[str] | None,
+) -> None:
+    # Only the explicit test caller collects process output. Codex stderr can contain configuration.
+    if details is None:
+        return
+    if isinstance(result, subprocess.TimeoutExpired):
+        status = f"timeout: {result}"
+    elif isinstance(result, Exception):
+        details.append(f"{stage}: {result!r}")
+        return
+    else:
+        status = f"exit={result.returncode}"
+    details.append(f"{stage} {status} stdout={result.stdout!r} stderr={result.stderr!r}")
+
+
+def _codex_sandbox_command(
+    program: Path, env: dict[str, str], cwd: Path, details: list[str] | None = None,
+) -> list[str]:
     command = [str(program), "sandbox"]
     help_result = _run([*command, "--help"], env=env, cwd=cwd)
     if help_result.returncode:
+        _probe_output("codex sandbox --help", help_result, details)
         raise RuntimeError(f"codex sandbox --help exited {help_result.returncode}")
     platform_name = {"win32": "windows", "darwin": "macos"}.get(sys.platform, "linux")
     if re.search(rf"^\s+{platform_name}\s+\S", help_result.stdout, re.MULTILINE):
@@ -320,21 +339,51 @@ def _codex_sandbox_command(program: Path, env: dict[str, str], cwd: Path) -> lis
     return command
 
 
-def codex_sandbox_reads_commits(codex: str, cwd: Path, git_dir: Path, commits: list[str]) -> bool:
-    """B149: whether Codex's read-only sandbox can read these commits. Runs no model. On Windows the sandbox is
-    another account, which may not be allowed to read what the Worker fetched."""
+def _in_codex_read_only_sandbox(
+    codex: str, cwd: Path, argv: list[str], timeout: float = 30, details: list[str] | None = None,
+) -> str | None:
+    """The output of a command run in Codex's read-only sandbox (no model runs); None when it failed. On Windows the
+    sandbox is another account, which may not be allowed to read what the Worker wrote."""
     env = dict(os.environ)
-    program = resolve_verification_program(codex, env=env, cwd=cwd)
-    if program is None:
-        return False
     try:
-        command = _codex_sandbox_command(program, env, cwd)
-        return _run(
-            [*command, "-c", "sandbox_mode=read-only", "--", "git", "--git-dir", git_dir.as_posix(), "show", "-s",
-             "--format=%H", *commits], env=env, cwd=cwd, timeout=30,
-        ).returncode == 0
-    except (OSError, subprocess.TimeoutExpired, RuntimeError):
+        program = resolve_verification_program(codex, env=env, cwd=cwd)
+        if program is None:
+            raise FileNotFoundError(f"{codex} not found on verification PATH")
+        command = _codex_sandbox_command(program, env, cwd, details)
+        result = _run([*command, "-c", "sandbox_mode=read-only", "--", *argv], env=env, cwd=cwd, timeout=timeout)
+    except (OSError, subprocess.TimeoutExpired, RuntimeError) as exc:
+        _probe_output("codex sandbox", exc, details)
+        return None
+    _probe_output(f"codex sandbox {argv}", result, details)
+    return result.stdout if result.returncode == 0 else None
+
+
+def codex_sandbox_reads_commits(codex: str, cwd: Path, git_dir: Path, commits: list[str]) -> bool:
+    """B149: whether Codex's read-only sandbox can read these commits."""
+    argv = ["git", "--git-dir", git_dir.as_posix(), "show", "-s", "--format=%H", *commits]
+    return _in_codex_read_only_sandbox(codex, cwd, argv) is not None
+
+
+def codex_sandbox_reads_file(
+    codex: str, cwd: Path, git_dir: Path, file: Path, timeout: float = 30, *, details: list[str] | None = None,
+) -> bool:
+    """Whether Codex's read-only sandbox reads the same content from `file` as the Worker does. Git hashes it, because
+    git is there on every platform; the commit check above opens no checked-out file."""
+    # Repository discovery can fail on a parent of the Brain's cwd before Git even opens the file.
+    argv = ["git", "--git-dir", git_dir.as_posix(), "hash-object", "--no-filters", "--", file.as_posix()]
+    try:
+        own = _run(argv, env=dict(os.environ), cwd=cwd, timeout=timeout)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        _probe_output("Worker git hash-object", exc, details)
         return False
+    _probe_output("Worker git hash-object", own, details)
+    seen = _in_codex_read_only_sandbox(codex, cwd, argv, timeout, details)
+    if own.returncode or seen is None:
+        return False
+    matches = own.stdout.strip() in seen.split()
+    if not matches and details is not None:
+        details.append("git hash-object output mismatch")
+    return matches
 
 
 def _run_sandbox_probe(

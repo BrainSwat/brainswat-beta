@@ -135,6 +135,25 @@ process.stdout.write(JSON.stringify(vm.runInContext("I18N_MESSAGES", ctx)));
         missing_js = sorted(js_keys - zh_keys)
         self.assertEqual(missing_js, [], f"JS files reference missing i18n keys: {missing_js}")
 
+    @unittest.skipUnless(NODE_BIN, "node binary required to inspect I18N_MESSAGES")
+    def test_activation_text_does_not_ask_to_sync_prompts_and_names_supported_clis(self) -> None:
+        data = _run_node(
+            f"""
+const fs = require("fs"), vm = require("vm");
+const ctx = {{}};
+vm.createContext(ctx);
+vm.runInContext(fs.readFileSync({json.dumps(str(I18N_JS))}, "utf8"), ctx);
+process.stdout.write(JSON.stringify(vm.runInContext("I18N_MESSAGES", ctx)));
+"""
+        )
+        for key in ("inspAgent.provisionNextStep", "live.brainActivatedToast"):
+            for lang in ("zh", "en"):
+                message = data[lang][key]
+                for obsolete in ("同步 Prompt", "Sync Prompts", "claude --continue"):
+                    self.assertNotIn(obsolete, message, f"{lang} {key} still mentions {obsolete!r}")
+                for cli in ("Claude Code", "Codex", "AGY"):
+                    self.assertIn(cli, message, f"{lang} {key} should name {cli}")
+
     def test_step2_js_files_have_no_unlocalized_chinese_literals(self) -> None:
         cjk_re = re.compile(r"[\u4e00-\u9fff]")
         offenders: list[str] = []

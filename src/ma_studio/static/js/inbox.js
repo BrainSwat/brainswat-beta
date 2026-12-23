@@ -34,6 +34,11 @@ function _inboxPosInt(v) {
   return Number.isInteger(n) && n > 0 ? n : null;
 }
 
+function _inboxNonNegInt(v) {
+  const n = Number(v);
+  return Number.isInteger(n) && n >= 0 ? n : null;
+}
+
 function _inboxActionLabel(kind, actionId) {
   if (kind === "awaiting_approval" && actionId === "open_run") return t("inbox.action.viewTaskList");
   if (kind === "agent_quota" && actionId === "open_task") return t("inbox.action.reassignOrOpen");
@@ -123,11 +128,26 @@ function formatInboxItem(item, ctx = {}) {
       desc = t("inbox.mergeConflict.fallback");
     }
   } else if (kind === "awaiting_approval") {
-    title = t("inbox.awaitingApproval.title");
-    desc = [
-      runTitle ? t("inbox.runQuoted", { run: runTitle }) : "",
-      taskCount !== null ? t("inbox.awaitingApproval.count", { count: taskCount }) : "",
-    ].filter(Boolean).join(" · ");
+    const isPlanGrowth = String(reason.kind || "").trim() === "plan_growth";
+    const planned = _inboxNonNegInt(reason.planned);
+    const added = _inboxNonNegInt(reason.added);
+    const waiting = _inboxNonNegInt(reason.waiting);
+    if (isPlanGrowth) {
+      title = t("inbox.awaitingApproval.planGrowthTitle");
+      const growthText = planned !== null && added !== null && waiting !== null
+        ? t("inbox.awaitingApproval.planGrowthReason", { planned, added, waiting })
+        : "";
+      desc = [
+        runTitle ? t("inbox.runQuoted", { run: runTitle }) : "",
+        growthText || (taskCount !== null ? t("inbox.awaitingApproval.count", { count: taskCount }) : ""),
+      ].filter(Boolean).join(" · ");
+    } else {
+      title = t("inbox.awaitingApproval.title");
+      desc = [
+        runTitle ? t("inbox.runQuoted", { run: runTitle }) : "",
+        taskCount !== null ? t("inbox.awaitingApproval.count", { count: taskCount }) : "",
+      ].filter(Boolean).join(" · ");
+    }
   } else if (kind === "brain_message") {
     title = t("inbox.brainMessage.title");
     const body = _clipInboxText(it.text, 120);

@@ -663,6 +663,84 @@ return {
             "payload": {"commands": [{"name": "sync", "cmd": "npm ci", "required": True, "timeout_sec": 900}]},
         }])
 
+    def test_closing_check_node_select_saves_clears_shows_offline_and_preserves_unsaved(self) -> None:
+        """B172: closing-check node selector saves/clears, shows offline & missing nodes, and survives rerender."""
+        res = _run_node(
+            STUDIO_JS_FILES,
+            SETUP_STATE_JS + """
+setLang("zh", { persist: false, rerender: false });
+const config = appState.live.projects[0].config;
+config.land_verification_commands = [{ name: "full", cmd: "pytest", required: true }];
+appState.live.workerNodes = [
+  { node_id: "n1", node_status: "ONLINE" },
+  { node_id: "n2", node_status: "OFFLINE" },
+];
+appState.selection = { type: "card", id: "dir-p1" };
+const calls = [];
+apiFetch = async (url, opts) => {
+  const payload = JSON.parse(opts.body);
+  calls.push({ url, method: opts.method, payload });
+  if (url.endsWith("/closing-check-node")) {
+    if (payload.node_id) config.closing_check_node_id = payload.node_id;
+    else delete config.closing_check_node_id;
+  } else if (url.endsWith("/land-verification")) {
+    config.land_verification_commands = payload.commands;
+  }
+};
+refreshLiveSnapshot = async () => { renderInspector(); };
+showToast = () => {};
+
+// 1. Default Auto, choose n1 without saving -> rerender keeps selection and command edits
+renderInspector();
+const form = document.getElementById("land-verification-form");
+const initialHtml = form.parentElement.innerHTML;
+const select = form.querySelector('[name="closing_check_node_id"]');
+select.value = "n1";
+await select.emit("change");
+renderInspector();
+const reused = document.getElementById("land-verification-form") === form;
+const keptVal = document.getElementById("land-verification-form").querySelector('[name="closing_check_node_id"]').value;
+await form.emit("submit");
+
+// 2. Saved offline node stays selected and marked offline
+config.closing_check_node_id = "n2";
+renderInspector();
+const offlineHtml = document.getElementById("land-verification-form").parentElement.innerHTML;
+const offlineVal = document.getElementById("land-verification-form").querySelector('[name="closing_check_node_id"]').value;
+
+// 3. Saved node missing from workerNodes still shows its ID (never silently Auto)
+config.closing_check_node_id = "gone-box";
+renderInspector();
+const missingHtml = document.getElementById("land-verification-form").parentElement.innerHTML;
+const missingVal = document.getElementById("land-verification-form").querySelector('[name="closing_check_node_id"]').value;
+
+// 4. Restore Auto and save
+const formAfter = document.getElementById("land-verification-form");
+const selAfter = formAfter.querySelector('[name="closing_check_node_id"]');
+selAfter.value = "";
+await selAfter.emit("change");
+await formAfter.emit("submit");
+
+// 5. Default verification form must not include closing-check node selector
+const defaultHasSelect = Boolean(document.getElementById("default-verification-form").querySelector('[name="closing_check_node_id"]'));
+
+return { initialHtml, reused, keptVal, offlineHtml, offlineVal, missingHtml, missingVal, calls, defaultHasSelect };
+""",
+        )
+        self.assertIn("收尾检查在哪台机器上跑", res["initialHtml"])
+        self.assertIn("n2（离线）", res["initialHtml"])
+        self.assertTrue(res["reused"])
+        self.assertEqual(res["keptVal"], "n1")
+        self.assertEqual(res["offlineVal"], "n2")
+        self.assertIn('value="n2" selected', res["offlineHtml"])
+        self.assertEqual(res["missingVal"], "gone-box")
+        self.assertIn("gone-box（已不在节点列表）", res["missingHtml"])
+        self.assertFalse(res["defaultHasSelect"])
+        self.assertEqual(res["calls"], [
+            {"url": "/api/live/projects/p1/closing-check-node", "method": "PUT", "payload": {"node_id": "n1"}},
+            {"url": "/api/live/projects/p1/closing-check-node", "method": "PUT", "payload": {"node_id": ""}},
+        ])
+
 
 if __name__ == "__main__":
     unittest.main()
