@@ -589,6 +589,76 @@ async def test_push_refuses_protected_and_default_branches_and_never_forces(serv
     assert not [e for e in events(app) if e["event_type"] == "project.upstream_pushed"]
 
 
+async def test_a_result_for_a_host_without_pull_requests_goes_to_a_branch_of_its_own(server, remote, git_host, tmp_path):
+    """What Studio offers there: decided from what is recorded here, and done once that branch has the result."""
+    app, client = server
+    await client.put("/api/live/git-credentials", json={"host": git_host["host"], "token": TOKEN})
+    assert (await create(client, git_host["url"]))["outcome"] == "imported"
+    sched = app.state.scheduler
+
+    def work(name):
+        clone = tmp_path / name
+        subprocess.run(["git", "clone", "-q", str(bare(app)), str(clone)], check=True)
+        git(clone, "checkout", "-q", sched.get_project("shop")["integration_commit"])
+        sha = commit(clone, name)
+        git(clone, "push", "-q", "origin", f"HEAD:refs/heads/{name}")
+        sched.fast_forward_integration("shop", sha, "operator")
+        return sha
+
+    async def plan():
+        asked = len(git_host["seen"])
+        body = (await client.get("/api/live/projects/shop/delivery")).json()
+        assert len(git_host["seen"]) == asked  # the host is not asked for it
+        assert (body["kind"], body["available"], body["reason_code"]) == ("pull_request", False, "pr_other_host")
+        return body
+
+    own = {"branch": "bswat/agent-integration", "base": "trunk", "address": git_host["url"], "up_to_date": False}
+    body = await plan()
+    assert (body["ahead"], body["details"]["own_branch"], body["last"]) == (0, own, None)
+    first = work("one")
+    body = await plan()
+    assert (body["ahead"], body["details"]["own_branch"]) == (1, own)
+    (source,) = (await client.get("/api/live/projects/shop/sources")).json()["sources"]
+    said = source["delivery"]
+    assert (said["kind"], said["available"], said["branch"], said["base"]) == ("branch", True, own["branch"], "trunk")
+
+    await client.post("/api/live/projects/shop/upstream/push")
+    assert (await wait_job(client))["outcome"] == "pushed"
+    assert remote.head(own["branch"]) == first and remote.head("trunk") == remote.first
+    body = await plan()
+    assert body["details"]["own_branch"] == {**own, "up_to_date": True}
+    assert (body["last"]["kind"], body["last"]["branch"]) == ("push", own["branch"])
+
+    # More work waits again. Somebody brings it there by hand: the push finds it there, and that counts as delivered.
+    second = work("two")
+    assert (await plan())["details"]["own_branch"] == own
+    git(bare(app), "push", "-q", str(remote.bare), f"{second}:refs/heads/{own['branch']}")
+    for _ in range(2):
+        await client.post("/api/live/projects/shop/upstream/push")
+        assert (await wait_job(client))["outcome"] == "up_to_date"
+    assert (await plan())["details"]["own_branch"]["up_to_date"] is True
+    pushed = [e["payload"]["commit"] for e in events(app) if e["event_type"] == "project.upstream_pushed"]
+    assert pushed == [first, second]
+
+    # Squashed into the branch the project follows, it has arrived: once that is fetched, nothing is left to deliver.
+    git(remote.work, "checkout", "-q", "trunk")
+    git(remote.work, "fetch", "-q", str(remote.bare), own["branch"])
+    git(remote.work, "merge", "-q", "--squash", "FETCH_HEAD")
+    git(remote.work, "-c", "user.name=t", "-c", "user.email=t@example.test", "commit", "-q", "-m", "squashed")
+    git(remote.work, "push", "-q", str(remote.bare), "trunk")
+    await client.post("/api/live/projects/shop/sync")
+    assert (await wait_job(client))["outcome"] == "merged"
+    assert (await plan())["ahead"] == 0
+    assert (await client.get("/api/live/projects/shop/sync")).json()["ahead"] == 0
+
+    # Without a token the job says that somebody has to sign in, which the page turns into a question.
+    work("three")
+    await client.delete(f"/api/live/git-credentials/{git_host['host']}")
+    await client.post("/api/live/projects/shop/upstream/push")
+    refused = await wait_job(client)
+    assert (refused["outcome"], refused["code"]) == ("failed", "auth_required")
+
+
 async def test_upstream_actions_need_an_upstream(server, tmp_path):
     app, client = server
     from helpers import sample_project_cfg
@@ -622,3 +692,22 @@ async def test_a_project_is_not_deleted_while_an_upstream_job_runs(server, remot
         release.set()
         app.state.upstream_jobs.join("shop", 30)
     assert "upstream_running" not in (await client.get("/api/live/projects/shop/deletion")).text
+
+
+async def test_the_batch_of_an_upstream_project_is_the_agents_work_alone(server, remote, tmp_path):
+    """What a pull request would bring, before it is opened: not what the upstream got meanwhile, fetched or not."""
+    app, client = server
+    await create(client, str(remote.bare))
+    url = "/api/live/projects/shop/integration/diff"
+    assert (await client.get(url)).json()["files"] == []
+
+    work = tmp_path / "agent"
+    subprocess.run(["git", "clone", "-q", "-b", "agent/integration", str(bare(app)), str(work)], check=True)
+    head = commit(work, "ours.py")
+    git(work, "push", "-q", "origin", "HEAD:refs/heads/edit")
+    app.state.scheduler.fast_forward_integration("shop", head, "operator")
+    remote.add("theirs.py")
+    assert [f["path"] for f in (await client.get(url)).json()["files"]] == ["ours.py"]
+    await client.post("/api/live/projects/shop/upstream/sync")
+    assert (await wait_job(client))["outcome"] == "synced"
+    assert [f["path"] for f in (await client.get(url)).json()["files"]] == ["ours.py"]

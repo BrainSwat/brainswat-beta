@@ -1,15 +1,19 @@
 # 04. 状态机、自动验收合并与无人值守熔断规范
 
+> **这是早期的设计文档，留作背景。** 现在的结构见 [architecture.md](architecture.md)（英文）；与代码不一致的地方以代码为准。
+
 > 本文档定义多项目编排引擎的核心状态机、DAG 调度与冲突自愈流程、两级硬验收门禁、防失控安全护栏，以及审计事件与可插拔 Webhook 告警规范。
 
-
-> **与当前实现的对照（2026-12-21 按代码核对）**：本文是最初的目标设计，大部分已实现。下列各点以代码为准：
-> - 任务另有 `DROPPED`（操作员或 Brain 废弃，不合入、不解锁下游）。
-> - 批次状态 `DRAINING` 未实现；批次在等待 Brain、待操作员决定等状态的划分见 docs/12，自主档位（建议 / 半自动 / 全自动）决定派发与验收是否需要人。
+> 下文与现在的实现不同的地方：
+>
+> - 任务实际的状态是：`AWAITING_APPROVAL`（等操作员批准）、`BLOCKED_DEPS`、`QUEUED`、`LEASED`、`RUNNING`、`IN_REVIEW`、`MERGE_VERIFYING`、`MERGE_CONFLICT`、`NEEDS_DECISION`，以及四个终态 `ACCEPTED`、`CANCELLED`、`DROPPED`（废弃，不合入、不解锁下游）、`FAILED_EXHAUSTED`。§1 图里的其余状态没有单独实现；执行中到了哪一步记在租约的 `stage` 上。
+> - 批次的状态：进行中有 `PLANNING`、`ACTIVE`、`VERIFYING`（收尾检查）、`PAUSED_CIRCUIT_OPEN`、`PAUSED_ENVIRONMENT`（节点连续环境失败时暂停）；结束有 `COMPLETED`、`ABORTED`。`DRAINING` 未实现。
+> - 自主档位（建议 / 半自动 / 全自动）决定派发与验收是否需要人，见 [Brain 和自主档位](zh/guides/brain-and-autonomy.md)。
 > - 探索任务验收通过后是 `ACCEPTED` 但不合入：判断「已合入」要看有没有合并提交，不能只看状态。
-> - 批次的进行中状态现在是 `PLANNING`、`ACTIVE`、`VERIFYING`（收尾检查）、`PAUSED_CIRCUIT_OPEN`、`PAUSED_ENVIRONMENT`（节点连续环境失败时暂停）；结束状态是 `COMPLETED`、`ABORTED`。
-> - 边界另有两条：批次有时长上限（默认 8 小时，可在协作规则里改，最长 48 小时），到点后手上的任务做完、不再开始新的；托管 Brain 的一轮因为额度用完而结束不算失败，等到重置时间再试，次数有上限。
-> - 任务在等环境空出来（环境锁）期间不算卡住；只读类任务验收失败直接结束，不原样重试。
+> - 任务要的权限超过上限时留在队列里等操作员允许，不算失败，也不算卡住；等环境锁也不算卡住。
+> - 托管 Brain 的一轮因为额度用完而结束不算失败，等到重置时间再试，次数有上限。
+> - 只读类任务验收失败直接结束，不原样重试。
+
 ---
 
 ## 1. 任务状态机（Task State Machine）
@@ -103,7 +107,7 @@ Claude 在下发 `TaskSpec` 时，必须声明可机读的 `verification` 门禁
    - 真实代码变更（`git diff base_commit..task_branch`）是否符合任务边界、有无越界修改或删减测试。
 2. **受控自动合并至 `agent/integration`**：
    - Claude 调用 MCP `accept_and_merge_task`；
-   - Broker 在远端受控工作区执行合并（推荐默认 `--no-ff` 或按项目配置 `squash`，保留清晰任务边界 Commit Message：`[task:<task_id>][worker:<worker_id>] <title>`）；
+   - Broker 在远端受控工作区执行合并（推荐默认 `--no-ff` 或按项目配置 `squash`，保留清晰任务边界 Commit Message：标题就是任务标题，末尾用 `BrainSwat-Task:` 和 `BrainSwat-Agent:` 两行注明任务和执行者）；
    - **合并冲突自动自愈**：若 `git merge` 冲突，Broker 自动 `git merge --abort` 保持集成主干洁净，将任务置为 `MERGE_CONFLICT` 并回传冲突文件清单；Claude 立即派发一个以最新 `agent/integration` 为基线的定向 Rebase/冲突修复任务回本机执行器解决，**禁止强行覆盖**。
 3. **合并后验收（B22，项目配置 `post_merge_verification`）**：
    - 开启后，`accept_and_merge_task` 不直接推进集成分支：Broker 把合并结果推到候选分支 `agent/<project>/_verify/<check_id>`，任务进入 `MERGE_VERIFYING`，并把 `verify_merge` 诊断交给跑这次尝试的节点；
@@ -165,7 +169,7 @@ Claude 在下发 `TaskSpec` 时，必须声明可机读的 `verification` 门禁
 - `task.created` / `task.leased` / `task.progress` / `task.submitted` / `task.accepted` / `task.rejected` / `task.merge_conflict` / `task.failed_exhausted`
 - `worker.online` / `worker.offline` / `worker.lease_expired`
 - `brain.wakeup_started` / `brain.wakeup_finished` / `brain.wakeup_failed`
-- `brain.turn_started` / `brain.turn_failed` / `brain.turns_circuit_open`（Codex、AGY 托管 Brain 的逐轮唤醒，见 docs/12 §3.3）
+- `brain.turn_started` / `brain.turn_failed` / `brain.turns_circuit_open`（Codex、AGY 托管 Brain 的逐轮唤醒）
 
 ### 4.2 仓库内阶段 Markdown 战报
 

@@ -1,13 +1,16 @@
 # 01. 系统总体架构设计（Architecture Overview）
 
+> **这是早期的设计文档，留作背景。** 现在的结构见 [architecture.md](architecture.md)（英文）；与代码不一致的地方以代码为准。
+
 > 本文档定义**远端 Claude Code CLI（总设计师与调度大脑）**与**本机 Windows Codex / AGY（多执行器与本地构建验证节点）**之间的全自动无人值守多 Agent 协作架构。整套方案保持**实现语言无关**，以清晰边界、强契约协议和可验证门禁为核心设计原则。
 
+> 下文与现在的实现不同的地方：
+>
+> - 下文把两台电脑叫「远端」和「本机」。现在通常是一个 `bswat serve` 进程（Broker、网页、Git 网关、内置 Worker），一台电脑就能用；别的电脑用配对码或 Tailscale 配对加入。
+> - Brain（界面上叫「规划者」）不限于「远端 Claude」：Claude Code、Codex、AGY、DeepSeek Harness 都可以担任（§4.1）。平时由 Worker 按需逐轮唤起，空闲时不运行。操作员也可以不经 Brain 直接派发和验收。
+> - 合并由 Broker 执行（`accept_and_merge_task`），Brain 不直接推送集成分支；Git 网关在服务端拒绝写 `main` 与集成分支。
+> - Worker 与 Broker 之间没有 WebSocket，见 [03](03-control-plane-and-protocols.md)。
 
-> **与当前实现的对照（2026-12-21 按代码核对）**：本文是最初的目标设计，大部分已实现。下列各点以代码为准：
-> - 部署：通常是一台 Linux / WSL 机器上的一个 `bswat serve` 进程（Broker + Studio + Git 网关 + 内置 Worker；`ma serve` 留作别名），其他机器用配对码作为节点加入。两台机器经 Tailscale 协作已实测，Windows 上的 Worker 在一台全新机器上从零验收过（2026-12-19）。服务端只在 Linux / WSL 上运行过，macOS 没有测过。用法见 [README](../README.zh.md) 与 [快速上手](zh/quickstart.md)。
-> - Brain 不限于「远端 Claude」：任何 MCP 客户端都可担任（§4.1）。日常使用的是 Claude Code；Codex 试用过，还没有完整验收；AGY 当 Brain 没有跑过。无人值守时 Brain 由 Worker 按需逐轮唤起（托管），空闲时不运行。Studio 操作员也可以不经 Brain 直接派发与验收。
-> - 合并由 Broker 执行（`accept_and_merge_task`），Brain 不直接推送集成分支；Git 网关在服务端拒绝写 `main` 与集成分支。下方时序图已按现行工具名更新。
-> - 本文没有的部分：对话式运行中心、Studio 的运行与搭建两种模式、Brain 的职责与自主档位，用法见 [快速上手](zh/quickstart.md) 和 [Brain 和自主档位](zh/guides/brain-and-autonomy.md)。项目的代码来源与「交付 ↑ / 同步 ↓」见 [02](02-network-and-git-topology.md) 的对照说明；记忆见 [06](06-context-and-memory-protocol.md) 的对照说明；定时规则、探索任务、环境、文件预览、连接 GitHub 见 `docs/zh/guides/` 下的各篇指南。
 ---
 
 ## 1. 设计目标与已确认约束

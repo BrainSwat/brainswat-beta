@@ -543,6 +543,7 @@ const I18N_MESSAGES = {
     "timeline.escalatedWithSummary": "已升级等你验收：{summary}",
     "timeline.escalated": "已升级等你验收",
     "timeline.failedRetryableAttempt": "第 {n} 次未通过，将自动重试",
+    "timeline.permissionGranted": "你允许了它要的权限",
     "timeline.failedRetryable": "执行未通过，将自动重试",
     "timeline.quotaRerouted": "{from} 的额度用完了，改由 {to} 来做",
     "timeline.quotaStuck": "{from} 的额度用完了，任务在等重置；已建议 Brain 改派给 {to}",
@@ -1151,6 +1152,7 @@ const I18N_MESSAGES = {
     "timeline.escalatedWithSummary": "Escalated for review: {summary}",
     "timeline.escalated": "Escalated for review",
     "timeline.failedRetryableAttempt": "Attempt #{n} failed, will auto-retry",
+    "timeline.permissionGranted": "You allowed the permission it asked for",
     "timeline.failedRetryable": "Execution failed, will auto-retry",
     "timeline.quotaRerouted": "{from} ran out of quota; moved to {to}",
     "timeline.quotaStuck": "{from} ran out of quota and the task waits for the reset; suggested {to} to the Brain",
@@ -1397,6 +1399,9 @@ const I18N_EXTRA_PAIRS = {
   "cards.futureDayHour": ["{d}天{h}小时后", "in {d}d {h}h"],
   "cards.remainingUnknown": ["剩余额度未知", "Remaining quota unknown"],
   "cards.remainingPct": ["剩余 {pct}%", "{pct}% left"],
+  "cards.balance": ["余额 {amount}", "Balance {amount}"],
+  "ts.queue.balance": ["排队：{agent} 余额用完，等充值", "Queued: {agent} has no balance left and waits for a top-up"],
+  "inbox.agentQuota.noBalance": ["{agent} 余额用完，等充值", "{agent} has no balance left and waits for a top-up"],
   "cards.quotaRingAria": ["额度最紧的窗口：{label}", "Tightest quota window: {label}"],
   "cards.undelivered": ["{count} 个提交待交付", "{count} commit(s) to deliver"],
   "cards.noVerification": ["没有验收命令", "No verification command"],
@@ -1698,7 +1703,10 @@ const I18N_EXTRA_PAIRS = {
   "inspAgent.modelCustomPlaceholder": ["输入自定义模型 ID，回车生效", "Enter custom model ID, press Enter"],
   "inspAgent.effortLabel": ["推理强度 (Effort)", "Reasoning Effort"],
   "inspAgent.effortUnavailable": ["{cli} 不接受 {effort}，现在按 CLI 的默认强度运行。", "{cli} does not accept {effort}. The CLI is using its default effort."],
-  "inspAgent.effortAcp": ["ACP 没有推理强度设置。", "ACP has no reasoning effort setting."],
+  "inspAgent.effortNone": ["这个模型没有强度设置。", "This model has no effort setting."],
+  "inspAgent.effortNotRead": ["还没读到这个模型的强度档位。", "This model's effort levels have not been read yet."],
+  "inspAgent.effortNotOffered": ["这个模型没有 {effort}，现在用默认强度。需要的话重新选一档。", "This model has no {effort}; it runs with its default. Choose another level if you want one."],
+  "inspAgent.effortPending": ["{effort}（待确认模型是否支持）", "{effort} (not yet known whether the model offers it)"],
   "inspAgent.concurrencyLabel": ["并发上限", "Max concurrency"],
   "inspAgent.accountLabelLabel": ["账号标签", "Account label"],
   "inspAgent.accountLabelPlaceholder": ["例如 work 或 personal", "For example work or personal"],
@@ -2533,6 +2541,7 @@ const I18N_EXTRA_PAIRS = {
   "pd.preview.nested": ["跳过 {n} 个嵌套的 git 仓库：{list}。", "Skipping {n} nested git repositories: {list}."],
   "pd.preview.nestedGit": ["{n} 个子目录本身是独立的 git 仓库，这个提交里只有指向它们的链接，它们的文件不会导入：{list}。要导入其中的代码，单独导入那个目录。", "{n} subdirectories are git repositories of their own; this commit holds only links to them, so their files are not imported: {list}. To import that code, import the directory on its own."],
   "pd.preview.outsideLinks": ["跳过 {n} 个指向目录外的链接：{list}。", "Skipping {n} links that point outside the directory: {list}."],
+  "pd.preview.keyFiles": ["{n} 处密钥文件留在原处，不导入：{list}。", "{n} key files or folders stay where they are and are not imported: {list}."],
   "pd.preview.largest": ["最大的文件：{list}。", "Largest files: {list}."],
   "pd.preview.file": ["{path}（{size}）", "{path} ({size})"],
   "pd.preview.limits": ["这台节点的上限：{files} 个文件、{size}。", "This node's limits: {files} files, {size}."],
@@ -2540,6 +2549,7 @@ const I18N_EXTRA_PAIRS = {
   "pd.nodeRefusal.outside_roots": ["{path} 不在这台节点允许导入的目录里（{roots}）。要放开，在那台机器的 {settings_file} 里把它的上级目录加进 \"roots\"，不用重启。", "{path} is outside the directories this node allows importing from ({roots}). To allow it, add a parent directory to \"roots\" in {settings_file} on that machine; no restart needed."],
   "pd.nodeRefusal.worker_data": ["{path} 和 Worker 自己的数据目录 {worker_root} 重叠（那里有节点凭据），不能导入。", "{path} overlaps the Worker's own data directory {worker_root} (it holds the node's credentials) and cannot be imported."],
   "pd.nodeRefusal.not_found": ["那台机器上没有目录 {path}。", "There is no directory {path} on that machine."],
+  "pd.nodeRefusal.too_wide": ["{path} 是主目录或者整个磁盘，不能当成一个项目。填里面放代码的那个文件夹。", "{path} is a home folder or a whole drive, not one project. Enter the folder inside it that holds the code."],
   "pd.nodeRefusal.settings_invalid": ["节点的导入设置文件有误：{reason}", "The node's import settings file is invalid: {reason}"],
   "pd.nodeRefusal.over_limit": ["共 {file_count} 个文件、{size}，超过这台节点的上限（{max_files} 个文件、{maxSize}）。把构建产物、依赖和数据加进 .gitignore 后再预览，或在 {settings_file} 里调高 \"max_files\" / \"max_bytes\"。", "{file_count} files, {size}: over this node's limit ({max_files} files, {maxSize}). Add build output, dependencies and data to .gitignore and preview again, or raise \"max_files\" / \"max_bytes\" in {settings_file}."],
   "pd.nodeRefusal.over_limit_git": ["共 {file_count} 个文件、{size}（含历史），超过这台节点的上限（{max_files} 个文件、{maxSize}）。可在 {settings_file} 里调高 \"max_files\" / \"max_bytes\"。", "{file_count} files, {size} (with history): over this node's limit ({max_files} files, {maxSize}). You can raise \"max_files\" / \"max_bytes\" in {settings_file}."],
@@ -2616,6 +2626,8 @@ const I18N_EXTRA_PAIRS = {
   "chat.card.scopeOverride": ["「{title}」改了范围外的 {count} 个文件，你同意了", "“{title}” changed {count} files outside its scope, and you approved them"],
   "chat.card.needsDecision": ["「{title}」需要你决定", "“{title}” needs your decision"],
   "chat.card.mergeConflict": ["「{title}」合入时冲突", "“{title}” hit a merge conflict"],
+  "chat.card.permissionGranted": ["你允许了「{title}」要的权限", "You allowed the permission “{title}” asked for"],
+  "chat.card.attemptFailed": ["「{title}」第 {n} 次没做成，会再试", "Attempt {n} of “{title}” failed; it tries again"],
   "chat.card.taskFailed": ["「{title}」重试用完仍失败", "“{title}” failed after all retries"],
   "chat.card.paused": ["批次暂停", "Run paused"],
   "chat.card.pausedWith": ["批次暂停：{summary}", "Run paused: {summary}"],
@@ -2689,7 +2701,7 @@ const I18N_EXTRA_PAIRS = {
   "chat.overviewMeta": ["{status} · 已合入 {accepted}/{total}", "{status} · merged {accepted}/{total}"],
   "chat.overviewArchived": ["这个批次已归档：勾选「显示已归档」后可以查看详情", "This run is archived: tick “Show archived” to see its details"],
   "chat.newIntroTitle": ["和 Brain 聊聊", "Talk with the Brain"],
-  "chat.newIntroDesc": ["「发送」是纯聊天：Brain 只读，可以问代码、讨论方案、查状态。要动手时写下目标点「开工」，Brain 会在这个对话里建批次、派任务。", "“Send” is a plain chat: the Brain only reads, so ask about code, plans or status. To make changes, write the goal and click “Start work”: the Brain starts a run in this conversation and dispatches tasks."],
+  "chat.newIntroDesc": ["问代码、讨论方案、查状态，或者直接说要做什么：Brain 会自己判断，只是问就回答，要动手就在这个对话里建批次、派任务。点「开工」就不用它判断。", "Ask about code, plans or status, or say what you want done: the Brain answers a question, and for work it starts a run in this conversation and dispatches tasks. “Start work” starts the run without that choice."],
   "chat.pickTitle": ["选一个对话", "Pick a conversation"],
   "chat.pickDesc": ["从左边选一个对话，或点「新对话」", "Pick one on the left, or click “New chat”"],
   "chat.loading": ["正在读取…", "Loading…"],
@@ -2718,7 +2730,7 @@ const I18N_EXTRA_PAIRS = {
   "chat.verifyNone": ["未设置", "not set"],
   "chat.verifyDefault": ["项目默认", "project default"],
   "chat.sendBtn": ["发送", "Send"],
-  "chat.sendTitle": ["纯聊天：Brain 只读，不改代码、不派任务", "Plain chat: the Brain only reads; no code changes, no tasks"],
+  "chat.sendTitle": ["发给 Brain：只是问它就回答，要做事它就开工", "To the Brain: it answers a question, and begins when you ask for work"],
   "chat.needText": ["先写点什么", "Type something first"],
   "chat.needGoal": ["先在输入框里写下要做什么，作为开工的目标", "Write what to do first: it becomes the run's goal"],
   "chat.sendFailed": ["发送失败：{message}", "Sending failed: {message}"],
@@ -2785,6 +2797,8 @@ const I18N_EXTRA_PAIRS = {
   "sync.does.upstream": ["从 {url} 取回 {branch} 的 {n} 个新提交，带进 {integration}", "Fetch {n} new commit(s) of {branch} from {url} and bring them into {integration}"],
   "sync.does.upstream_unknown": ["从 {url} 取回 {branch} 的新提交，带进 {integration}", "Fetch the new commits of {branch} from {url} and bring them into {integration}"],
   "sync.does.local_folder": ["{path} 里的文件变了：给它拍一个新快照（不写这个文件夹），带进 {integration}", "The files in {path} changed: take a new snapshot of it (the folder is not written) and bring it into {integration}"],
+  "sync.does.several": ["把这些地方的新代码一起带进 {integration}：{places}", "Bring the new code of these places into {integration} together: {places}"],
+  "sync.does.several_unknown": ["把每个地方的新代码一起带进 {integration}（远端有没有，要问了才知道）", "Bring the new code of every place into {integration} together (a remote place is asked only then)"],
   "sync.does.node_git": ["让节点 {node} 把 {path} 里的新提交带进 {integration}（有多少，要问了节点才知道）", "Have node {node} bring the new commits in {path} into {integration} (only the node can tell how many)"],
   "sync.does.node_folder": ["让节点 {node} 给 {path} 拍一个新快照（不写这个文件夹），有变化就带进 {integration}", "Have node {node} take a new snapshot of {path} (the folder is not written) and bring any change into {integration}"],
   "sync.why.up_to_date": ["{integration} 已经有基线的全部改动", "{integration} already has every change of the baseline"],
@@ -3239,6 +3253,28 @@ const I18N_MEMORY_PAIRS = {
   "inbox.action.keep_note": ["只留在本项目", "Keep in this project"],
 };
 for (const [k, pair] of Object.entries(I18N_MEMORY_PAIRS)) {
+  I18N_MESSAGES.zh[k] = pair[0];
+  I18N_MESSAGES.en[k] = pair[1];
+}
+
+const I18N_PERMISSION_PAIRS = {
+  "inbox.permission.title": ["等你同意权限：{task}", "Waits for your permission: {task}"],
+  "inbox.permission.aboveCeiling": ["{agent} 要：{level}；你给它的上限是：{ceiling}", "{agent} asks to: {level}. Your limit for it: {ceiling}"],
+  "inbox.permission.notSupported": ["{agent} 在它那台电脑上做不到：{level}", "{agent} cannot do this on its computer: {level}"],
+  "inbox.permission.gaps": ["{agent} 那台电脑上保证不了：{gaps}", "Not guaranteed on the computer of {agent}: {gaps}"],
+  "inbox.permission.level.read": ["只看不改", "look and change nothing"],
+  "inbox.permission.level.edit": ["改项目里的代码，不联网", "change the project's code, no network"],
+  "inbox.permission.level.edit_net": ["改项目里的代码，可以联网", "change the project's code, with network"],
+  "inbox.permission.level.full": ["不受限制地使用那台电脑", "use that computer without limits"],
+  "inbox.permission.gap.write": ["不改项目外的文件", "no changes outside the project"],
+  "inbox.permission.gap.change": ["不改文件", "no file changes"],
+  "inbox.permission.gap.network": ["它跑的命令不联网", "no network for the commands it runs"],
+  "inbox.permission.gap.unknown": ["任何限制（那台电脑上的 BrainSwat 太旧）", "any limit (BrainSwat on that computer is too old)"],
+  "inbox.action.allow": ["允许", "Allow"],
+  "inbox.action.lower": ["按上限做", "Run within the limit"],
+  "inbox.action.allow_continue": ["允许并接着做", "Allow and go on"],
+};
+for (const [k, pair] of Object.entries(I18N_PERMISSION_PAIRS)) {
   I18N_MESSAGES.zh[k] = pair[0];
   I18N_MESSAGES.en[k] = pair[1];
 }

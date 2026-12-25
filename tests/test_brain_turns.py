@@ -1,21 +1,24 @@
 """Managed Brain prompts on the Broker and Worker turns through fake CLIs and real adapters."""
 
 import json
+import os
 import sys
 import time
 import tomllib
+from pathlib import Path
 
 import pytest
 
-from helpers import make_report, python_cli, sample_task
+from helpers import NO_GAPS, make_report, python_cli, sample_task
 from ma_brain import mcp_server
-from ma_broker.scheduling.brain_turns import brain_turn_prompt
+from ma_broker.scheduling.brain_turns import OPERATOR_WORDS, OWN_WORK_WAITS, WHEN_TO_SPEAK, brain_turn_prompt
 from ma_broker.scheduling.common import ACTIONABLE_EVENT_TYPES
 from ma_core.config import utc_now_iso
 from ma_core.messages import use_lang
 from ma_worker.adapters.agy_adapter import AgyCliOrSdkAdapter
 from ma_worker.adapters.claude_code_adapter import ClaudeCodeCliAdapter
 from ma_worker.adapters.codex_adapter import CodexCliAdapter
+from ma_worker.adapters.dsh_adapter import DshAdapter
 from ma_worker.brain_provision import store_brain_token
 from ma_worker.brain_turns import run_brain_turn
 from test_brains import OTHER, PROJECT, create_brain
@@ -96,6 +99,39 @@ def test_turn_prompt_names_the_project_the_turn_is_about_and_asks_for_a_short_en
         assert prompt.splitlines()[-1].endswith("end with one short line and do not repeat it.")
 
 
+def test_a_turn_says_how_to_write_to_the_operator_and_what_waits_for_them():
+    """After an event turn planners answered a Chinese user in English and in this system's own terms, and tried to
+    accept their own agent's work, which the Broker refuses."""
+    for prompt in (brain_turn_prompt([PROJECT], [], 7, wake=True), brain_turn_prompt([PROJECT], [], 7, wake=False, direct=True),
+                   brain_turn_prompt([PROJECT], [], 7, wake=True, conversation_id="conv-1", chat="propose")):
+        assert OPERATOR_WORDS in prompt.splitlines() and OWN_WORK_WAITS not in prompt
+        assert (WHEN_TO_SPEAK in prompt) == ("directly to the agents" not in prompt), "a direct task gets no report"
+    assert OWN_WORK_WAITS in brain_turn_prompt([PROJECT], [], 7, wake=True, own_work_waits=True).splitlines()
+
+
+async def test_a_turn_knows_whether_its_own_agents_work_waits_for_the_operator(broker, tmp_path, monkeypatch):
+    scheduler = await _managed_turn_brain(broker, tmp_path, "codex")
+    monkeypatch.setattr(scheduler, "_queue_brain_quota_refreshes", lambda *_, **__: ([], []))  # no reading to wait for
+
+    def waits():
+        with scheduler.storage.transaction() as conn:
+            brain = dict(conn.execute("SELECT * FROM brains WHERE brain_id = ?", (BRAIN,)).fetchone())
+            return scheduler._own_work_waits_in_tx(conn, brain, [PROJECT])
+
+    scheduler.set_topology_policy(PROJECT, {
+        "brain_dispatch": {BRAIN: ["other"]}, "agent_access": {BRAIN: {"directory_permission": "worktree-rw"}}})
+    assert not waits()  # it may only give work to others
+    scheduler.update_brain_config(BRAIN, allow_self_edit=True)
+    assert waits()
+    scheduler.post_operator_message(BRAIN, PROJECT, "Do it")
+    (turn,) = scheduler.schedule_brain_turns()
+    assert OWN_WORK_WAITS in _payload(scheduler, turn)["prompt"]
+    scheduler.update_brain_config(BRAIN, self_approve_after_review=True)
+    assert not waits()  # another agent's review is the way there
+    scheduler.update_brain_config(BRAIN, self_approve_after_review=False, allow_self_approve=True)
+    assert not waits()
+
+
 @pytest.fixture
 def fake_cli(tmp_path, monkeypatch):
     script = tmp_path / "fake-cli"
@@ -110,7 +146,8 @@ root = Path(os.environ["FAKE_TURN_STATE"])
 state = json.loads((root / "responses.json").read_text())
 stdin = "" if sys.stdin is None or sys.stdin.isatty() else sys.stdin.read()
 with (root / "calls.jsonl").open("a") as log:
-    log.write(json.dumps({"args": sys.argv[1:], "cwd": os.getcwd(), "stdin": stdin}) + "\\n")
+    log.write(json.dumps({"args": sys.argv[1:], "cwd": os.getcwd(), "stdin": stdin,
+                         "advisor_off": os.environ.get("CLAUDE_CODE_DISABLE_ADVISOR_TOOL")}) + "\\n")
 time.sleep(state.get("sleep", 0))
 for line in state.get("lines", []):
     print(line, flush=True)
@@ -187,6 +224,38 @@ async def test_a_failed_turn_shows_the_last_line_even_after_long_warnings(fake_c
     result = await turn(CodexCliAdapter(BRAIN, codex_bin=str(script)), "codex")
     assert result["turn_detail"].startswith("codex exited with code 1: …")
     assert result["turn_detail"].endswith("Not inside a trusted directory") and len(result["turn_detail"]) <= 300
+
+
+def _claude_retry(attempt, status):
+    return json.dumps({"type": "system", "subtype": "api_retry", "attempt": attempt, "max_retries": 10,
+                       "error_status": status, "error": "authentication_failed"})
+
+
+# The Claude Code lines were recorded with 2.1.358 against a stand-in that answers 401 and 403, and without a sign-in.
+_CLAUDE_REFUSED = [
+    json.dumps({"type": "assistant", "error": "authentication_failed", "is_api_error_message": True,
+                "message": {"content": [{"type": "text", "text": "API Error: 403 Request not allowed"}]}}),
+    json.dumps({"type": "result", "subtype": "success", "is_error": True, "result": "API Error: 403 Request not allowed"}),
+]
+
+
+@pytest.mark.parametrize("cli, lines, code, sign_in", [
+    ("claude_code", _CLAUDE_REFUSED, 1, True),
+    ("claude_code", [_claude_retry(n, 401) for n in range(1, 11)], 1, True),
+    ("claude_code", [_claude_retry(1, 401), json.dumps({"type": "result", "result": "ok"})], 0, None),  # renewed by itself
+    ("claude_code", [_claude_retry(n, 529) for n in range(1, 11)], 1, None),
+    ("codex", [json.dumps({"type": "error", "message": "unexpected status 401 Unauthorized: Missing bearer"})], 1, True),
+    ("codex", ["Not logged in"], 1, True),
+    ("codex", ["error: test_login expects 'authentication failed' " + "x" * 300], 1, None),  # a program's own output
+    ("codex", ["stream disconnected"], 1, None),
+], ids=["claude-403", "claude-401", "claude-renewed", "claude-busy", "codex-401", "codex-signed-out", "codex-long", "codex-other"])
+async def test_a_turn_reports_that_its_sign_in_was_not_accepted(fake_cli, cli, lines, code, sign_in):
+    script, _, respond, _, turn = fake_cli
+    adapter = (CodexCliAdapter(BRAIN, codex_bin=str(script)) if cli == "codex"
+               else ClaudeCodeCliAdapter(BRAIN, claude_bin=str(script)))
+    respond(lines=lines, code=code)
+    result = await turn(adapter, cli)
+    assert (result["turn_state"], result.get("sign_in")) == ("FAILED" if code else "IDLE", sign_in)
 
 
 async def test_agy_turn_resumes_with_the_prompt_argument(fake_cli):
@@ -320,16 +389,28 @@ _TURN_STREAMS = {
         {"event": "step_update", "step_update": {"step_index": 3, "step_type": "mcp", "state": "DONE", "tool_call": "?"}},
         {"event": "result", "result": {"status": "DONE", "response": "派了 2 个任务\n见批次"}},
     ],
+    "dsh": [  # recorded from dsh 0.3.0-rc.4 with a stand-in for DeepSeek's API
+        {"type": "session", "sessionId": "session-1", "cwd": "/w"},
+        {"type": "text", "text": "先看快照"},
+        {"type": "tool_call", "callId": "toolu_1", "tool": "mcp__ma-broker__get_project_snapshot", "input": {"project_id": "shop"}},
+        {"type": "tool_result", "callId": "toolu_1", "status": "completed", "result": "{}"},
+        {"type": "text", "text": "派了 2 个任务\n见批次"},
+        {"type": "status", "phase": "turn_end", "turn": 1, "reason": {"kind": "completed"}},
+        {"type": "final", "sessionId": "session-1", "reason": {"kind": "completed"}, "text": "派了 2 个任务\n见批次"},
+    ],
 }
 
 
 @pytest.mark.parametrize("cli", sorted(_TURN_STREAMS))
-async def test_a_turn_reports_its_last_message_with_the_steps_before_it(fake_cli, cli):
+async def test_a_turn_reports_its_last_message_with_the_steps_before_it(fake_cli, tmp_path, cli):
     """F55: the turn's last message is its reply; earlier messages and tool calls are its steps, one line each."""
     script, _, respond, _, turn = fake_cli
     adapter = {"codex": CodexCliAdapter(BRAIN, codex_bin=str(script)),
                "claude_code": ClaudeCodeCliAdapter(BRAIN, claude_bin=str(script)),
-               "agy": AgyCliOrSdkAdapter(BRAIN, agy_bin=str(script))}[cli]
+               "agy": AgyCliOrSdkAdapter(BRAIN, agy_bin=str(script)),
+               "dsh": DshAdapter(BRAIN, dsh_bin=str(script))}[cli]
+    if cli == "dsh":
+        store_brain_token(tmp_path / "worker", BRAIN, "secret-token")
     respond(lines=[json.dumps(evt) for evt in _TURN_STREAMS[cli]])
     result = await turn(adapter, cli)
     tool = "🔧 ma-broker.get_project_snapshot" if cli == "agy" else "🔧 MCP `ma-broker.get_project_snapshot`"
@@ -339,6 +420,18 @@ async def test_a_turn_reports_its_last_message_with_the_steps_before_it(fake_cli
     respond(lines=[json.dumps(evt) for evt in _TURN_STREAMS[cli][:2]], code=1)
     failed = await turn(adapter, cli)
     assert failed["turn_state"] == "FAILED" and "turn_reply" not in failed, "only a finished turn has a reply"
+
+
+@pytest.mark.parametrize("cli, set_by_user, expected", [("claude_code", None, "1"), ("claude_code", "0", "0"), ("codex", None, None)])
+async def test_a_claude_planner_runs_without_the_advisor_unless_the_environment_says_otherwise(
+    fake_cli, tmp_path, monkeypatch, cli, set_by_user, expected,
+):
+    monkeypatch.delenv("CLAUDE_CODE_DISABLE_ADVISOR_TOOL", raising=False)
+    if set_by_user is not None:
+        monkeypatch.setenv("CLAUDE_CODE_DISABLE_ADVISOR_TOOL", set_by_user)
+    script, _, _, calls, turn = fake_cli
+    await turn(ClaudeCodeCliAdapter(BRAIN, claude_bin=str(script)) if cli == "claude_code" else CodexCliAdapter(BRAIN, codex_bin=str(script)), cli)
+    assert calls()[-1]["advisor_off"] == expected
 
 
 def test_a_turn_report_keeps_one_line_steps_the_last_ones_and_a_reply_cut_like_a_card():
@@ -369,7 +462,12 @@ async def test_claude_turn_uses_scoped_mcp_and_resumes_only_when_given_a_session
     assert "--bg" not in args and "--strict-mcp-config" in args
     config = workdir / ".mcp.json"
     assert args[args.index("--mcp-config") + 1] == str(config)
-    assert f"file:{token_file}" in json.loads(config.read_text())["mcpServers"]["ma-broker"]["args"]
+    shared = json.loads(config.read_text())["mcpServers"]["ma-broker"]
+    assert f"file:{token_file}" in shared["args"]
+    # The turn's own copy, named after the project's, keeps the planner's tools out of the tool search; other sessions
+    # in this directory read the project's file and must not get twenty tool definitions up front.
+    own = json.loads(Path(args[args.index("--mcp-config") + 2]).read_text())
+    assert own == {"mcpServers": {"ma-broker": {**shared, "alwaysLoad": True}}} and "alwaysLoad" not in shared
     assert args[args.index("--permission-mode") + 1] == "dontAsk"
     assert args[args.index("--allowedTools") + 1] == "mcp__ma-broker"
     assert args[args.index("--disallowedTools") + 1:][:3] == ["Edit", "Write", "NotebookEdit"]
@@ -380,6 +478,100 @@ async def test_claude_turn_uses_scoped_mcp_and_resumes_only_when_given_a_session
     else:
         assert "--resume" not in args
     assert call["stdin"] == "handle #7"
+
+
+@pytest.fixture
+def dsh_turn(fake_cli, tmp_path, monkeypatch):
+    script, _, respond, _, turn = fake_cli
+    for name in [n for n in os.environ if n.startswith("DEEPSEEK_")]:
+        monkeypatch.delenv(name)
+    monkeypatch.setenv("DSH_HOME", str(tmp_path / "dsh-home"))
+    token = store_brain_token(tmp_path / "worker", BRAIN, "secret-token")
+
+    async def run(lines, code=0, **fields):
+        respond(lines=[line if isinstance(line, str) else json.dumps(line) for line in lines], code=code)
+        return await turn(DshAdapter(BRAIN, dsh_bin=str(script)), "dsh", broker_url="http://b:1", **fields)
+
+    return token, run
+
+
+@pytest.mark.parametrize("session_id", ["", "session-1"])
+async def test_a_deepseek_harness_turn_is_read_only_and_brings_its_own_server(fake_cli, tmp_path, dsh_turn, session_id):
+    token, run = dsh_turn
+    result = await run(_TURN_STREAMS["dsh"], session_id=session_id)
+    assert (result["turn_state"], result["session_id"]) == ("IDLE", "session-1")
+    (call,) = fake_cli[3]()
+    overlay = tmp_path / "worker" / "brain_turns" / BRAIN / "dsh-overlay.json"
+    assert call["args"] == [
+        "--profile", "headless", "--patch", str(overlay.resolve()), "--json", "--permission-mode", "read-only",
+        "--approval-policy", "never", *(["--session-id", session_id] if session_id else []), "-",
+    ]
+    assert call["stdin"] == "handle #7"
+    rows = json.loads(overlay.read_text(encoding="utf-8"))
+    ((server,),) = [row["insert"] for row in rows if "insert" in row]
+    config = server["config"]
+    assert config["command"] == sys.executable and config["args"][-2:] == ["--brain-token-ref", f"file:{token}"]
+    assert "http://b:1" in config["args"] and config["env"]["PYTHONPATH"]
+    assert config["toolCallTimeoutMs"] == 330_000  # longer than the longest wait for events
+    # Agents of its own would use the account without showing in any usage it reports.
+    off = {row["id"] for row in rows if row.get("disabled")}
+    assert {"tool-subagent", "tool-subagent-fork", "tool-workflow"} <= off
+    assert "secret-token" not in json.dumps(call) + overlay.read_text(encoding="utf-8")
+
+
+async def test_a_deepseek_harness_turn_reports_its_tokens_and_a_compaction(dsh_turn):
+    _, run = dsh_turn
+
+    def step(read, cached):
+        return {"type": "status", "phase": "step_end", "usage": {
+            "inputTokens": read, "outputTokens": 5, "cacheReadTokens": cached, "cacheWriteTokens": 100}}
+
+    final = _TURN_STREAMS["dsh"][-1]
+    result = await run([step(1000, 70000), step(2000, 71000), final])
+    assert (result["context_start_tokens"], result["context_tokens"]) == (71100, 73100)
+    assert result["turn_usage"] == {"input_tokens": 3000, "cache_read_tokens": 141000, "cache_write_tokens": 200, "output_tokens": 10, "num_turns": 1}
+    assert "context_compacted" not in result
+    assert (await run([step(1000, 70000), step(9000, 0), final]))["context_compacted"] is True
+
+
+@pytest.mark.parametrize("lines, detail", [
+    (["dsh: warning: 1 entry did not activate", "mcp-ma-broker (@deepseek-ai/dsh-mcp-client): Error: mcp-client(ma-broker): "
+      "initial connection or tool synchronization failed", *_TURN_STREAMS["dsh"]], "ma-broker"),
+    ([{"type": "final", "sessionId": "session-1", "text": "", "reason": {
+        "kind": "error", "error": {"message": "Insufficient Balance", "code": "QUOTA", "status": 402}}}], "Top it up"),
+    ([{"type": "final", "sessionId": "session-1", "text": "", "reason": {
+        "kind": "error", "error": {"message": "bad key", "code": "AUTH", "status": 401}}}], "dsh web"),
+    ([{"type": "tool_result", "callId": "c", "status": "error", "result": "Error: no sandbox backend is usable",
+       "error": {"name": "SandboxUnavailableError", "code": "SANDBOX_UNAVAILABLE"}}, _TURN_STREAMS["dsh"][-1]], "let another agent plan"),
+], ids=["no tools", "balance", "login", "sandbox"])
+async def test_a_deepseek_harness_turn_that_could_not_work_fails_and_says_why(dsh_turn, lines, detail):
+    """Without its tools or its shell the harness goes on and ends as completed; a balance has no reset to wait for."""
+    _, run = dsh_turn
+    result = await run(lines)
+    assert result["turn_state"] == "FAILED" and detail in result["turn_detail"]
+    assert "quota" not in result and "turn_reply" not in result
+
+
+async def test_a_deepseek_harness_turn_whose_session_is_gone_goes_on_in_a_new_one(fake_cli, tmp_path, dsh_turn):
+    """Otherwise every later turn would fail on the same session until the operator resets it."""
+    script, _, _, calls, _ = fake_cli
+    gone = {"type": "error", "message": 'session "session-0" does not exist; omit --session-id to start a new Session'}
+    script.write_text(script.read_text(encoding="utf-8").replace(
+        'for line in state.get("lines", []):',
+        f"if '--session-id' in sys.argv:\n    print({json.dumps(gone)!r})\n    sys.exit(1)\nfor line in state.get(\"lines\", []):",
+    ), encoding="utf-8")
+    result = await dsh_turn[1](_TURN_STREAMS["dsh"], session_id="session-0")
+    assert (result["turn_state"], result["session_id"]) == ("IDLE", "session-1")
+    assert [("--session-id" in call["args"], call["stdin"]) for call in calls()] == [(True, "handle #7"), (False, "handle #7")]
+    assert result["context_compacted"] is True  # so the Broker gives the new session the Brain instructions
+    assert "cannot be continued" in result["turn_steps"][0] and result["turn_step_messages"]
+
+
+async def test_a_deepseek_harness_turn_without_an_activation_on_this_computer_does_not_start(fake_cli, dsh_turn):
+    token, run = dsh_turn
+    token.unlink()
+    result = await run(_TURN_STREAMS["dsh"])
+    assert result["turn_state"] == "FAILED" and "activate it first" in result["turn_detail"] and not fake_cli[3]()
 
 
 async def test_claude_turn_keeps_the_quota_it_reports(fake_cli):
@@ -525,7 +717,7 @@ def test_session_changed_is_bookkeeping_only():
     assert "brain.session_changed" not in ACTIONABLE_EVENT_TYPES
 
 
-@pytest.mark.parametrize("executor", ["codex", "agy", "claude_code"])
+@pytest.mark.parametrize("executor", ["codex", "agy", "claude_code", "dsh"])
 async def test_planning_request_first_opens_a_new_session(broker, tmp_path, executor):
     scheduler = await _managed_turn_brain(broker, tmp_path, executor)
     assert _session_changes(scheduler) == [(None, "sess-1", "worker_reported")]
@@ -547,7 +739,7 @@ async def test_planning_request_first_opens_a_new_session(broker, tmp_path, exec
     assert scheduler.schedule_brain_turns() == [], "session bookkeeping does not wake the Brain"
 
 
-@pytest.mark.parametrize("executor", ["codex", "agy", "claude_code"])
+@pytest.mark.parametrize("executor", ["codex", "agy", "claude_code", "dsh"])
 async def test_planning_request_after_other_events_waits_for_the_next_turn(broker, tmp_path, executor):
     scheduler = await _managed_turn_brain(broker, tmp_path, executor)
     scheduler.post_operator_message(BRAIN, PROJECT, "status?")
@@ -566,7 +758,7 @@ async def test_planning_request_after_other_events_waits_for_the_next_turn(broke
     assert f"run.planning_requested {run_id}" in payload["prompt"]
 
 
-@pytest.mark.parametrize("executor", ["codex", "agy", "claude_code"])
+@pytest.mark.parametrize("executor", ["codex", "agy", "claude_code", "dsh"])
 async def test_retry_after_a_failed_planning_turn_keeps_its_session(broker, tmp_path, executor):
     scheduler = await _managed_turn_brain(broker, tmp_path, executor)
     _plan(scheduler)
@@ -577,6 +769,27 @@ async def test_retry_after_a_failed_planning_turn_keeps_its_session(broker, tmp_
     (retry,) = scheduler.schedule_brain_turns(now_ts=time.time() + 120)
     assert _payload(scheduler, retry)["session_id"] == "sess-new", "a retry continues the failed turn's session"
     assert "run.planning_requested" in _payload(scheduler, retry)["prompt"]
+
+
+async def test_a_planner_rests_only_after_a_turn_that_ended_well_with_nothing_left_to_read(broker, tmp_path):
+    scheduler = await _managed_turn_brain(broker, tmp_path, "claude_code")
+
+    def rests() -> bool:
+        (brain,) = scheduler.list_brains()
+        return brain["rests_since"] is not None
+
+    assert not rests(), "no batch is open"
+    _plan(scheduler)
+    assert not rests(), "it has not read the goal"
+    (planning,) = scheduler.schedule_brain_turns()
+    assert not rests()
+    _finish(scheduler, planning, ok=False, session_id="sess-2")
+    assert not rests()
+    (retry,) = scheduler.schedule_brain_turns(now_ts=time.time() + 120)
+    _finish(scheduler, retry, session_id="sess-2")
+    assert rests(), "it asked back instead of handing out work"
+    scheduler.post_operator_message(BRAIN, PROJECT, "the start page")
+    assert not rests()
 
 
 # F54: one session per conversation. A turn handles one conversation's events (or the Brain's events outside
@@ -594,6 +807,86 @@ def _conversation_session(scheduler, conversation_id):
 
 def _conversation(scheduler):
     return scheduler.create_conversation(project_id=PROJECT, brain_id=BRAIN)["conversation_id"]
+
+
+async def test_a_conversation_goes_on_with_another_planner_which_knows_what_was_said(broker, tmp_path):
+    app, studio, _, operator = broker
+    scheduler = await _managed_turn_brain(broker, tmp_path, "codex")
+    other = "planner-two"
+    await create_brain(studio, operator, other, [PROJECT])
+    talk = _conversation(scheduler)
+    kinds = lambda: [(c["kind"], c.get("brain_id"), c.get("text")) for c in scheduler.conversation_feed(talk)["cards"]]
+    url = f"/api/live/conversations/{talk}"
+
+    scheduler.post_conversation_message(talk, "能加折扣吗")
+    (turn,) = scheduler.schedule_brain_turns()
+    refused = await studio.patch(url, headers=operator, json={"brain_id": other})
+    assert refused.status_code == 409 and scheduler.get_conversation(talk)["brain_id"] == BRAIN, "it is answering"
+    _finish(scheduler, turn, session_id="conv-old", turn_reply="能，改 2 个文件", turn_steps=STEPS, turn_step_count=2)
+    reply = next(c for c in scheduler.conversation_feed(talk)["cards"] if c["kind"] == "brain_reply")
+
+    scheduler.post_conversation_message(talk, "那就按这个做")  # its planner never gets to read this one
+    changed = await studio.patch(url, headers=operator, json={"brain_id": other})
+    assert changed.status_code == 200 and changed.json()["brain_id"] == other, changed.text
+    assert kinds() == [
+        ("operator_message", None, "能加折扣吗"), ("brain_reply", BRAIN, "能，改 2 个文件"),
+        ("operator_message", None, "那就按这个做"), ("planner_changed", other, None),
+    ], "said once, by whom, and where it changed hands"
+    assert scheduler.schedule_brain_turns() == [], "the planner before it does not answer any more"
+    row = scheduler.storage.query_one("SELECT session_id, instructions_hash FROM conversations WHERE conversation_id = ?", (talk,))
+    assert tuple(row) == (None, None) or (row["session_id"], row["instructions_hash"]) == (None, None)
+    with scheduler.storage.transaction() as conn:
+        brain = dict(conn.execute("SELECT * FROM brains WHERE brain_id = ?", (other,)).fetchone())
+        (event,) = scheduler._brain_turn_backlog(conn, brain, 10**9)
+        told = scheduler._carried_context_in_tx(conn, talk)
+    assert event["event_type"] == "brain.message" and event["payload"]["text"] == "那就按这个做"
+    assert "- The planner before you: 能，改 2 个文件" in told and "- Operator: 那就按这个做" in told
+    answer = scheduler.reply_from_brain(other, PROJECT, "好，我来", in_reply_to=event["payload"]["message_id"])
+    assert answer["conversation_id"] == talk and kinds()[-1] == ("brain_reply", other, "好，我来")
+    scheduler.mark_brain_messages_read(answer["message_id"])
+    assert scheduler.get_conversation(talk)["unread"] == 0, "what the planner before it said is read too"
+    assert reply["brain_id"] == BRAIN
+
+    run = scheduler.start_conversation_run(talk, goal="加折扣")["run"]
+    assert run["owner_brain_id"] == other
+    assert (await studio.patch(url, headers=operator, json={"brain_id": BRAIN})).status_code == 409, "its batch is open"
+    unchanged = await studio.patch(url, headers=operator, json={"title": "折扣", "brain_id": other})
+    assert unchanged.status_code == 200 and [k for k, *_ in kinds()].count("planner_changed") == 1
+
+
+async def test_a_batch_goes_to_another_planner_only_while_the_computer_of_its_own_one_is_gone(broker, tmp_path):
+    app, studio, _, operator = broker
+    scheduler = await _managed_turn_brain(broker, tmp_path, "codex")
+    other = "planner-two"
+    await create_brain(studio, operator, other, [PROJECT])
+    talk = _conversation(scheduler)
+    run_id = scheduler.start_conversation_run(talk, goal="加折扣")["run"]["run_id"]
+    (turn,) = scheduler.schedule_brain_turns()
+    busy = lambda: scheduler.conversation_feed(talk)["state"]["brain"]["turn_here"]
+    send = lambda: studio.post(f"/api/live/conversations/{talk}/messages", headers=operator, json={"text": "接着做", "brain_id": other})
+    assert busy() and (await send()).status_code == 409
+
+    scheduler.node_away("brain-node")
+    assert not busy(), "nobody knows whether it still runs"
+    assert (await send()).status_code == 200
+    assert (scheduler.get_run(run_id)["owner_brain_id"], scheduler.get_run(run_id)["status"]) == (other, "ACTIVE")
+    row = _brain_row(scheduler)
+    assert (row["lease_holder"], row["turn_failures"], row["driver_state"]) == (None, 0, "IDLE"), "no failure of its own"
+    with scheduler.storage.transaction() as conn:
+        brain = dict(conn.execute("SELECT * FROM brains WHERE brain_id = ?", (other,)).fetchone())
+        woken = [event["event_type"] for event in scheduler._brain_turn_backlog(conn, brain, 10**9)]
+    assert woken == ["run.planning_requested", "brain.message"]
+
+    # Its computer is back: what it still says of that turn changes nothing, and it goes on with none of it.
+    with scheduler.storage.transaction() as conn:
+        conn.execute("UPDATE worker_nodes SET status = 'ONLINE'")
+    _finish(scheduler, turn, session_id="conv-old", turn_reply="拆好了")
+    assert scheduler.get_conversation(talk)["brain_id"] == other and _conversation_session(scheduler, talk) is None
+    assert scheduler.schedule_brain_turns() == []
+    with pytest.raises(PermissionError):
+        scheduler.create_or_update_run(project_id=PROJECT, run_id=run_id, goal="x", brain_id=BRAIN)
+    back = await studio.patch(f"/api/live/conversations/{talk}", headers=operator, json={"brain_id": BRAIN})
+    assert back.status_code == 409, "the new one has the batch, and is not gone"
 
 
 async def test_each_conversation_resumes_its_own_session(broker, tmp_path):
@@ -716,7 +1009,8 @@ async def test_a_failing_conversation_keeps_its_session_until_the_operator_reset
     limit = {"key": "brain.turn_circuit", "params": {"failures": 3, "detail": "claude_code exited with code 1: You've hit your X limit"}}
     with scheduler.storage.transaction() as conn:
         conn.execute("UPDATE brains SET driver_detail_i18n = ? WHERE brain_id = ?", (json.dumps(limit), BRAIN))
-    assert scheduler.conversation_feed(conversation)["state"]["brain"]["stopped"] == {"reason": "You've hit your X limit", "limit": True}
+    assert scheduler.conversation_feed(conversation)["state"]["brain"]["stopped"] == {
+        "reason": "You've hit your X limit", "limit": True, "sign_in": False}
     # A provider limit fails like a dead session, so the breaker keeps the conversation's context.
     assert _conversation_session(scheduler, conversation) == "conv-x"
 
@@ -864,7 +1158,7 @@ async def test_a_turn_reply_about_another_projects_run_is_filed_under_that_proje
     assert (message["project_id"], message["run_id"]) == (OTHER, "run-other")
 
 
-async def test_a_conversation_turn_proposes_work_and_starts_it_only_when_full_auto(broker, tmp_path):
+async def test_a_conversation_turn_acts_only_on_the_runs_of_its_conversation(broker, tmp_path):
     from ma_broker.scheduler import PolicyViolationError
 
     scheduler = await _managed_turn_brain(broker, tmp_path, "codex")
@@ -878,8 +1172,6 @@ async def test_a_conversation_turn_proposes_work_and_starts_it_only_when_full_au
     conversation = _conversation(scheduler)
     scheduler.post_conversation_message(conversation, "登录页能改成两栏吗？")
     (turn,) = scheduler.schedule_brain_turns()
-    assert "do not start runs or add tasks" in _payload(scheduler, turn)["prompt"]
-    assert "remember_note" in _payload(scheduler, turn)["prompt"], "where the operator states rules, notes stay allowed"
     assert "agents_now" not in _payload(scheduler, turn)["prompt"] and "agents_now" in _first_prompt(scheduler), \
         "only a turn that may add tasks is pointed to the free executors"
     with pytest.raises(PolicyViolationError, match="propose_run"):
@@ -892,21 +1184,29 @@ async def test_a_conversation_turn_proposes_work_and_starts_it_only_when_full_au
         scheduler.retry_failed_task(project_id=PROJECT, task_id="loose-0", brain_id=BRAIN)
     with pytest.raises(PolicyViolationError, match="propose_run"):
         scheduler.continue_task_session(project_id=PROJECT, task_id="loose-0", message="继续", brain_id=BRAIN)
-    proposed = scheduler.reply_from_brain(BRAIN, PROJECT, "可以", propose_run={"goal": "登录页改两栏"})["proposal"]
-    assert proposed["run_id"] is None and "not full-auto" in proposed["note"]
-    _finish(scheduler, turn, session_id="conv-a")
 
-    # Full-auto: answering an operator message starts the run at once, once.
-    scheduler.update_conversation(conversation, autonomy="full")
-    scheduler.post_conversation_message(conversation, "直接做")
+
+@pytest.mark.parametrize("autonomy, status", [("suggest", "AWAITING_APPROVAL"), ("semi", "QUEUED"), ("full", "QUEUED")])
+async def test_a_message_that_asks_for_work_is_begun_in_its_own_turn_once_at_every_level(broker, tmp_path, autonomy, status):
+    """There is no start button: the planner decides what a message calls for. The level decides what happens then."""
+    scheduler = await _managed_turn_brain(broker, tmp_path, "codex")
+    scheduler.set_topology_policy(PROJECT, {"brain_dispatch": {BRAIN: ["local-mock-1"]}})
+    conversation = _conversation(scheduler)
+    scheduler.update_conversation(conversation, autonomy=autonomy)
+    scheduler.post_conversation_message(conversation, "登录页改两栏")
     (turn,) = scheduler.schedule_brain_turns()
-    assert "full-auto" in _payload(scheduler, turn)["prompt"]
+    prompt = _payload(scheduler, turn)["prompt"]
+    assert "you decide what the message calls for" in prompt and "do not start runs or add tasks" not in prompt
+    assert ("The operator approves the tasks you submit" in prompt) == (autonomy == "suggest")
     run_id = scheduler.reply_from_brain(BRAIN, PROJECT, "开工", propose_run={"goal": "登录页改两栏"})["proposal"]["run_id"]
     run = scheduler.get_run(run_id)
-    assert (run["autonomy"], run["owner_brain_id"], run["status"]) == ("full", BRAIN, "ACTIVE")
+    assert (run["autonomy"], run["owner_brain_id"], run["status"]) == (autonomy, BRAIN, "ACTIVE")
     assert scheduler.reply_from_brain(BRAIN, PROJECT, "再开一个", propose_run={"goal": "别的"})["proposal"]["run_id"] is None
     (begun,) = [c for c in scheduler.conversation_feed(conversation)["cards"] if c["kind"] == "run_started"]
-    assert begun["started_by"] == "brain"
+    assert (begun["started_by"], begun["autonomy"]) == ("brain", autonomy)
+    first, second = [c for c in scheduler.conversation_feed(conversation)["cards"] if c["kind"] == "brain_reply"]
+    assert (first["notify_only"], second["notify_only"]) == (True, False), "only what waits for a click asks for you"
+    assert _inbox_messages(scheduler) == [second["message_id"]]
 
     # The turn ends before it plans the run: one planning request wakes the next turn, which may dispatch into it.
     def planned():
@@ -922,13 +1222,185 @@ async def test_a_conversation_turn_proposes_work_and_starts_it_only_when_full_au
     assert (planned(), scheduler.schedule_brain_turns()) == (1, []), "one request per run, never a loop of them"
     scheduler.post_conversation_message(conversation, "开始吧")
     (turn,) = scheduler.schedule_brain_turns()
+    prompt = _payload(scheduler, turn)["prompt"]
+    assert "Its batch is still open" in prompt and "agents_now" in prompt and "you decide what" not in prompt
+    assert ("The operator approves the tasks you submit" in prompt) == (autonomy == "suggest")
     _code_is_ready(scheduler, turn)
     scheduler.submit_task_dag(project_id=PROJECT, run_id=run_id, brain_id=BRAIN, tasks=[
         sample_task(project_id=PROJECT, run_id=run_id, task_id="f54-columns", title="Build the two-column login page"),
     ])
+    assert scheduler.storage.query_one("SELECT status FROM tasks WHERE task_id = 'f54-columns'")["status"] == status
     _finish(scheduler, turn, session_id="conv-a")
     scheduler.cancel_run(project_id=PROJECT, run_id=run_id)  # the operator's 「停止」 frees the conversation
     assert scheduler.get_conversation(conversation)["active_run_id"] is None
+
+    # A turn that answers no message may only propose: the operator starts that one from its card.
+    planned = scheduler.start_conversation_run(conversation, goal="由你点开工")["run"]["run_id"]
+    scheduler.cancel_run(project_id=PROJECT, run_id=planned)
+    (turn,) = scheduler.schedule_brain_turns()
+    prompt = _payload(scheduler, turn)["prompt"]
+    assert "do not start runs or add tasks" in prompt and "you decide what the message calls for" not in prompt
+    assert "remember_note" in prompt, "notes stay allowed"
+    proposed = scheduler.reply_from_brain(BRAIN, PROJECT, "还可以做这个", propose_run={"goal": "更多"})["proposal"]
+    assert proposed["run_id"] is None and "answers no operator message" in proposed["note"]
+
+
+async def test_the_last_words_of_a_turn_fold_away_when_the_conversation_shows_what_it_did(broker, tmp_path):
+    """After one task a planner had said twice that it handed it out, and told the same result three times."""
+    scheduler = await _managed_turn_brain(broker, tmp_path, "claude_code")
+    scheduler.set_topology_policy(PROJECT, {"brain_dispatch": {BRAIN: ["local-mock-1"]}})
+    conversation = _conversation(scheduler)
+    run_id = scheduler.start_conversation_run(conversation, goal="登录页改两栏")["run"]["run_id"]
+
+    def ends(words, act=lambda: None):
+        """What the page shows of a turn's last words: whether they are folded away, and whether they ask for you."""
+        (turn,) = scheduler.schedule_brain_turns(now_ts=time.time() + 3600)
+        _code_is_ready(scheduler, turn)
+        act()
+        _finish(scheduler, turn, session_id="conv-a", turn_reply=words)
+        card = [c for c in scheduler.conversation_feed(conversation)["cards"] if c["kind"] == "brain_reply"][-1]
+        assert card["text"] == words
+        return card["turn"]["after_reply"], not card["notify_only"]
+
+    def submit(*task_ids):
+        scheduler.submit_task_dag(project_id=PROJECT, run_id=run_id, brain_id=BRAIN, tasks=[
+            sample_task(project_id=PROJECT, run_id=run_id, task_id=task_id, title="Build the login page")
+            for task_id in task_ids
+        ])
+
+    def happens(event_type, task_id=None):
+        with scheduler.storage.transaction() as conn:
+            scheduler._emit_event(conn=conn, event_type=event_type, severity="INFO", project_id=PROJECT, run_id=run_id,
+                                  task_id=task_id, actor_kind="local_worker", actor_id="local-mock-1", summary="done")
+
+    assert ends("派了 2 个任务", lambda: submit("columns", "styles")) == (True, False)
+    happens("task.submitted", "columns")
+    assert ends("取消了，页面已经是两栏", lambda: scheduler.cancel_task(
+        project_id=PROJECT, task_id="columns", brain_id=BRAIN)) == (True, False)
+    happens("task.submitted", "columns")
+    assert ends("发现数据库没有备份") == (False, False), "it did nothing that shows: its words are all there is"
+    happens("task.submitted", "columns")
+    assert ends("说过了", lambda: scheduler.reply_from_brain(
+        BRAIN, PROJECT, "数据库没有备份", notify_only=True, run_id=run_id)) == (True, False)
+    with scheduler.storage.transaction() as conn:  # its own agent's work: it leaves that for the operator, as it is told
+        conn.execute("UPDATE tasks SET status = 'IN_REVIEW', target_agent = ? WHERE task_id = 'styles'", (BRAIN,))
+    happens("task.submitted", "styles")
+    assert ends("没问题，等你确认") == (True, False), "it stands in their inbox already"
+    scheduler.post_conversation_message(conversation, "也支持手机吗？")
+    assert ends("支持，加了一个任务", lambda: submit("phone")) == (False, True), "nothing else answers the operator"
+    happens("run.completed")
+    assert ends("报告写好了", lambda: scheduler.write_milestone_report(
+        project_id=PROJECT, run_id=run_id, brain_id=BRAIN, title="完成", summary_md="登录页是两栏了")) == (True, False)
+    scheduler.cancel_run(project_id=PROJECT, run_id=run_id)
+    scheduler.post_conversation_message(conversation, "再加一个注册页")
+    assert ends("开始了", lambda: scheduler.reply_from_brain(
+        BRAIN, PROJECT, "我来加注册页", propose_run={"goal": "注册页"})) == (True, False), "it said so, and began"
+    assert len(_inbox_messages(scheduler)) == 0, "an opening sentence is no question"
+
+
+@pytest.mark.parametrize("executor", ["codex", "agy", "claude_code", "dsh"])
+async def test_a_new_planner_starts_no_turn_until_something_waits_for_it(broker, tmp_path, executor):
+    """Making an agent a planner cost a model turn of 56 seconds although nobody had asked it anything."""
+    app, studio, _, operator = broker
+    scheduler = app.state.scheduler
+    names = {"idle": None, "asked": "message", "owner": "batch", "read": "await"}
+    for name in names:
+        await create_brain(studio, operator, name, [PROJECT])
+    scheduler.register_worker({
+        "schema_version": "1.0", "node_id": "brain-node", "host_os": "linux", "reported_at": utc_now_iso(),
+        "executors": [{
+            "agent_id": name, "executor_type": executor, "adapter_mode": "cli_exec", "health": "READY",
+            "health_detail": "", "capabilities": ["static_review"], "max_concurrency": 1, "current_load": 0,
+        } for name in names],
+    })
+    enable = lambda name, on=True: scheduler.set_brain_managed(name, enabled=on, workdir=str(tmp_path))
+
+    def turns():
+        started = scheduler.schedule_brain_turns(now_ts=time.time() + 3600)
+        for turn in started:
+            _finish(scheduler, turn, session_id="sess-1")
+        return [(_payload(scheduler, turn)["brain_id"], len(_payload(scheduler, turn)["event_seqs"])) for turn in started]
+
+    enable("idle")
+    assert turns() == [], "nobody asked it anything"
+
+    talk = scheduler.create_conversation(project_id=PROJECT, brain_id="asked")["conversation_id"]
+    scheduler.post_conversation_message(talk, "在吗")  # while it was still being connected
+    enable("asked")
+    assert turns() == [("asked", 1)] and turns() == []
+
+    scheduler.create_or_update_run(project_id=PROJECT, title="t", goal="g", brain_id="owner")
+    enable("owner")
+    assert turns() == [("owner", 0)] and turns() == [], "its open batch gets one look"
+
+    # Its own terminal session read everything up to here and answered the first message, not the second.
+    scheduler.post_operator_message("read", PROJECT, "first")
+    scheduler.reply_from_brain("read", PROJECT, "done")
+    scheduler.post_operator_message("read", PROJECT, "second")
+    scheduler.record_brain_await("read", last_event_seq=scheduler.storage.query_one("SELECT MAX(seq) AS n FROM events")["n"])
+    enable("read")
+    assert turns() == [("read", 0)] and turns() == [], "not a turn for all it read before"
+
+    enable("idle", False)
+    enable("idle")
+    assert turns() == [("idle", 0)] and turns() == [], "started again by the operator: exactly one"
+    scheduler.post_operator_message("idle", PROJECT, "status?")
+    (turn,) = scheduler.schedule_brain_turns(now_ts=time.time() + 3600)
+    _finish(scheduler, turn, ok=False, sign_in=True)
+    assert turns() == [], "stopped"
+    scheduler.wake_brain("idle")
+    assert turns() == [("idle", 1)] and turns() == [], "woken by the operator: exactly one, with what it left undone"
+
+
+async def test_a_message_and_another_planner_for_it_are_one_step(broker, tmp_path):
+    app, studio, _, operator = broker
+    scheduler = await _managed_turn_brain(broker, tmp_path, "codex")
+    other, hand = "planner-two", "local-mock-1"
+    await create_brain(studio, operator, other, [PROJECT])
+    scheduler.set_topology_policy(PROJECT, {
+        "brain_dispatch": {BRAIN: [hand, "local-mock-2"], other: [hand]},
+        "agent_access": {hand: {"directory_permission": "worktree-rw"}, "local-mock-2": {"directory_permission": "worktree-rw"}},
+    })
+
+    def shown(talk):
+        return [(c["kind"], c.get("brain_id") or c.get("text")) for c in scheduler.conversation_feed(talk)["cards"]
+                if c["kind"] != "run_started"]
+
+    async def send(talk, what, **body):
+        return await studio.post(f"/api/live/conversations/{talk}/{what}", headers=operator, json=body)
+
+    talk = _conversation(scheduler)
+    before = lambda: (scheduler.get_conversation(talk), shown(talk))
+    was = before()
+    for refused, status in (({"text": " ", "brain_id": other}, 400), ({"text": "x" * 4001, "brain_id": other}, 400),
+                            ({"text": "加折扣", "brain_id": "nobody"}, 409)):
+        assert (await send(talk, "messages", **refused)).status_code == status and before() == was
+    sent = await send(talk, "messages", text="加折扣", brain_id=other)
+    assert sent.status_code == 200 and sent.json()["brain_id"] == other, sent.text
+    assert shown(talk) == [("planner_changed", other), ("operator_message", "加折扣")]
+    assert (await send(talk, "messages", text="八折", brain_id=other)).status_code == 200, "the planner it has: no change"
+    assert [kind for kind, _ in shown(talk)].count("planner_changed") == 1
+    assert scheduler.schedule_brain_turns() == [], "the planner before it is not asked"
+
+    # The same for work handed straight to an agent.
+    direct = scheduler.create_conversation(project_id=PROJECT, brain_id=BRAIN)["conversation_id"]
+    scheduler.update_conversation(direct, allowed_agents=["local-mock-2", hand])
+    order = {"agent_id": hand, "text": "写 hello.txt", "idempotency_key": "k1", "brain_id": other}
+    for refused in ({"brain_id": "nobody"}, {"agent_id": "local-mock-2"}, {"agent_id": "stranger"}, {"text": " "}):
+        answer = await send(direct, "dispatch", **{**order, "allow_empty_verification": True, **refused})
+        assert answer.status_code in (400, 403, 409), answer.text
+        assert (scheduler.get_conversation(direct)["brain_id"], shown(direct)) == (BRAIN, [])
+    for already in (False, True):
+        answer = await send(direct, "dispatch", **order, allow_empty_verification=True)
+        assert answer.status_code == 200 and answer.json()["already_sent"] is already, answer.text
+        assert shown(direct) == [("planner_changed", other), ("tasks_dispatched", "写 hello.txt")]
+    run = scheduler.get_run(answer.json()["run_id"])
+    assert (run["owner_brain_id"], scheduler.get_conversation(direct)["allowed_agents"]) == (other, [hand])
+    again = await send(direct, "dispatch", **{**order, "idempotency_key": "k2", "brain_id": BRAIN},
+                       allow_empty_verification=True)
+    assert again.status_code == 409 and scheduler.get_conversation(direct)["brain_id"] == other, "its batch is open"
+    assert (await send(direct, "messages", text="还有", brain_id=BRAIN)).status_code == 409
+    assert len(shown(direct)) == 2
 
 
 async def test_worker_refreshes_the_brain_agents_account_after_each_turn(tmp_path, monkeypatch):
@@ -1039,7 +1511,12 @@ async def test_a_running_turn_shows_its_latest_steps_in_its_conversation_until_i
     assert live(conversation) is None, "nothing reported yet (or a Worker older than F55)"
     assert await report(turn["diag_id"], ["x"], credentials=other) == 403
     long_step = "🔧 " + "f" * 300
-    assert await report(turn["diag_id"], ["💬 a", "🔧 b", "🔧 c", "🔧 d", "🔧 e", long_step]) == 200
+    page, planner = scheduler.subscribe_events(page=True), scheduler.subscribe_events()
+    for _ in range(2):  # the second time nothing is new
+        assert await report(turn["diag_id"], ["💬 a", "🔧 b", "🔧 c", "🔧 d", "🔧 e", long_step]) == 200
+    assert page.get_nowait() == {"event_type": "brain.steps", "project_id": PROJECT} and page.empty()
+    assert planner.empty(), "it only has the page read again: nobody else hears of it"
+    scheduler.unsubscribe_events(page)
     shown = live(conversation)
     assert (shown["steps"], shown["count"]) == (["🔧 b", "🔧 c", "🔧 d", "🔧 e", long_step[:160]], 9)
     assert live(elsewhere) is None, "only the conversation the turn is about"
@@ -1331,6 +1808,7 @@ async def test_reviews_wait_for_the_runs_other_work_but_hold_nothing_up(broker, 
         "schema_version": "1.0", "node_id": "work-node", "host_os": "linux", "reported_at": utc_now_iso(),
         "executors": [{
             "agent_id": "local-mock-1", "executor_type": "mock", "adapter_mode": "cli_exec", "health": "READY",
+            "permission_gaps": NO_GAPS,
             "health_detail": "", "capabilities": ["code_edit", "unit_test"], "max_concurrency": 3, "current_load": 0,
         }],
     })
@@ -1366,6 +1844,7 @@ async def test_a_review_does_not_wait_while_a_queued_task_needs_the_same_files(b
         "schema_version": "1.0", "node_id": "work-node", "host_os": "linux", "reported_at": utc_now_iso(),
         "executors": [{
             "agent_id": "local-mock-1", "executor_type": "mock", "adapter_mode": "cli_exec", "health": "READY",
+            "permission_gaps": NO_GAPS,
             "health_detail": "", "capabilities": ["code_edit"], "max_concurrency": 3, "current_load": 0,
         }],
     })
@@ -1521,3 +2000,34 @@ async def test_a_brain_reads_only_its_own_instructions_and_reading_them_takes_no
     scheduler.set_brain_instructions({BRAIN: None})
     assert (await mcp.call_tool("get_brain_instructions", {})).structured_content["instructions"] is None
     assert scheduler.brain_instructions("someone-else")["markdown"] == "THEIRS", "an Agent not named keeps its row"
+
+
+async def test_only_what_somebody_waits_for_wakes_the_planners_machine(broker, tmp_path):
+    """The signal brings the Worker's next poll forward; the poll decides about a turn, as before."""
+    scheduler = await _managed_turn_brain(broker, tmp_path, "claude_code")
+    signals, others = scheduler.worker_queue("brain-node"), scheduler.worker_queue("other-node")
+
+    def woken():
+        found = []
+        while not signals.empty():
+            found.append(signals.get_nowait()["type"])
+        return found
+
+    scheduler.post_operator_message(BRAIN, PROJECT, "How is it going?")
+    assert woken() == ["brain.wake"]
+    (turn,) = scheduler.get_worker_runtime_config("brain-node")["pending_diagnostics"]
+    assert turn["kind"] == "brain_turn" and woken() == [], "the poll that starts the turn asks for no other"
+
+    # A message during the turn waits for its end, which wakes the machine again.
+    scheduler.post_operator_message(BRAIN, PROJECT, "And the tests?")
+    assert woken() == ["brain.wake"] and scheduler.get_worker_runtime_config("brain-node")["pending_diagnostics"] == []
+    _finish(scheduler, turn, session_id="sess-1")
+    assert "brain.wake" in woken()
+    (turn,) = scheduler.get_worker_runtime_config("brain-node")["pending_diagnostics"]
+    _finish(scheduler, turn, session_id="sess-1")
+    woken()
+
+    scheduler.set_brain_managed(BRAIN, enabled=False, workdir=None)
+    woken()
+    scheduler.post_operator_message(BRAIN, PROJECT, "Nobody is there")
+    assert woken() == [] and others.empty()

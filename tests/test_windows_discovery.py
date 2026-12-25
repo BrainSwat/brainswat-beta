@@ -66,13 +66,13 @@ def test_tailscale_worker_reports_its_own_tailscale_ip(monkeypatch, tmp_path):
     ("binary", "launcher", "command"),
     [
         # npm's Windows shim names the package.
-        ("dsh", b'@"%~dp0\\node_modules\\@deepseek-ai\\dsh\\bin\\dsh.js" %*', ["dsh", "--profile", "acp"]),
+        ("dsh", b'@"%~dp0\\node_modules\\@deepseek-ai\\dsh\\lib\\bin.js" %*', None),
         ("codebuddy", b'@"%~dp0\\node_modules\\@tencent-ai\\codebuddy-code\\bin\\codebuddy" %*', ["codebuddy", "--acp"]),
         # A native program: the crate name lies deep inside it.
         ("grok", b"\x7fELF" + b"\0" * (3 << 20) + b"crates/codegen/xai-grok-pager/src/main.rs", ["grok", "agent", "stdio"]),
     ],
 )
-def test_an_acp_agent_sharing_a_common_name_is_found_only_from_its_own_launcher(monkeypatch, tmp_path, binary, launcher, command):
+def test_an_agent_sharing_a_common_name_is_found_only_from_its_own_launcher(monkeypatch, tmp_path, binary, launcher, command):
     own = tmp_path / "own" / binary
     own.parent.mkdir()
     own.write_bytes(launcher)
@@ -80,10 +80,13 @@ def test_an_acp_agent_sharing_a_common_name_is_found_only_from_its_own_launcher(
     other.write_bytes(b"\x7fELF another program of the same name")
     found = {binary: str(own)}
     monkeypatch.setattr(discovery.shutil, "which", lambda name: found.get(name))
+    monkeypatch.setattr(discovery, "dsh_node_problem", lambda path: None)
 
     def tool() -> dict:
         return next(t for t in discovery.discover_host_tools(include_mock=False) if t["binary"] == binary)
 
-    assert (tool()["available"], tool()["executor_type"], tool()["command"]) == (True, "acp", command)
+    # DeepSeek Harness has an executor type of its own and is not offered through ACP beside it.
+    assert (tool()["available"], tool()["executor_type"], tool().get("command")) == (True, "acp" if command else "dsh", command)
+    assert len([t for t in discovery.discover_host_tools(include_mock=False) if t["binary"] == binary]) == 1
     found[binary] = str(other)
     assert tool()["available"] is False

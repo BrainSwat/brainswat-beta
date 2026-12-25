@@ -19,8 +19,10 @@ from types import SimpleNamespace
 
 import httpx
 import pytest
-from fastapi import FastAPI
 
+from ma_broker.scheduling.env_calls import EnvAnswer
+from ma_core.config import BrokerConfig
+from ma_core.serve import create_unified_app
 from ma_core.serve_routes import live_env
 from ma_worker import env_mcp, env_remote
 
@@ -179,10 +181,11 @@ def lab(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
 
 
 # A child that cleans up on TERM, a grandchild that ignores it, and a main command that would go on for long.
+# The child writes no errors: bash reports the ended `sleep` before it runs the trap, and on a lost connection that kills it (SIGPIPE).
 def _tree(lab: Lab) -> str:
     return (
         f"cd '{lab.tmp}'\n"
-        "bash -c 'trap \"echo bye > bye; exit 0\" TERM; echo $$ > polite; while :; do sleep 0.05; done' &\n"
+        "bash -c 'trap \"echo bye > bye; exit 0\" TERM; echo $$ > polite; while :; do sleep 0.05; done' 2>/dev/null &\n"
         "bash -c '(trap \"\" TERM; echo $BASHPID > stubborn; while :; do sleep 0.05; done) & wait' &\n"
         "echo so far; echo oops >&2; echo $$ > main; sleep 1000; echo never"
     )
@@ -402,26 +405,28 @@ def test_a_relayed_calls_clean_up_result_arrives_before_anyone_stops_waiting(tmp
     monkeypatch.delenv("MA_AGENT_ID", raising=False)
     policy = tmp_path / "env_policy.json"
     policy.write_text(json.dumps({"node_id": "n2", "broker_url": "http://broker", "agent_envs": {AGENT: [ENV]}}), encoding="utf-8")
-    app, waits = FastAPI(), {}
+    waits = {}
+    app = create_unified_app(BrokerConfig(data_dir=tmp_path / "broker"), auto_seed_project=False)
     monkeypatch.setattr(live_env, "compile_topology_policy", lambda *_args, **_kwargs: {"agent_envs": {AGENT: [ENV]}})
-    live_env.register_live_env_routes(
-        app, store=SimpleNamespace(get_state=lambda: {"canvases": [{"id": "c"}]}), sched=None, get_embedded_node_id=lambda: None,
-    )
 
-    async def worker(_sched, *, payload, timeout_sec, **_kwargs):
-        waits.update(command=payload["timeout_sec"], broker=timeout_sec)
+    async def worker(*, payload, wait_sec, run_sec, **_kwargs):
+        waits.update(command=payload["timeout_sec"], run=run_sec, broker=wait_sec + run_sec)
         cut_short = {"ok": False, "error": "Command timed out after 180s", "processes_ended": True}
-        return {"status": "FAILED", "result": {"checks": [{"exec_result": cut_short}]}}
+        return EnvAnswer("yes", False, {"checks": [{"exec_result": cut_short}]})
 
-    async def relay(_url, operation, payload, timeout_sec):
+    async def relay(_url, operation, payload, timeout_sec, **_kwargs):
         waits["ma-env"] = timeout_sec
         async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://broker") as client:
             return (await client.post(f"/api/live/env/{operation}", json=payload)).json()
 
-    monkeypatch.setattr(live_env, "_wait_for_env_diagnostic", worker)
+    monkeypatch.setattr(app.state.scheduler, "ask_env_node", worker)
     monkeypatch.setattr(env_mcp, "_relay_env_request", relay)
     server = env_mcp.create_env_mcp_server(policy, default_agent_id=AGENT)
     call = server.call_tool("exec_on_env", {"env_id": "env-1", "command": "bench", "timeout_sec": 900})
-    assert asyncio.run(call).structured_content["processes_ended"] is True
+    try:
+        assert asyncio.run(call).structured_content["processes_ended"] is True
+    finally:
+        app.state.storage.close()
     assert waits["command"] == 180
-    assert waits["command"] + env_remote.OVERRUN_SEC < waits["broker"] < waits["ma-env"]
+    assert waits["command"] + env_remote.RELAY_START_SEC + env_remote.OVERRUN_SEC < waits["run"]
+    assert waits["broker"] < waits["ma-env"]

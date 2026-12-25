@@ -46,6 +46,19 @@ def fill(sched, pid: str) -> dict[str, list[str]]:
             "INSERT INTO project_sources (project_id, kind, recorded_at) VALUES (?, 'node_dir', ?)", (pid, now),
         )
         conn.execute(
+            "INSERT INTO project_source_items (source_id, project_id, folder, folder_key, position, kind, path,"
+            " taken_commit, recorded_at) VALUES (?, ?, 'docs', 'docs', 0, 'folder', '/docs', 'abc', ?)",
+            (f"src-{pid}", pid, now),
+        )
+        conn.execute(
+            "INSERT INTO project_deliveries (delivery_id, project_id, integration_commit, status, created_at,"
+            " updated_at, finished_at) VALUES (?, ?, 'abc', 'DELIVERED', ?, ?, ?)", (f"dl-{pid}", pid, now, now, now),
+        )
+        conn.execute(
+            "INSERT INTO project_delivery_items (delivery_id, source_id, project_id, state) VALUES (?, ?, ?, 'DONE')",
+            (f"dl-{pid}", f"src-{pid}", pid),
+        )
+        conn.execute(
             'INSERT INTO run_pull_requests (run_id, project_id, status, "commit", head_branch, base_branch,'
             " requested_by, created_at, updated_at) VALUES (?, ?, 'OPENED', 'abc', 'h', 'main', 'operator', ?, ?)",
             (run_id, pid, now, now),
@@ -88,6 +101,9 @@ def fill(sched, pid: str) -> dict[str, list[str]]:
             "INSERT INTO env_locks (hold_id, env_id, mode, state, task_id, lease_id, agent_id, node_id, requested_at, expires_at)"
             " VALUES (?, 'env-1', 'shared', 'HELD', ?, 'l', 'a', 'n1', 0, 0)", (f"hold-{pid}", task_id),
         )
+        conn.execute(  # words waiting for the agent at work
+            "INSERT INTO task_notes (note_id, task_id, text, created_at) VALUES (?, ?, 'x', ?)", (f"note-{pid}", task_id, now),
+        )
     rule_id = sched.create_timer_rule(  # F49
         project_id=pid, name="nightly", schedule={"kind": "hours", "every": 1}, goal="g",
     )["rule_id"]
@@ -99,6 +115,7 @@ def fill(sched, pid: str) -> dict[str, list[str]]:
     for name in (f"repos/{pid}.git", f"clones/{pid}", f"artifacts/{pid}", f"artifacts/land-main/{pid}", f"logs/{pid}"):
         (sched.config.data_dir / name).mkdir(parents=True, exist_ok=True)
     sched.add_memory_note(scope="project", project_id=pid, text=f"a lesson of {pid}")  # F76
+    sched.set_agent_permission(WORKER, pid, ceiling="edit")  # F80
     return {"run_id": [run_id], "task_id": [t["task_id"] for t in tasks], "conversation_id": [conversation_id]}
 
 

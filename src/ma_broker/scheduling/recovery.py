@@ -9,7 +9,9 @@ from datetime import datetime
 from sqlite3 import Connection, Row
 from typing import Any
 
-from ma_broker.scheduling.common import TERMINAL_TASK_STATUSES, StateConflictError, _budgeted_attempt_no, _report_digest
+from ma_broker.scheduling.common import (
+    TERMINAL_TASK_STATUSES, StateConflictError, _budgeted_attempt_no, _report_digest, acp_program,
+)
 from ma_core.config import utc_now_iso
 from ma_core.messages import tr
 
@@ -54,6 +56,8 @@ CLEAN_TASK_NOTES = {
 }
 TOPOLOGY_HEADING = "\n\n## Canvas Topology & Agent Prompt\n"
 AMENDMENT_HEADING = "\n\n## Amendment ("
+OBJECTIVE_LIMIT = 8000  # as in the task schema
+UNFINISHED_REQUEST_NOTE = "Still to do, unless the words above say otherwise: the last attempt was stopped before it had finished this."
 # The project schema's default for guardrails.max_run_duration_sec, used when a project leaves it out.
 DEFAULT_MAX_RUN_DURATION_SEC = 28800
 
@@ -94,8 +98,10 @@ def must_stay_clean(spec: dict[str, Any]) -> bool:
 
 # B174: executor types whose CLI ties a session to the directory it started in. AGY starts every command of a resumed
 # session there, and its sandbox lets commands write only there, whatever the prompt says; the next attempt has
-# another worktree and the old one is deleted.
-_DIRECTORY_BOUND_SESSIONS = frozenset({"agy"})
+# another worktree and the old one is deleted. DeepSeek Harness refuses a session recorded in another directory.
+_DIRECTORY_BOUND_SESSIONS = frozenset({"agy", "dsh"})
+# The same for ACP agents, by the program they are started with: WorkBuddy opens an empty session in another directory.
+_DIRECTORY_BOUND_ACP = frozenset({"codebuddy"})
 
 
 def _followup_text(spec: dict[str, Any], message: str) -> str:
@@ -108,6 +114,16 @@ def _followup_text(spec: dict[str, Any], message: str) -> str:
     if spec["context_pack"].get("resume_session_id") and CLEAN_START_NOTE not in message:
         message = f"{CLEAN_START_NOTE}\n\n{message}".strip()
     return message
+
+
+def _with_unfinished_request(spec: dict[str, Any], message: str) -> str:
+    """`message` for a task whose current attempt was stopped, or lost, before it reported: what that attempt was asked
+    to do in addition is still to be done, and the next one may continue a session, or start one, that never heard it.
+    The new words come first, so that a length limit cuts the old ones."""
+    earlier = str((spec.get("context_pack") or {}).get("followup_prompt") or "").strip()
+    if not earlier or earlier == message or f"\n{earlier}" in message:
+        return message
+    return f"{message}\n\n{UNFINISHED_REQUEST_NOTE}\n{earlier}"
 
 
 def retry_start(
@@ -553,15 +569,16 @@ class RecoveryMixin:
     def _retry_environment_in_tx(
         self, conn: Connection, task: Row, guardrails: dict, now_iso: str, now_ts: float,
         events: list[dict[str, Any]], *, reason: str, actor_kind: str, actor_id: str,
-        retry_not_before: str | None = None,
+        retry_not_before: str | None = None, wait: bool = True,
     ) -> int:
+        """`wait=False`: no delay before the next attempt, for a failure that already keeps the executor from claiming."""
         retry_count = task["environment_retries"]
         cap = guardrails.get("max_environment_retries", 5)
         next_attempt = task["attempt_no"] + 1
         can_retry = retry_count < cap
-        not_before = now_ts + min(60 * 2 ** min(retry_count, 4), 900) if can_retry else None
+        not_before = now_ts + min(60 * 2 ** min(retry_count, 4), 900) if can_retry and wait else None
         quota_reset_ts = _parse_utc_ts(retry_not_before)
-        if can_retry and quota_reset_ts is not None:
+        if not_before is not None and quota_reset_ts is not None:
             # The executor ran out of quota (B18): retrying before the provider's reset only burns attempts.
             not_before = max(not_before, min(quota_reset_ts + 60, now_ts + QUOTA_WAIT_CAP_SEC))
         retry_context = self._retry_context_in_tx(conn, task, failure_status="FAILED_ENVIRONMENT")
@@ -826,6 +843,9 @@ class RecoveryMixin:
         actor_id: str = "studio",
         brain_id: str | None = None,
         from_base: bool = False,
+        permission_level: str | None = None,
+        granted: bool = False,
+        accept_gaps: bool = False,
     ) -> dict[str, Any]:
         """Re-queue a stopped task or amend an unclaimed task in place.
 
@@ -833,6 +853,9 @@ class RecoveryMixin:
         same machine, its session. `fresh` drops the session and keeps the code. `from_base` drops both: a new
         worktree at the task's base commit (after a merge conflict: at the integration head), the earlier branch
         left in place. The result's `start` says which.
+
+        `permission_level` changes what the task may do from here on; without it the task keeps its level. `granted`
+        and `accept_gaps` are the operator's own words, as in `submit_task_dag`.
         """
         if not isinstance(fresh, bool):
             raise ValueError("fresh must be a boolean")
@@ -874,10 +897,11 @@ class RecoveryMixin:
                     and (not next_target_agent or next_target_agent == task["target_agent"])
                     and not (feedback or "").strip()
                     and not (note if isinstance(note, str) else "").strip()
+                    and permission_level is None
                 ):
                     raise StateConflictError(
                         f"Task '{task_id}' is still {status} and has not been claimed; nothing to retry. "
-                        "Pass next_target_agent, spec_patch or feedback to revise it in place"
+                        "Pass next_target_agent, spec_patch, permission_level or feedback to revise it in place"
                     )
             elif status not in ("NEEDS_DECISION", "CANCELLED", "MERGE_CONFLICT") and not status.startswith("FAILED_"):
                 raise StateConflictError(f"Task '{task_id}' cannot be retried while in status '{status}'")
@@ -892,6 +916,9 @@ class RecoveryMixin:
             policy = self.get_topology_policy(project_id) or {}
             self._require_brain_dispatch(project_id, spec["target_agent"], brain_id, policy)
             self._require_run_agent_in_tx(conn, task["run_id"], spec["target_agent"], brain_id)
+            level_change = None
+            if permission_level is not None:
+                level_change = self._change_level_in_tx(conn, task, spec, permission_level, granted=granted)
             target_changed = spec["target_agent"] != task["target_agent"]
             feedback_changed = feedback is not None or bool(message)
             update_conflict_base = conflict and (resume_from_attempt is None or fresh)
@@ -964,18 +991,21 @@ class RecoveryMixin:
                 dispatcher = (brain_id or "operator") if target_changed else task["dispatcher"]
                 updated = conn.execute(
                     """
-                    UPDATE tasks SET target_agent = ?, dispatcher = ?, spec_json = ?, updated_at = ?, retry_context_json = ?
+                    UPDATE tasks SET permission_granted = CASE WHEN target_agent = ? THEN permission_granted END,
+                        target_agent = ?, dispatcher = ?, spec_json = ?, updated_at = ?, retry_context_json = ?,
+                        not_before = CASE WHEN ? THEN NULL ELSE not_before END
                     WHERE task_id = ? AND status = ? AND attempt_no = ? AND current_lease_id IS NULL
                     """,
                     (
-                        spec["target_agent"], dispatcher, self.storage.dumps(spec), now,
+                        spec["target_agent"], spec["target_agent"], dispatcher, self.storage.dumps(spec), now,
                         self.storage.dumps(retry_context) if retry_context else task["retry_context_json"],
+                        target_changed,  # the wait was for the previous executor: its quota, its machine
                         task_id, status, next_attempt,
                     ),
                 )
                 if updated.rowcount == 0:
                     raise StateConflictError(f"Task '{task_id}' changed state before it could be revised")
-            if in_place or spec_patch is not None:
+            if (in_place and (target_changed or feedback_changed)) or spec_patch is not None:
                 changes: dict[str, Any] = {}
                 change_summary: list[str] = []
                 if in_place:
@@ -1009,13 +1039,14 @@ class RecoveryMixin:
                     """
                     UPDATE tasks
                     SET status = 'QUEUED', attempt_no = ?, max_retries = ?, target_agent = ?, dispatcher = ?,
+                        permission_granted = CASE WHEN target_agent = ? THEN permission_granted END,
                         current_lease_id = NULL, spec_json = ?, updated_at = ?, retry_context_json = ?, not_before = NULL,
                         base_commit = CASE WHEN ? THEN NULL ELSE base_commit END, restart_attempt = ?
                     WHERE task_id = ?
                     """,
                     (
-                        next_attempt, new_max_retries, spec["target_agent"], brain_id or "operator", self.storage.dumps(spec), now,
-                        self.storage.dumps(retry_context), update_conflict_base, restart_attempt, task_id,
+                        next_attempt, new_max_retries, spec["target_agent"], brain_id or "operator", spec["target_agent"],
+                        self.storage.dumps(spec), now, self.storage.dumps(retry_context), update_conflict_base, restart_attempt, task_id,
                     ),
                 )
                 start = retry_start(spec, retry_context, task["base_commit"], on_integration=update_conflict_base)
@@ -1047,14 +1078,22 @@ class RecoveryMixin:
                             "target_agent": spec["target_agent"],
                             "note": note[:300] if isinstance(note, str) else "",
                             "feedback": retry_context["feedback"],
+                            "said": str(message or "")[:RETRY_FEEDBACK_LIMIT],
                             "fresh": fresh,
                             "start": start,
                         },
                     )
                 )
+            if level_change:
+                events.append(self._level_change_event_in_tx(conn, task, level_change, attempt_no=next_attempt, **actor))
+            if permission_level is not None and granted:
+                self._grant_level_in_tx(conn, task_id, permission_level)
+            if accept_gaps:
+                self._accept_dispatch_in_tx(conn, spec, task["project_id"])
         self._broadcast_events(events, project_id)
-        if not in_place or target_changed:
+        if not in_place or target_changed or permission_level is not None or accept_gaps:
             self._notify_workers_of_queued([task_id])
+        waiting = self.permission_waiting(task_id)
         return {
             "task_id": task_id,
             "new_attempt_no": next_attempt,
@@ -1063,6 +1102,7 @@ class RecoveryMixin:
             "target_agent": spec["target_agent"],
             **({"in_place": True, "attempt_no": next_attempt} if in_place else {}),
             **({"start": start} if start else {}),
+            **({"waiting": waiting} if waiting else {}),
         }
 
     @staticmethod
@@ -1078,7 +1118,7 @@ class RecoveryMixin:
             base, topology_heading, remainder = summary.partition(TOPOLOGY_HEADING)
             if topology_heading:
                 compiled, amendment_heading, amendments = remainder.partition(AMENDMENT_HEADING)
-                budget = 8000 - len(base + topology_heading + amendment_heading + amendments + appendix)
+                budget = OBJECTIVE_LIMIT - len(base + topology_heading + amendment_heading + amendments + appendix)
                 topology = topology_heading + compiled[:budget] if budget > 0 else ""
                 summary = base + topology + amendment_heading + amendments
             spec["objective"]["summary"] = summary + appendix
@@ -1087,6 +1127,16 @@ class RecoveryMixin:
             if not isinstance(verification, dict):
                 raise ValueError("spec_patch.verification must be an object")
             spec["verification"] = dict(verification)
+
+    def _keep_in_request(self, spec: dict[str, Any], message: str, now: str) -> bool:
+        """What the operator asks of a task under way belongs to the task, not to one attempt: a later attempt works from
+        the request, and the planner reviews against it. False when it no longer fits; the next attempt still gets it."""
+        kept = {**spec, "objective": dict(spec["objective"])}
+        self._amend_task_spec(kept, {"objective_append": message}, now)
+        if len(kept["objective"]["summary"]) > OBJECTIVE_LIMIT:
+            return False
+        spec["objective"] = kept["objective"]
+        return True
 
     def _close_task_in_tx(
         self, conn: Connection, *, project_id: str, task_id: str, status: str, now: str,
@@ -1258,6 +1308,9 @@ class RecoveryMixin:
         session_id = str(prev_report.get("session_id") or "")
         if not session_id or prev_report.get("agent_id") != target_agent:
             return ""
+        held = self.storage.query_all("SELECT config_json FROM node_executor_configs WHERE agent_id = ?", (target_agent,))
+        if any(acp_program(self.storage.loads(row["config_json"], {})) in _DIRECTORY_BOUND_ACP for row in held):
+            return ""
         for node in self.storage.query_all("SELECT registration_json FROM worker_nodes"):
             for executor in (self.storage.loads(node["registration_json"], {}) or {}).get("executors") or []:
                 if executor.get("agent_id") == target_agent and executor.get("executor_type") in _DIRECTORY_BOUND_SESSIONS:
@@ -1310,6 +1363,9 @@ class RecoveryMixin:
         spec_patch: dict[str, Any] | None = None,
         actor_id: str = "studio",
         brain_id: str | None = None,
+        permission_level: str | None = None,
+        granted: bool = False,
+        accept_gaps: bool = False,
     ) -> dict[str, Any]:
         """Continue conversing with a task's Agent session.
 
@@ -1317,6 +1373,8 @@ class RecoveryMixin:
           inheriting CLI `session_id` (when worker unchanged) and previous pushed git branch.
         - If task is ACCEPTED (already merged): derives a new child task on latest integration HEAD
           carrying over CLI `session_id` and previous summary context (an exploration: on its own head, F69).
+
+        `permission_level`, `granted` and `accept_gaps` as in `retry_failed_task`.
         """
         with self.storage.transaction() as conn:
             self._require_brain_run_owner(conn, project_id, brain_id, task_id=task_id)
@@ -1343,6 +1401,7 @@ class RecoveryMixin:
 
         if task["status"] == "ACCEPTED":
             child_id = f"{task_id[:34]}-c{uuid.uuid4().hex[:4]}"
+            run_id = self._follow_up_run(task["run_id"]) if brain_id is None else task["run_id"]
             old_ctx = spec.get("context_pack") or {}
             child_ctx: dict[str, Any] = {}
             for k in ("context_files", "allowed_paths", "forbidden_paths"):
@@ -1359,7 +1418,7 @@ class RecoveryMixin:
             child_spec: dict[str, Any] = {
                 "schema_version": "1.0",
                 "project_id": project_id,
-                "run_id": task["run_id"],
+                "run_id": run_id,
                 "task_id": child_id,
                 "title": f"[续] {msg[:72]}" if len(msg) >= 4 else f"[续] {task['title']}"[:140],
                 "task_type": spec.get("task_type", "IMPLEMENT"),
@@ -1374,6 +1433,8 @@ class RecoveryMixin:
                 "context_pack": child_ctx,
                 "verification": spec.get("verification") or {"require_clean_git_diff": False, "commands": []},
             }
+            if level := permission_level or spec.get("permission_level"):
+                child_spec["permission_level"] = level
             if "execution_limits" in spec:
                 child_spec["execution_limits"] = spec["execution_limits"]
             if "scope" in spec:  # F57: a Brain's writable follow-up keeps the parent's declared scope
@@ -1385,17 +1446,20 @@ class RecoveryMixin:
             if spec_patch is not None:
                 self._amend_task_spec(child_spec, spec_patch, utc_now_iso())
             dag = self.submit_task_dag(
-                project_id=project_id, run_id=task["run_id"], tasks=[child_spec], brain_id=brain_id,
+                project_id=project_id, run_id=run_id, tasks=[child_spec], brain_id=brain_id,
+                granted=granted and permission_level is not None, accept_gaps=accept_gaps,
             )
+            waiting = self.permission_waiting(child_id)
             return {
                 "mode": "derived_new_task",
                 "parent_task_id": task_id,
                 "task_id": child_id,
-                "run_id": task["run_id"],
+                "run_id": run_id,
                 "status": "QUEUED" if child_id in dag["queued_task_ids"] else "AWAITING_APPROVAL",
                 "target_agent": target_agent,
                 "resumed_session_id": resume_sid,
                 **({"awaiting_approval": dag["awaiting_approval"]} if "awaiting_approval" in dag else {}),
+                **({"waiting": waiting} if waiting else {}),
             }
 
         # In-place session resume on existing unmerged task
@@ -1409,6 +1473,10 @@ class RecoveryMixin:
         now = utc_now_iso()
         if spec_patch is not None:
             self._amend_task_spec(spec, spec_patch, now)
+        said = msg
+        if not latest_att or latest_att["attempt_no"] < task["attempt_no"]:
+            msg = _with_unfinished_request(spec, msg)
+        kept = brain_id is None and self._keep_in_request(spec, message, now)
         resume_sid, resumed_branch = self._apply_resume_context(
             spec, prev_report, target_agent=target_agent, message=msg,
         )
@@ -1420,6 +1488,9 @@ class RecoveryMixin:
             self._require_brain_dispatch(project_id, target_agent, brain_id)
             self._require_run_agent_in_tx(conn, task["run_id"], target_agent, brain_id)
             self._check_recovery_verification_in_tx(conn, spec)
+            level_change = None
+            if permission_level is not None:
+                level_change = self._change_level_in_tx(conn, task, spec, permission_level, granted=granted)
             next_attempt = self._next_manual_attempt_in_tx(conn, task)
             new_max_retries = max(int(task["max_retries"]), _budgeted_attempt_no(conn, task_id, next_attempt))
             # B57: carry the previous attempt's location so the claim can restore its unpushed files on the same
@@ -1439,12 +1510,13 @@ class RecoveryMixin:
                 """
                 UPDATE tasks
                 SET status = 'QUEUED', attempt_no = ?, max_retries = ?, target_agent = ?, dispatcher = ?,
+                    permission_granted = CASE WHEN target_agent = ? THEN permission_granted END,
                     current_lease_id = NULL, spec_json = ?, updated_at = ?, retry_context_json = ?
                 WHERE task_id = ? AND status = ? AND attempt_no = ?
                 """,
                 (
-                    next_attempt, new_max_retries, target_agent, brain_id or "operator", self.storage.dumps(spec), now,
-                    self.storage.dumps(retry_context) if retry_context is not None else None,
+                    next_attempt, new_max_retries, target_agent, brain_id or "operator", target_agent,
+                    self.storage.dumps(spec), now, self.storage.dumps(retry_context) if retry_context is not None else None,
                     task_id, task["status"], task["attempt_no"],
                 ),
             )
@@ -1479,11 +1551,22 @@ class RecoveryMixin:
                         + (f", session={resume_sid[:10]}" if resume_sid else ", context-replay")
                         + f") -> {target_agent}"
                     ),
-                    payload={"target_agent": target_agent, "resumed_session_id": resume_sid, "message": msg[:300]},
+                    payload={"target_agent": target_agent, "resumed_session_id": resume_sid, "message": said[:300],
+                             **({"objective_append": True} if kept else {})},
                 )
             )
+            if level_change:
+                events.append(self._level_change_event_in_tx(
+                    conn, task, level_change, attempt_no=next_attempt,
+                    actor_kind="claude_brain" if brain_id is not None else "human", actor_id=brain_id or actor_id,
+                ))
+            if permission_level is not None and granted:
+                self._grant_level_in_tx(conn, task_id, permission_level)
+            if accept_gaps:
+                self._accept_dispatch_in_tx(conn, spec, task["project_id"])
         self._broadcast_events(events, project_id)
         self._notify_workers_of_queued([task_id])
+        waiting = self.permission_waiting(task_id)
         return {
             "mode": "in_place_resume",
             "task_id": task_id,
@@ -1494,4 +1577,5 @@ class RecoveryMixin:
             "target_agent": target_agent,
             "resumed_session_id": resume_sid,
             "resumed_branch": resumed_branch,
+            **({"waiting": waiting} if waiting else {}),
         }

@@ -7,7 +7,7 @@ import os
 import re
 import sys
 import uuid
-from typing import Annotated, Any, Literal
+from typing import TYPE_CHECKING, Annotated, Any, Literal
 
 import httpx
 from mcp.server.mcpserver import MCPServer
@@ -21,9 +21,18 @@ from ma_brain.handoff_policy import (
     compact_report,
     compact_workers,
 )
-from ma_broker.scheduler import BrokerScheduler, PolicyViolationError, StateConflictError
-from ma_broker.scheduling.common import BRAIN_AWAIT_MAX_COALESCE_SEC, BRAIN_AWAIT_MAX_SEC
+from ma_broker.scheduling.common import (
+    BRAIN_AWAIT_MAX_COALESCE_SEC,
+    BRAIN_AWAIT_MAX_SEC,
+    PolicyViolationError,
+    StateConflictError,
+)
+from ma_core.broker_tls import broker_tls
+from ma_core.permission_levels import READ
 from ma_core.security import SecretResolutionError, resolve_secret_ref
+
+if TYPE_CHECKING:  # importing it takes longer than everything else here, and a planner turn waits for this server
+    from ma_broker.scheduler import BrokerScheduler
 
 RefreshQuota = Annotated[bool, Field(
     description="Refresh executor quota first. Waits up to 20 seconds and is limited to once every 10 minutes.",
@@ -45,6 +54,7 @@ ALLOWED_TASKSPEC_KEYS = {
     "scope",
     "base_commit",
     "reasoning_effort",
+    "permission_level",
     "explore",
     "base_from_task",
     "sandbox_mode",
@@ -104,6 +114,9 @@ def normalize_task_spec(raw: dict[str, Any], *, project_id: str, run_id: str) ->
         sandbox_mode = "read-only" if task_type in ("REVIEW", "VERIFY", "RESEARCH") else "workspace-write"
     else:
         sandbox_mode = raw_sandbox
+    permission_level = str(src.get("permission_level") or "").strip().lower()
+    if permission_level == READ:
+        sandbox_mode = "read-only"
 
     raw_obj = src.get("objective")
     if isinstance(raw_obj, str):
@@ -211,6 +224,8 @@ def normalize_task_spec(raw: dict[str, Any], *, project_id: str, run_id: str) ->
             normalized[opt] = src[opt]
     if src.get("reasoning_effort"):
         normalized["reasoning_effort"] = str(src["reasoning_effort"]).strip().lower()
+    if permission_level:  # an unknown name is refused by the schema, not run at the default
+        normalized["permission_level"] = permission_level
     if src.get("explore") is True or str(src.get("explore")).strip().lower() == "true":
         normalized["explore"] = True
     if src.get("base_from_task"):
@@ -258,7 +273,7 @@ class BrokerBrainClient:
             if path == "/api/v1/brain/events/await" else 310.0,
         )
         async with httpx.AsyncClient(
-            base_url=self.broker_url, timeout=timeout, trust_env=False, headers=self.headers
+            base_url=self.broker_url, timeout=timeout, trust_env=False, verify=broker_tls(), headers=self.headers
         ) as client:
             resp = await client.request(method, path, params=params, json=json_body)
             if resp.status_code >= 400:
@@ -297,6 +312,7 @@ class BrokerBrainClient:
         fresh: bool = False,
         spec_patch: dict[str, Any] | None = None,
         from_base: bool = False,
+        permission_level: str | None = None,
     ) -> dict[str, Any]:
         try:
             return await self.call(
@@ -311,6 +327,7 @@ class BrokerBrainClient:
                     "fresh": fresh,
                     "from_base": from_base,
                     "spec_patch": spec_patch,
+                    "permission_level": permission_level,
                 },
             )
         except _BrokerHTTPError as exc:
@@ -367,7 +384,7 @@ class BrokerBrainClient:
             if params.get("refresh_quota"):
                 brain = self._resolve_in_process_brain(s)
                 note = await s.refresh_brain_quota(brain["brain_id"] if brain else None)
-            workers = s.list_workers(include_offline=bool(params.get("include_offline", False)))
+            workers = s.list_workers_for_brain(include_offline=bool(params.get("include_offline", False)))
             return {"workers": workers, **({"note": note} if note else {})}
         if path == "/api/v1/brain/runs" and method == "POST":
             return s.create_or_update_run(
@@ -416,6 +433,7 @@ class BrokerBrainClient:
                     fresh=body.get("fresh", False),
                     from_base=body.get("from_base", False),
                     spec_patch=body.get("spec_patch"),
+                    permission_level=body.get("permission_level"),
                 )
             except ValueError as exc:
                 return {"error": str(exc)}
@@ -724,8 +742,9 @@ def create_mcp_server(client: BrokerBrainClient) -> MCPServer:
         "continues the last one's pushed code and session. `fresh=true` starts a new executor session and keeps "
         "that code; `from_base=true` drops it too and redoes the task from its base (the old branch "
         "stays). `resume_from_attempt` continues from that attempt, which must have been claimed or have "
-        "reported. The result's `start` says where the attempt begins. A queued task nobody has claimed is "
-        "revised in place instead (`next_target_agent`, `spec_patch` or `feedback` only)."
+        "reported. The result's `start` says where the attempt begins. `permission_level` changes what the task may "
+        "do from here on. A queued task nobody has claimed is revised in place instead (`next_target_agent`, "
+        "`spec_patch`, `permission_level` or `feedback` only)."
     ))
     async def retry_task(
         project_id: str,
@@ -737,6 +756,7 @@ def create_mcp_server(client: BrokerBrainClient) -> MCPServer:
         fresh: bool = False,
         spec_patch: dict[str, Any] | None = None,
         from_base: bool = False,
+        permission_level: str | None = None,
     ) -> dict[str, Any]:
         return await client.retry_task(
             project_id=project_id,
@@ -748,12 +768,14 @@ def create_mcp_server(client: BrokerBrainClient) -> MCPServer:
             fresh=fresh,
             spec_patch=spec_patch,
             from_base=from_base,
+            permission_level=permission_level,
         )
 
     @mcp.tool(description=(
-        "Send a reply to the operator in Studio. Use `in_reply_to` to reference their message ID. "
-        "Set `notify_only` for a status notice that needs no answer. In a conversation, set `propose_run` "
-        "(`goal`, optional `title`) to propose a run instead of starting work yourself."
+        "Write to the operator: an answer, a question, a risk or a changed plan. They see the state of every task "
+        "without it. Use `in_reply_to` to reference their message ID, and `notify_only` when you need no answer. In a "
+        "conversation without a running batch, set `propose_run` (`goal`, optional `title`) to begin what they asked "
+        "for: the run starts at once when this answers their message in a managed turn; otherwise the operator starts it."
     ))
     async def reply_to_operator(
         project_id: str, text: str, in_reply_to: str | None = None, run_id: str | None = None,
@@ -781,7 +803,10 @@ def create_mcp_server(client: BrokerBrainClient) -> MCPServer:
     async def forget_note(project_id: str, note_id: str) -> dict[str, Any]:
         return await client.call("POST", f"/api/v1/brain/projects/{project_id}/notes/{note_id}/forget")
 
-    @mcp.tool(description="Store a milestone report in the Broker for display to the operator.")
+    @mcp.tool(description=(
+        "Write a run's report: what was done, what is open. The operator reads it in the conversation; it is the run's "
+        "one result message, so do not repeat it with `reply_to_operator`."
+    ))
     async def write_milestone_report(
         project_id: str, run_id: str, title: str, summary_md: str,
     ) -> dict[str, Any]:

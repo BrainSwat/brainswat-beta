@@ -8,10 +8,11 @@ from types import SimpleNamespace
 import httpx
 import pytest
 
-from helpers import make_report, sample_project_cfg, sample_task
+from helpers import NO_GAPS, make_report, sample_project_cfg, sample_task
 from ma_core import terminal_launch
 from ma_core.config import BrokerConfig, utc_now_iso
 from ma_core.serve import create_unified_app
+from ma_git.worktree_manager import WorktreeManager
 
 NODE = "laptop"
 PID = "demo"
@@ -31,8 +32,9 @@ def test_commands_are_built_from_validated_ids_only():
     for bad in ("", "x; rm -rf ~", "$(id)", "-flag", "a b"):
         with pytest.raises(ValueError):
             terminal_launch.brain_attach_argv(bad)
-    with pytest.raises(ValueError):
-        terminal_launch.executor_resume_argv("custom", "s1")
+    for kind in ("custom", "dsh"):
+        with pytest.raises(ValueError, match="cannot be continued in a terminal"):
+            terminal_launch.executor_resume_argv(kind, "s1")
     assert terminal_launch.display_command(["claude", "attach", "a1"], "/tmp/my dir") == (
         "cd '/tmp/my dir' && claude attach a1"
     )
@@ -63,10 +65,29 @@ def test_terminal_choice_per_environment(tmp_path, monkeypatch):
     ]
 
 
+def test_windows_opens_the_session_through_powershell(tmp_path, monkeypatch):
+    monkeypatch.setattr(terminal_launch.platform, "system", lambda: "Windows")
+    if os.name == "nt":
+        monkeypatch.setenv("PATHEXT", ".exe")
+    plain = terminal_launch.terminal_argv(["codex", "resume", "s1"], "C:\\it's; here", {"PATH": str(tmp_path)})
+    assert plain[-1] == "Set-Location -LiteralPath 'C:\\it''s; here'; & 'codex' 'resume' 's1'" and "-NoExit" in plain
+    wt = tmp_path / "wt.exe"
+    wt.write_text("")
+    wt.chmod(0o755)
+    argv = terminal_launch.terminal_argv(["codex", "resume", "s1"], "C:\\it's; here", {"PATH": str(tmp_path)})
+    # Windows Terminal splits its command line at every unescaped semicolon.
+    assert argv[:3] == [str(wt), "-d", "C:\\it's\\; here"] and argv[-1] == "& 'codex' 'resume' 's1'"
+    assert terminal_launch.display_command(["claude", "attach", "a1"], "C:\\my dir", windows=True) == (
+        "cd 'C:\\my dir'; claude attach a1"
+    )
+
+
 @pytest.fixture
 async def live(tmp_path, monkeypatch):
     app = create_unified_app(BrokerConfig(data_dir=tmp_path / "broker"), auto_seed_project=False)
-    app.state.embedded_worker = SimpleNamespace(config=SimpleNamespace(node_id=NODE))
+    app.state.embedded_worker = SimpleNamespace(
+        config=SimpleNamespace(node_id=NODE), worktree_mgr=WorktreeManager(tmp_path / "repos", tmp_path / "wt"),
+    )
     sched = app.state.scheduler
     sched.register_project(sample_project_cfg(PID))
     for node, agent in ((NODE, "local-codex"), ("remote", "remote-agy")):
@@ -75,6 +96,7 @@ async def live(tmp_path, monkeypatch):
             "executors": [{
                 "agent_id": agent, "executor_type": agent.split("-")[1],
                 "adapter_mode": "cli_exec", "health": "READY", "health_detail": "", "capabilities": [],
+                "permission_gaps": NO_GAPS,
                 "max_concurrency": 1, "current_load": 0,
             }],
         })
@@ -104,6 +126,14 @@ async def test_local_executor_session_opens_in_a_terminal(live):
                                json={"project_id": PID, "task_id": "t-local-codex", "launch": True})
     assert opened.json()["launched"] is True
     assert launched == [["term", "codex", "resume", "sess-local"]]
+
+
+async def test_a_task_session_opens_where_the_task_ran(live, tmp_path):
+    client, _ = live
+    worktree = WorktreeManager(tmp_path / "repos", tmp_path / "wt").short_worktree_path(PID, "t-local-codex", 1)
+    worktree.mkdir()
+    shown = await client.post("/api/live/sessions/terminal", json={"project_id": PID, "task_id": "t-local-codex"})
+    assert shown.json()["command"] == terminal_launch.display_command(["codex", "resume", "sess-local"], str(worktree))
 
 
 async def test_remote_session_and_cross_origin_are_not_launched(live):

@@ -13,7 +13,19 @@ from typing import Any
 from unittest.mock import patch
 
 
-DISCOVERED_EXECUTOR_CLIS = ("agy", "claude", "codex", "aider", "cursor-agent", "agent")
+DISCOVERED_EXECUTOR_CLIS = ("agy", "claude", "codex", "dsh", "aider", "cursor-agent", "agent", "codebuddy")
+
+# What the Worker reports of an executor that holds every permission level, as the mock one does. Without it an executor
+# counts as an old Worker's, whose tasks wait until the operator accepts that its limits are unknown.
+NO_GAPS: dict[str, list[str]] = {"read": [], "edit": [], "edit_net": [], "full": []}
+
+
+def mock_executor(agent_id: str = "local-mock-1") -> dict[str, Any]:
+    """An entry of a Worker registration's `executors`."""
+    return {
+        "agent_id": agent_id, "executor_type": "mock", "adapter_mode": "mock", "health": "READY",
+        "capabilities": ["code_edit"], "max_concurrency": 8, "current_load": 0, "permission_gaps": NO_GAPS,
+    }
 
 
 @contextmanager
@@ -75,6 +87,7 @@ def sample_task(
     sandbox_mode: str = "workspace-write",
     verify_cmd: str = "python -m pytest -q",
     scope_paths: list[str] | None = None,
+    permission_level: str | None = None,
 ) -> dict:
     # A specific scope per task (F57: a Brain's writable tasks need one), disjoint so tasks never queue on each other.
     return {
@@ -98,6 +111,7 @@ def sample_task(
                 {"name": "unit-tests", "cmd": verify_cmd, "required": True, "timeout_sec": 60}
             ]
         },
+        **({"permission_level": permission_level} if permission_level else {}),
     }
 
 

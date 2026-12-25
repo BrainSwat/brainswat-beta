@@ -73,9 +73,10 @@ async def test_mcp_reply_can_be_read_in_studio_and_does_not_wake_brain(broker, m
     ))
     (tool,) = [tool for tool in await mcp.list_tools() if tool.name == "reply_to_operator"]
     assert tool.description == (
-        "Send a reply to the operator in Studio. Use `in_reply_to` to reference their message ID. "
-        "Set `notify_only` for a status notice that needs no answer. In a conversation, set `propose_run` "
-        "(`goal`, optional `title`) to propose a run instead of starting work yourself."
+        "Write to the operator: an answer, a question, a risk or a changed plan. They see the state of every task "
+        "without it. Use `in_reply_to` to reference their message ID, and `notify_only` when you need no answer. In a "
+        "conversation without a running batch, set `propose_run` (`goal`, optional `title`) to begin what they asked "
+        "for: the run starts at once when this answers their message in a managed turn; otherwise the operator starts it."
     )
     transport = httpx.ASGITransport(app=app, client=("10.1.2.3", 50000))
     with monkeypatch.context() as patch:

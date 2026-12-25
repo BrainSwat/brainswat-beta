@@ -17,19 +17,19 @@ import uuid
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from pathlib import Path
-from typing import Any
-
-from mcp.server.mcpserver import MCPServer
-from mcp.types import ToolAnnotations
+from typing import TYPE_CHECKING, Any
 
 from ma_core.messages import english, msg
 from ma_core.security import redact_secrets
 from ma_worker import env_remote
 from ma_worker.env_lock import (
-    DEFAULT_WAIT_SEC, MAX_COMMAND_SEC, EnvLockError, env_lock_client, run_with_env_lock, settle_abandoned,
+    DEFAULT_WAIT_SEC, MAX_COMMAND_SEC, EnvLockClient, EnvLockError, env_lock_client, run_with_env_lock, settle_abandoned,
 )
 from ma_worker.env_log import log_dir_for_policy, write_env_log
-from ma_worker.env_transfer import ENV_WORKTREE_VAR, register_transfer_tools
+from ma_worker.env_transfer import ENV_WORKTREE_VAR, SSH_ENV_TYPES, register_transfer_tools
+
+if TYPE_CHECKING:  # the Worker probes and runs commands with this module and never builds the server; the import is slow
+    from mcp.server.mcpserver import MCPServer
 
 # Commands/patterns blocked when an agent only has `inspect-only` permission on an Env.
 _WRITE_OR_DANGEROUS_PATTERNS = (
@@ -168,6 +168,97 @@ def _run_probe(argv: list[str], *, timeout: float) -> subprocess.CompletedProces
     )
 
 
+def _probe_tcp(host: str, port: int, parts: list[dict[str, Any]], *, banner: bool = False) -> bool:
+    try:
+        with socket.create_connection((host, port), timeout=3.5) as sock:
+            said = ""
+            if banner:
+                sock.settimeout(1.2)
+                try:
+                    said = sock.recv(80).decode("utf-8", errors="replace").strip().splitlines()[0]
+                except Exception:
+                    said = ""
+    except OSError as exc:
+        parts.append(msg("probe.tcp_down", host=host, port=port, error=f"{exc.__class__.__name__}: {exc}"))
+        return False
+    if said:
+        parts.append(msg("probe.tcp_ok_banner", host=host, port=port, banner=said[:48]))
+    else:
+        parts.append(msg("probe.tcp_ok", host=host, port=port))
+    return True
+
+
+# Why ssh did not log in, by its own words, and what that says about reaching the server: it was reached, it was not, or
+# (None) nothing beyond what the connection test found. The first that fits counts.
+_LOGIN_FAILURES: tuple[tuple[str, str, bool | None], ...] = (
+    (r"unprotected private key|bad permissions", "key_permissions", True),
+    (r"host key verification failed|identification has changed", "host_key", True),
+    (r"too many authentication failures", "too_many_keys", True),
+    (r"permission denied", "denied", True),
+    (r"could not resolve hostname|name or service not known", "unknown_name", False),
+    (r"connection refused", "refused", False),
+    (r"timed out|no route to host|network is unreachable", "silent", False),
+    (r"connection (closed|reset)", "closed", None),
+)
+
+
+def _ssh_destination(ssh_exe: str, target: str, port: int | None) -> dict[str, str]:
+    """What ssh makes of the target with its own configuration (`ssh -G`, which connects to nothing); empty: it did not say."""
+    try:
+        proc = _run_probe([ssh_exe, "-G", *(["-p", str(port)] if port else []), target], timeout=3.0)
+    except (OSError, subprocess.TimeoutExpired):
+        return {}
+    found: dict[str, str] = {}
+    for line in proc.stdout.splitlines() if proc.returncode == 0 else ():
+        key, _, value = line.strip().partition(" ")
+        found.setdefault(key.lower(), value.strip())
+    return found
+
+
+def _probe_ssh(env: dict[str, Any], parts: list[dict[str, Any]]) -> tuple[bool, bool | None]:
+    """Whether the server is reached, and whether it lets this computer in: on the target a command would go to."""
+    ssh_exe, target, port = _resolve_ssh_runner_and_target(env)
+    if not target or not ssh_exe:
+        parts.append(msg("probe.env.no_ssh" if target else "probe.env.no_host"))
+        return False, None
+    ssh = _ssh_destination(ssh_exe, target, port)
+    proxied = any(ssh.get(key, "none").lower() not in ("", "none") for key in ("proxyjump", "proxycommand"))
+    # Windows' ssh, started from WSL, may reach by name or on 127.0.0.1 what this side does not.
+    from_windows = ssh_exe.lower().endswith("ssh.exe") and _is_wsl()
+    reached = False
+    if ssh.get("hostname") and ssh.get("port", "").isdigit() and not proxied and not from_windows:
+        reached = _probe_tcp(ssh["hostname"], int(ssh["port"]), parts, banner=True)
+        if not reached:
+            return False, None
+    # Behind another server, or when ssh did not say where it goes, the login test alone decides.
+    cmd = [
+        ssh_exe, "-o", "BatchMode=yes", "-o", "GSSAPIAuthentication=no", "-o", "ConnectTimeout=5",
+        "-o", "StrictHostKeyChecking=accept-new", *(["-p", str(port)] if port else []), target, "echo MA_SSH_OK",
+    ]
+    try:
+        proc = _run_probe(cmd, timeout=10.0)
+    except subprocess.TimeoutExpired:
+        why, reaches, error = "slow", None, ""
+    except OSError as exc:
+        why, reaches, error = "other", None, str(exc)
+    else:
+        if proc.returncode == 0 and "MA_SSH_OK" in proc.stdout:
+            parts.append(msg("probe.env.ssh_ok", via="Windows OpenSSH" if from_windows else target))
+            return True, True
+        said = (proc.stderr or proc.stdout or "").strip()
+        error = (said.splitlines() or [f"exit code {proc.returncode}"])[-1].strip()
+        why, reaches = next(
+            ((name, reaches) for words, name, reaches in _LOGIN_FAILURES if re.search(words, said, re.IGNORECASE)),
+            # 255 is ssh's own failure; any other code came from the server, after a login.
+            ("other", None) if proc.returncode == 255 else ("no_shell", True),
+        )
+        if proxied and re.search(r"connection (closed|reset)", said, re.IGNORECASE):  # it ended at the server in between
+            why, reaches = "jump_denied" if why == "denied" else why, False
+    parts[:] = [msg(f"probe.env.login.{why}", target=target, **({"error": error[:100]} if why == "other" else {}))]
+    ok = reached if reaches is None else reaches
+    return ok, False if ok else None
+
+
 def probe_env_from_worker(env: dict[str, Any]) -> dict[str, Any]:
     """Run a real connectivity + non-interactive auth dial test from this Worker machine."""
     started = time.perf_counter()
@@ -198,12 +289,15 @@ def probe_env_from_worker(env: dict[str, Any]) -> dict[str, Any]:
         else:
             distro = host_only if host_only and host_only.lower() not in ("localhost", "127.0.0.1", "wsl", "local") else ""
             cmd = [wsl_exe, "-d", distro, "--", "true"] if distro else [wsl_exe, "-l", "-q"]
-            proc = _run_probe(cmd, timeout=5.0)
-            ok = proc.returncode == 0
+            try:
+                code: int | str = _run_probe(cmd, timeout=12.0).returncode  # it may have to start first
+            except subprocess.TimeoutExpired:
+                code = "timeout"
+            ok = code == 0
             if ok:
                 say("probe.env.wsl_ok", distro=distro or "default")
             else:
-                say("probe.env.wsl_failed", code=proc.returncode)
+                say("probe.env.wsl_failed", code=code)
     elif env_type == "docker":
         docker_exe = shutil.which("docker")
         if not docker_exe:
@@ -225,63 +319,17 @@ def probe_env_from_worker(env: dict[str, Any]) -> dict[str, Any]:
                         say("probe.env.docker_down", error=out[:140])
             except Exception as exc:
                 say("probe.env.docker_error", error=str(exc))
-    elif env_type in ("ssh", "tailscale", "cloud_sandbox", "k8s"):
-        default_port = 6443 if env_type == "k8s" else 22
+    elif env_type in SSH_ENV_TYPES:
+        ok, ssh_auth_ok = _probe_ssh(env, parts)
+    elif env_type == "k8s":
         try:
-            target_port = int(port) if port not in (None, "") else default_port
+            target_port = int(port) if port not in (None, "") else 6443
         except (TypeError, ValueError):
-            target_port = default_port
+            target_port = 6443
         if not host_only:
             say("probe.env.no_host")
         else:
-            try:
-                with socket.create_connection((host_only, target_port), timeout=3.5) as sock:
-                    banner = ""
-                    if env_type == "ssh":
-                        sock.settimeout(1.2)
-                        try:
-                            banner = sock.recv(80).decode("utf-8", errors="replace").strip().splitlines()[0]
-                        except Exception:
-                            banner = ""
-                    ok = True
-                    if banner:
-                        say("probe.tcp_ok_banner", host=host_only, port=target_port, banner=banner[:48])
-                    else:
-                        say("probe.tcp_ok", host=host_only, port=target_port)
-            except OSError as exc:
-                say("probe.tcp_down", host=host_only, port=target_port, error=f"{exc.__class__.__name__}: {exc}")
-
-            # If TCP succeeded for SSH, also verify non-interactive BatchMode SSH authentication!
-            if ok and env_type == "ssh":
-                ssh_exe, ssh_target, ssh_port = _resolve_ssh_runner_and_target(env)
-                if ssh_exe and ssh_target:
-                    cmd = [
-                        ssh_exe,
-                        "-o",
-                        "BatchMode=yes",
-                        "-o",
-                        "GSSAPIAuthentication=no",
-                        "-o",
-                        "ConnectTimeout=5",
-                        "-o",
-                        "StrictHostKeyChecking=accept-new",
-                    ]
-                    if ssh_port:
-                        cmd.extend(["-p", str(ssh_port)])
-                    cmd.extend([ssh_target, "echo MA_SSH_OK"])
-                    try:
-                        proc = _run_probe(cmd, timeout=10.0)
-                        if proc.returncode == 0 and "MA_SSH_OK" in proc.stdout:
-                            ssh_auth_ok = True
-                            via_tag = "Windows OpenSSH" if ssh_exe.lower().endswith("ssh.exe") and _is_wsl() else ssh_target
-                            say("probe.env.ssh_ok", via=via_tag)
-                        else:
-                            ssh_auth_ok = False
-                            err = (proc.stderr or proc.stdout or "").strip().splitlines()[-1:] or ["auth failed"]
-                            say("probe.env.ssh_denied", target=ssh_target, error=err[0][:100])
-                    except Exception as exc:
-                        ssh_auth_ok = False
-                        say("probe.env.ssh_error", error=str(exc))
+            ok = _probe_tcp(host_only, target_port, parts)
     else:
         say("probe.env.unsupported", env_type=env_type)
 
@@ -332,7 +380,7 @@ def execute_on_env_from_worker(
 
     if env_type == "local":
         pass
-    elif env_type in ("ssh", "tailscale", "cloud_sandbox"):
+    elif env_type in SSH_ENV_TYPES:
         ssh_exe, ssh_target, ssh_port = _resolve_ssh_runner_and_target(env)
         if not ssh_exe:
             return {"ok": False, "error": "Worker host has no `ssh` binary in PATH"}
@@ -431,6 +479,9 @@ class EnvPolicyReader:
     def node_id(self) -> str:
         return str(self._load().get("node_id") or "").strip()
 
+    def out_of_reach(self, target: dict[str, Any]) -> bool:
+        return env_out_of_reach(target, self._load())
+
     def broker_url(self) -> str:
         return (self.explicit_broker_url or str(self._load().get("broker_url") or "")).strip().rstrip("/")
 
@@ -451,8 +502,10 @@ class EnvPolicyReader:
         if not self.policy_file and self.explicit_broker_url:
             import httpx
 
+            from ma_core.broker_tls import broker_tls
+
             try:
-                with httpx.Client(timeout=8.0, trust_env=False) as client:
+                with httpx.Client(timeout=8.0, trust_env=False, verify=broker_tls()) as client:
                     resp = client.get(f"{self.explicit_broker_url}/api/live/env/authorized", params={"agent_id": aid})
                     if resp.status_code == 200:
                         return list(resp.json().get("authorized_envs") or [])
@@ -464,25 +517,79 @@ class EnvPolicyReader:
 
 def _should_route_via_broker(target: dict[str, Any], local_node_id: str) -> bool:
     target_wn = str(target.get("worker_node_id") or "").strip()
-    # Legacy aliases need the Broker to resolve the embedded Worker.
+    # The Broker names the node. An older one sends its alias for the computer it runs on, which may not be this one.
     return target_wn in ("", "broker-local") or target_wn != local_node_id
 
 
+def env_out_of_reach(target: dict[str, Any], policy: dict[str, Any]) -> bool:
+    """On a computer paired over Tailscale: whether only the other computer could run something on this Env."""
+    return policy.get("relay") is False and _should_route_via_broker(target, str(policy.get("node_id") or "").strip())
+
+
+def _out_of_reach(env_id: str) -> dict[str, Any]:
+    return {"ok": False, "env_id": env_id, "ran": "no", "error": (
+        f"Env '{env_id}' belongs to another computer, and an agent on a paired computer cannot use it: nothing was run. "
+        "Do not try to reach it another way. If the task needs it, say so in `blockers`: the task has to go to an agent "
+        "on the computer that connects to this Env."
+    )}
+
+
+# How the Broker refuses, before it asks anybody. Others, a proxy's 408 or 499 say, may come after the command was passed on.
+_REFUSED = (400, 401, 403, 405, 409, 413, 422)
+
+
 async def _relay_env_request(
-    broker_url: str, operation: str, payload: dict[str, Any], timeout_sec: float,
+    broker_url: str, operation: str, payload: dict[str, Any], timeout_sec: float, *,
+    lock: EnvLockClient | None = None, hold_id: str = "",
 ) -> dict[str, Any]:
+    """Have the Broker ask the computer that connects to the Env. Within a task (`lock`) the task's own token says who
+    asks; a session without one uses the operator's route, as before.
+
+    When there is no result, the answer says whether the command was not run (`ran` "no") or may have run ("maybe").
+    """
+    env_id = str(payload["env_id"])
+
+    def failed(why: str, *, ran: str) -> dict[str, Any]:
+        text = f"Broker could not relay {operation} for env '{env_id}': {why}"
+        if operation == "probe":
+            return {"ok": False, "env_id": env_id, "error": text}
+        text += ". The command was not run." if ran == "no" else (
+            ". The command may have run, and may still be running: check the Env before you run it again.")
+        return {"ok": False, "env_id": env_id, "ran": ran, "error": text}
+
     if not broker_url:
-        return {"ok": False, "error": f"Broker URL required to route env '{payload['env_id']}' to its Worker"}
+        return {"ok": False, "ran": "no", "error": f"Broker URL required to route env '{env_id}' to its Worker"}
 
     import httpx
 
+    from ma_core.broker_tls import broker_tls
+
     try:
-        async with httpx.AsyncClient(timeout=timeout_sec, trust_env=False) as client:
-            resp = await client.post(f"{broker_url}/api/live/env/{operation}", json=payload)
-            resp.raise_for_status()
-            return resp.json()
-    except (httpx.HTTPError, ValueError) as exc:
-        return {"ok": False, "error": f"Broker could not relay {operation} for env '{payload['env_id']}': {exc}"}
+        resp = None
+        if lock is not None:
+            asked = {key: value for key, value in payload.items() if key != "agent_id"}  # the lease says whose task it is
+            resp = await lock.ask_env(operation, {**asked, "hold_id": hold_id}, timeout_sec=timeout_sec)
+        if resp is None or resp.status_code == 404:  # 404: a Broker older than that route, which has run nothing
+            async with httpx.AsyncClient(timeout=timeout_sec, trust_env=False, verify=broker_tls()) as client:
+                resp = await client.post(f"{broker_url}/api/live/env/{operation}", json=payload)
+            if resp.status_code == 404:  # neither route: the entrance for paired computers
+                return _out_of_reach(env_id)
+    except (httpx.ConnectError, httpx.ConnectTimeout) as exc:
+        return failed(f"it cannot be reached ({exc or type(exc).__name__})", ran="no")
+    except httpx.HTTPError as exc:
+        return failed(f"no answer ({exc or type(exc).__name__})", ran="maybe")
+    try:
+        answer = resp.json()
+    except ValueError:
+        answer = None
+    if resp.status_code in _REFUSED:
+        detail = answer.get("detail") if isinstance(answer, dict) else None
+        return failed(f"HTTP {resp.status_code}: {detail or 'refused'}", ran="no")
+    if not resp.is_success or not isinstance(answer, dict):
+        return failed(f"HTTP {resp.status_code}", ran="maybe")
+    if operation == "exec" and "did not respond within timeout" in str(answer.get("error") or ""):  # an older Broker
+        return {**answer, **failed(str(answer["error"]), ran="maybe")}
+    return answer
 
 
 @asynccontextmanager
@@ -510,10 +617,13 @@ def create_env_mcp_server(
     worktree: Path | None = None,
     lock_context: Path | None = None,
 ) -> MCPServer:
-    """Create the `ma-env` MCP server, relaying requests for other Workers through the Broker.
+    """Create the `ma-env` MCP server, relaying requests for other computers through the Broker.
 
     `worktree` is the task worktree the Worker launched this server for (F62 transfer tools); None disables transfer.
     """
+    from mcp.server.mcpserver import MCPServer
+    from mcp.types import ToolAnnotations
+
     reader = EnvPolicyReader(policy_file, default_agent_id=default_agent_id, broker_url=broker_url)
     mcp = MCPServer(
         name="ma-env",
@@ -533,7 +643,9 @@ def create_env_mcp_server(
     @mcp.tool(
         description=(
             "List the Env nodes this agent is authorized to use on the canvas, with each one's `env_id`, type, host, "
-            "permission (`exec` or `inspect-only`) and work directory."
+            "permission (`exec` or `inspect-only`) and work directory. `relayed` is true when another computer connects to "
+            "the Env and runs the commands for you: at most 180 seconds each, and no file transfer. `out_of_reach` names "
+            "Envs of the canvas that cannot be used from the computer you run on."
         ),
         annotations=ToolAnnotations(
             read_only_hint=True,
@@ -544,6 +656,7 @@ def create_env_mcp_server(
     )
     async def list_authorized_envs(agent_id: str | None = None) -> dict[str, Any]:
         envs = reader.authorized_envs_for(agent_id)
+        beyond = [e.get("id") or e.get("env_id") for e in envs if reader.out_of_reach(e)]
         safe_envs = [
             {
                 "env_id": e.get("id") or e.get("env_id"),
@@ -554,15 +667,17 @@ def create_env_mcp_server(
                 "os": e.get("os"),
                 "permission": e.get("permission"),
                 "worker_node_id": e.get("worker_node_id") or "",
+                "relayed": _should_route_via_broker(e, reader.node_id()),
                 "summary_hint": e.get("summary_hint") or "",
                 "work_dir": e.get("work_dir") or "",
                 "exclusive_only": bool(e.get("exclusive_only")),
             }
-            for e in envs
+            for e in envs if not reader.out_of_reach(e)
         ]
         return {
             "agent_id": reader.resolve_agent_id(agent_id),
             "authorized_envs": safe_envs,
+            **({"out_of_reach": beyond} if beyond else {}),
         }
 
     @mcp.tool(
@@ -583,11 +698,17 @@ def create_env_mcp_server(
                 "ok": False,
                 "error": f"Topology policy denies access to env '{env_id}'. Call list_authorized_envs to inspect allowed Envs.",
             }
+        target_id = str(target.get("id") or target.get("env_id") or env_id)
+        if reader.out_of_reach(target):
+            return _out_of_reach(target_id)
         if _should_route_via_broker(target, reader.node_id()):
+            try:
+                lock = env_lock_client(lock_context, reader.broker_url())
+            except EnvLockError as exc:
+                return {"ok": False, "env_id": target_id, "error": str(exc)}
             return await _relay_env_request(
-                reader.broker_url(), "probe",
-                {"env_id": target.get("id") or target.get("env_id") or env_id, "agent_id": aid},
-                timeout_sec=15.0,
+                reader.broker_url(), "probe", {"env_id": target_id, "agent_id": aid},
+                timeout_sec=env_remote.ENV_CHECK_SEC + 10, lock=lock,
             )
         res = await asyncio.to_thread(probe_env_from_worker, target)
         res.pop("detail_i18n", None)  # for Studio; the agent reads the English detail
@@ -601,12 +722,15 @@ def create_env_mcp_server(
             "`exclusive=true` waits until nothing else runs on the Env and keeps others off it meanwhile "
             "(use it for performance measurements). `wait_sec` bounds the wait (default 1800, max 7200); "
             "when it passes, the command is not run and the call returns `busy` with who holds the Env. "
-            "`timeout_sec` bounds the command itself (max 1800; 180 when another node runs it). When the call times "
+            "`timeout_sec` bounds the command itself (max 1800; 180 on an Env that `list_authorized_envs` calls "
+            "`relayed`). The answer has the first 8,000 characters of stdout and 4,000 of stderr; write longer output to a "
+            "file and read the part you need. When the call times "
             "out or the task is cancelled, the processes the command started on the Env are ended: TERM first, KILL a "
-            "few seconds later (a command another node runs does not learn of the cancelled task and runs to its own "
+            "few seconds later (a relayed command does not learn of the cancelled task and runs to its own "
             "limit). What a command that has finished left in the background on purpose keeps running. When `note` in "
             "the answer says that the end of the processes is not guaranteed or not confirmed, check for leftovers "
-            "yourself, above all before an exclusive measurement."
+            "yourself, above all before an exclusive measurement. When a relayed command has no result, `ran` says "
+            "whether it was not run (`no`) or may have run (`maybe`): then look at the Env before you repeat it."
         ),
         annotations=ToolAnnotations(
             read_only_hint=False,
@@ -647,6 +771,17 @@ def create_env_mcp_server(
             return {"ok": False, "error": err}
         perm = str(target.get("permission") or "inspect-only")
         lock_env_id = str(target.get("id") or target.get("env_id") or env_id)
+        if reader.out_of_reach(target):
+            answer = _out_of_reach(lock_env_id)
+            write_env_log(
+                command_log_dir,
+                {
+                    "op": "exec", "phase": "end", "call_id": call_id, "agent_id": aid, "env_id": lock_env_id,
+                    "command": command, "ok": False, "outcome": "denied", "error": answer["error"],
+                },
+                lock_context=lock_context,
+            )
+            return answer
         if perm == "inspect-only":
             safe, reason = is_readonly_command_safe(command)
             if not safe:
@@ -668,6 +803,7 @@ def create_env_mcp_server(
                 return {"ok": False, "error": reason}
         is_exclusive = exclusive or bool(target.get("exclusive_only"))
         is_relayed = _should_route_via_broker(target, reader.node_id())
+        hold_id = uuid.uuid4().hex  # a relayed command names the hold it runs under
         ran = False
 
         async def run() -> dict[str, Any]:
@@ -698,8 +834,9 @@ def create_env_mcp_server(
                             "command": command,
                             "timeout_sec": timeout_sec,
                         },
-                        # Longer than the Broker waits for that Worker (`live_env_exec`), which includes the clean-up.
-                        timeout_sec=max(3, min(timeout_sec, 180)) + env_remote.OVERRUN_SEC + 8,
+                        # Longer than the Broker takes at most, which includes the clean-up after a timeout.
+                        timeout_sec=env_remote.relay_call_sec(env_remote.relay_command_sec(timeout_sec)),
+                        lock=lock, hold_id=hold_id,
                     )
                 else:
                     local_res = await asyncio.to_thread(
@@ -734,7 +871,7 @@ def create_env_mcp_server(
             err_text = str(res.get("error") or "")
             if ok:
                 outcome = "ok"
-            elif is_relayed and err_text.startswith(("Broker could not relay", "Broker URL required")):
+            elif is_relayed and ("ran" in res or err_text.startswith(("Broker could not relay", "Broker URL required"))):
                 outcome = "relay_error"
             elif "timed out" in err_text.lower():
                 outcome = "timeout"
@@ -787,7 +924,7 @@ def create_env_mcp_server(
             )
             return {"ok": False, "env_id": lock_env_id, "error": err}
         result = await run_with_env_lock(
-            lock, lock_env_id, run, exclusive=is_exclusive, wait_sec=wait_sec,
+            lock, lock_env_id, run, exclusive=is_exclusive, wait_sec=wait_sec, hold_id=hold_id,
         )
         if not ran:
             outcome = "busy" if result.get("busy") else "lock_error"

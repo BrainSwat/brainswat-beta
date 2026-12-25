@@ -12,12 +12,20 @@ scrubbed recording of that session. What ACP gives less of than the native adapt
   never ask (OpenCode does not). Permission requests are answered from the task scope when they come, but the
   scope check on the worktree diff is the guard. A read-only round is not enforced either (write requests are
   refused when the agent asks), so the profile advertises `workspace-write` only and automatic rerouting never
-  picks an ACP executor for a read-only task; one dispatched to it directly still runs.
-- Usage is the prompt result's token counts and the session's reported cost. There is no quota or account data,
-  and no reasoning-effort setting.
+  picks an ACP executor for a read-only task; one dispatched to it directly still runs. A permission level decides
+  the answers the same way, and what it cannot promise is reported as gaps.
+- Usage is the prompt result's token counts and the session's reported cost. There is no quota or account data.
+- Effort is a session option of category `thought_level`, which an agent offers per model or not at all (OpenCode 2.6.7:
+  half of its free models have none). A level the model does not offer never fails a task: it runs with the default.
 - ACP has no call that lists models: they are the `model` option of a session. `probe_models` opens one session in
   an empty temporary directory (`initialize`, `session/new`, then `session/close` when advertised; never a prompt,
-  so no model call) to read them before the first task; every task's session refreshes them after that.
+  so no model call) to read them before the first task; every task's session refreshes them after that. Effort levels
+  are read for the configured model only: a new OpenCode session starts with the model last chosen over ACP, so the
+  probe puts back the one it found, and going through every model would leave more to put back.
+
+WorkBuddy (`codebuddy --acp`, measured with 2.191.6) runs here too; `ma_worker/workbuddy.py` holds what is its own. It asks
+before every write, command and fetch, names the file only in the request's `rawInput`, reports tokens in
+`usage_update` instead of the prompt's result, and answers `session/load` from another directory with an empty session.
 """
 
 from __future__ import annotations
@@ -27,7 +35,6 @@ import json
 import os
 import re
 import shlex
-import shutil
 import tempfile
 import time
 import uuid
@@ -38,14 +45,20 @@ from pathlib import Path
 from typing import Any, AsyncIterator, Callable
 
 from ma_core.instruction_files import instruction_file_for_cli, valid_instruction_filename
+from ma_core.messages import english, msg
+from ma_core.permission_levels import EDIT, FULL, READ
 from ma_core.task_scope import scope_matches
 from ma_core.version import package_version
+from ma_worker import workbuddy
+from ma_worker.adapters.account import account_result
 from ma_worker.adapters.base import (
     ExecutionEvent,
     ExecutionHandle,
     ExecutionInvocation,
+    ExecutorAccount,
     ExecutorAdapter,
     ExecutorOutputSummary,
+    UNCONFINED_GAPS,
     WorkerCapabilityProfile,
     add_usage,
     capture_message_summary,
@@ -56,11 +69,12 @@ from ma_worker.adapters.base import (
     is_read_only,
     note_quota_exhaustion,
     output_summary_from_message,
+    permission_request,
     read_summary_file,
     summary_mtime,
     with_summary_instructions,
 )
-from ma_worker.discovery import discover_cli_version
+from ma_worker.discovery import discover_cli_version, find_program
 from ma_worker.win_job import ManagedProcess, spawn_managed_process
 
 PROTOCOL_VERSION = 1
@@ -71,15 +85,24 @@ METHOD_NOT_FOUND = -32601
 RECORD_ENV = "MA_ACP_RECORD"
 FINAL_MESSAGE_LIMIT = 100_000
 WRITE_KINDS = frozenset({"edit", "delete", "move"})
+# What an agent calls the effort (OpenCode) or thinking (WorkBuddy) a model has when nobody chose one.
+DEFAULT_EFFORT = frozenset({"default", "enabled"})
+# How often a round goes on after an agent ended its turn because a request of its own was refused.
+REFUSALS_MAX = 3
+_PATH_KEYS = ("file_path", "filePath", "notebook_path", "path")
 _SESSION_COSTS_MAX = 256
 
 
 class AcpError(Exception):
-    """The agent answered a request with a JSON-RPC error."""
+    """The agent answered a request with a JSON-RPC error. `message` is what the error's own `data` says where the
+    message itself is only the name of the code."""
 
-    def __init__(self, method: str, code: Any, message: str) -> None:
+    def __init__(self, method: str, code: Any, message: str, data: Any = None) -> None:
+        said = data.get("message") if isinstance(data, dict) else None
+        if isinstance(said, str) and said.strip() and message.strip().lower() in ("", "internal error"):
+            message = said
         super().__init__(f"{method}: {message}")
-        self.method, self.code, self.message = method, code, message
+        self.method, self.code, self.message, self.data = method, code, message, data
 
 
 class AcpExited(Exception):
@@ -237,7 +260,7 @@ class AcpConnection:
                 return
             error = message.get("error")
             if isinstance(error, dict):
-                entry[1].set_exception(AcpError(entry[0], error.get("code"), str(error.get("message") or "")))
+                entry[1].set_exception(AcpError(entry[0], error.get("code"), str(error.get("message") or ""), error.get("data")))
             else:
                 result = message.get("result")
                 entry[1].set_result(result if isinstance(result, dict) else {})
@@ -295,6 +318,7 @@ class _Round:
     events: asyncio.Queue[ExecutionEvent | None]
     session_id: str = ""
     replaying: bool = False  # `session/load` replays the earlier conversation as updates: not this round's output
+    replayed: int = 0  # how much of it came
     message_key: str = ""
     message_text: str = ""
     message_pending: bool = False
@@ -303,6 +327,10 @@ class _Round:
     tools: dict[str, dict[str, Any]] = field(default_factory=dict)
     last_plan: str = ""
     cost_usd: float | None = None
+    # Tokens by model response, for an agent that reports them in `usage_update`: one table per notation, because
+    # WorkBuddy sends every response in both, under different IDs.
+    usage: dict[str, dict[str, dict[str, Any]]] = field(default_factory=dict)
+    refused: list[str] = field(default_factory=list)  # why requests were refused since the last prompt
 
     def emit(self, message: str) -> None:
         self.events.put_nowait(ExecutionEvent(kind="progress", message=message))
@@ -327,6 +355,7 @@ class AcpAdapter(ExecutorAdapter):
         *,
         command: list[str] | str,
         model_hint: str = "",
+        reasoning_effort: str = "",
         capabilities: list[str] | None = None,
         max_concurrency: int = 1,
         instruction_file: str | None = None,
@@ -340,12 +369,15 @@ class AcpAdapter(ExecutorAdapter):
             instruction_file if valid_instruction_filename(instruction_file) else instruction_file_for_cli(self.command[0])
         )
         self.model_hint = model_hint.strip()
+        self.reasoning_effort = reasoning_effort.strip().lower()
         self.capabilities = capabilities or ["code_edit", "shell_exec"]
         self.local_root = Path(local_root) if local_root else None
-        self.agent_name = "ACP agent"
+        self.workbuddy = workbuddy.is_workbuddy(self.command)
+        self.agent_name = workbuddy.NAME if self.workbuddy else "ACP agent"
         self._models: list[str] = []
         self._default_model = ""  # the agent's own choice for a new session
         self._models_detail = ""  # why the last model probe found no list, for display
+        self._effort_levels: list[str] | None = None  # what the configured model offers; None until read
         self._models_probed = False
         self._model_probe_lock = asyncio.Lock()
         self._login_detail = ""
@@ -353,9 +385,12 @@ class AcpAdapter(ExecutorAdapter):
         self._session_costs: dict[str, float] = {}
 
     async def probe(self) -> WorkerCapabilityProfile:
-        found = shutil.which(self.command[0])
+        found = find_program(self.command[0])
+        problem = await asyncio.to_thread(workbuddy.problem, found) if found and self.workbuddy else None
         if not found:
             health, detail = "OFFLINE", f"Binary '{self.command[0]}' not found in PATH"
+        elif problem:
+            health, detail = "OFFLINE", english(problem)
         elif self._login_detail:
             health, detail = "DEGRADED", self._login_detail
         else:
@@ -369,6 +404,11 @@ class AcpAdapter(ExecutorAdapter):
             max_concurrency=self.max_concurrency,
             current_load=self.current_load,
             model_hint=self.model_hint,
+            # What tasks run with: a level the model does not offer is not used.
+            reasoning_effort=(
+                self.reasoning_effort if self._effort_levels is None or self.reasoning_effort in self._effort_levels else ""
+            ),
+            effort_levels=self._effort_levels,
             # A session's `model` option, read by `probe_models` and again by every task. Not exhaustive: it is
             # a snapshot from one directory, and the session refuses a model it does not offer at run time.
             available_models=list(self._models),
@@ -378,12 +418,33 @@ class AcpAdapter(ExecutorAdapter):
             cli_version=await asyncio.to_thread(discover_cli_version, found) if found else "",
             health_detail=detail,
             supported_sandboxes=["workspace-write"],
+            permission_gaps=workbuddy.permission_gaps() if self.workbuddy else UNCONFINED_GAPS,
         )
+
+    async def probe_account(self) -> ExecutorAccount:
+        if not self.workbuddy:
+            return await super().probe_account()
+        signed_in = await asyncio.to_thread(workbuddy.sign_in)
+        if not signed_in:
+            return account_result("workbuddy sign-in", error="Not signed in")
+        if self._login_detail:  # signed in since the agent refused: its models can be read now
+            self._login_detail, self._models_probed = "", False
+        return account_result("workbuddy sign-in", "api" if signed_in == "key" else "subscription")
+
+    def _launch_env(self, invocation: ExecutionInvocation | None = None) -> dict[str, str]:
+        env = super()._launch_env(invocation)
+        return {**env, **workbuddy.RUN_ENV} if self.workbuddy else env
 
     # ---- model probe ----------------------------------------------------------------------------------
 
     def model_probe_due(self) -> bool:
-        return not self._models_probed and shutil.which(self.command[0]) is not None
+        return not self._models_probed and find_program(self.command[0]) is not None
+
+    def keep_models_of(self, previous: ExecutorAdapter) -> None:
+        if isinstance(previous, AcpAdapter) and previous.command == self.command:
+            self._models, self._default_model = previous._models, previous._default_model
+            if previous.model_hint == self.model_hint:
+                self._effort_levels = previous._effort_levels
 
     async def probe_models(self) -> None:
         """Read the agent's models from a throwaway session; a failure leaves a short reason, never a health change."""
@@ -391,7 +452,7 @@ class AcpAdapter(ExecutorAdapter):
             self._models_probed = True
             step = ["start"]
             try:
-                _option_id, offered, current = await asyncio.wait_for(
+                offered, current, efforts = await asyncio.wait_for(
                     self._model_session(step), self.model_probe_timeout_sec,
                 )
             except asyncio.TimeoutError:
@@ -403,14 +464,17 @@ class AcpAdapter(ExecutorAdapter):
             else:
                 if offered:
                     self._models, self._default_model, self._models_detail = offered, current, ""
+                    if efforts is not None:
+                        self._effort_levels = efforts
                     return
                 detail = "The agent offers no model option"
             # The last list that was read stays: a failed refresh does not empty the dropdown.
             self._models_detail = detail[:160]
 
-    async def _model_session(self, step: list[str]) -> tuple[str, list[str], str]:
-        """`initialize` and `session/new` in an empty temporary directory, then close the session and stop."""
-        found = shutil.which(self.command[0])
+    async def _model_session(self, step: list[str]) -> tuple[list[str], str, list[str] | None]:
+        """`initialize` and `session/new` in an empty temporary directory, then close the session and stop. Returns
+        the offered models, the current one and the effort levels of the configured model (None when not read)."""
+        found = find_program(self.command[0])
         if not found:
             raise _ModelProbeFailed(f"Binary '{self.command[0]}' not found in PATH")
         workdir = model_probe_dir()
@@ -429,20 +493,34 @@ class AcpAdapter(ExecutorAdapter):
             try:
                 step[0] = "initialize"
                 init = await conn.call("initialize", self._initialize_params(), None)
-                info = init.get("agentInfo") if isinstance(init.get("agentInfo"), dict) else {}
-                if info.get("name"):
-                    self.agent_name = f"ACP agent ({str(info['name'])[:40]})"
+                self._name_from(init)
                 caps = init.get("agentCapabilities") if isinstance(init.get("agentCapabilities"), dict) else {}
                 session_caps = caps.get("sessionCapabilities") if isinstance(caps.get("sessionCapabilities"), dict) else {}
                 step[0] = "session/new"
                 session = await conn.call("session/new", {"cwd": str(workdir), "mcpServers": []}, None)
                 session_id = str(session.get("sessionId") or "")
+                option_id, offered, current = self._model_option(session.get("configOptions"))
+                options = session.get("configOptions") if self.model_hint in ("", current) else None
+                if self.model_hint != current and self.model_hint in offered:
+                    step[0] = "session/set_config_option"
+                    with suppress(AcpError):  # the levels stay unknown; the model list is still an answer
+                        for value in (self.model_hint, current):
+                            answer = await conn.call(
+                                "session/set_config_option",
+                                {"sessionId": session_id, "configId": option_id, "value": value}, None,
+                            )
+                            if value == self.model_hint:
+                                options = answer.get("configOptions")
+                            if not current:
+                                break
                 if session_id and "close" in session_caps:
                     step[0] = "session/close"
                     with suppress(AcpError, AcpExited, AcpTimeout):
                         await conn.call("session/close", {"sessionId": session_id}, self.exit_wait_sec)
             except AcpError as exc:
                 if exc.code == AUTH_REQUIRED:
+                    if self.workbuddy:
+                        self._login_detail = english(msg("workbuddy.login"))
                     raise _ModelProbeFailed("Not logged in") from exc
                 raise _ModelProbeFailed(f"{exc.method} failed: {' '.join(exc.message.split())[:100]}") from exc
             except AcpExited as exc:
@@ -451,7 +529,7 @@ class AcpAdapter(ExecutorAdapter):
                 code = managed.proc.returncode
                 raise _ModelProbeFailed(reason or f"Exited (code {code}) before answering {step[0]}") from exc
             await conn.finish(self.exit_wait_sec)
-            return self._model_option(session.get("configOptions"))
+            return offered, current, self._levels(options)
         finally:
             if managed is not None:
                 await managed.terminate_tree()  # the whole tree, also when the agent itself has already left
@@ -467,9 +545,11 @@ class AcpAdapter(ExecutorAdapter):
         return self.local_root / "acp-recordings" / f"{task}-a{invocation.attempt_no}-{execution_id}.jsonl"
 
     async def start(self, invocation: ExecutionInvocation) -> ExecutionHandle:
-        argv = [shutil.which(self.command[0]) or self.command[0], *self.command[1:]]
+        argv = [find_program(self.command[0]) or self.command[0], *self.command[1:]]
+        if self.workbuddy:
+            argv += workbuddy.run_args(invocation)
         previous_summary = summary_mtime(invocation.output_summary_path)
-        with executor_launch("ACP agent"):
+        with executor_launch(self.agent_name):
             managed = await spawn_managed_process(
                 argv,
                 cwd=invocation.worktree_path,
@@ -514,7 +594,10 @@ class AcpAdapter(ExecutorAdapter):
 
     def _on_update(self, state: _Round, params: dict[str, Any]) -> None:
         update = params.get("update")
-        if state.replaying or not isinstance(update, dict):
+        if not isinstance(update, dict):
+            return
+        if state.replaying:
+            state.replayed += update.get("sessionUpdate") in ("user_message_chunk", "agent_message_chunk", "tool_call")
             return
         if state.session_id and params.get("sessionId") not in (None, state.session_id):
             return  # a child session's traffic
@@ -550,6 +633,10 @@ class AcpAdapter(ExecutorAdapter):
                 amount = cost.get("amount")
                 if isinstance(amount, (int, float)) and not isinstance(amount, bool):
                     state.cost_usd = float(amount)
+            meta = update.get("_meta") if isinstance(update.get("_meta"), dict) else {}
+            if isinstance(meta.get("usage"), dict) and (response := meta.get("codebuddy.ai/messageId")):
+                notation = "inputTokens" if "inputTokens" in meta["usage"] else "prompt_tokens"
+                state.usage.setdefault(notation, {})[str(response)] = meta["usage"]
 
     def _flush_message(self, state: _Round) -> None:
         if not state.message_pending:
@@ -564,14 +651,17 @@ class AcpAdapter(ExecutorAdapter):
 
     def _on_tool_call(self, state: _Round, update: dict[str, Any]) -> None:
         call_id = str(update.get("toolCallId") or "")
-        tool = state.tools.setdefault(call_id, {"title": "", "kind": "", "path": "", "announced": ""})
+        tool = state.tools.setdefault(call_id, {"title": "", "kind": "", "path": "", "paths": [], "announced": ""})
         for key in ("title", "kind"):
             if update.get(key):
                 tool[key] = str(update[key])
         locations = [loc for loc in update.get("locations") or [] if isinstance(loc, dict) and loc.get("path")]
         if locations:
             tool["path"] = self._display_path(state.invocation, str(locations[0]["path"]))
+            tool["paths"] = [str(loc["path"]) for loc in locations]
         status = str(update.get("status") or "")
+        if self.workbuddy:  # it names the bare tool as `in_progress`, then, as `pending`, what it is about to do
+            status = {"in_progress": "", "pending": "in_progress"}.get(status, status)
         stage = "failed" if status == "failed" else "seen" if status in ("in_progress", "completed") else ""
         if not stage or tool["announced"] in (stage, "failed"):
             return
@@ -579,24 +669,35 @@ class AcpAdapter(ExecutorAdapter):
         root = str(state.invocation.worktree_path)
         title = (tool["title"] or tool["kind"] or "tool").replace(root + os.sep, "").replace(root, ".")
         label = " ".join(title.split())[:120]
-        if tool["path"] and tool["path"] not in label:
+        if tool["path"] and tool["path"] not in label.replace(os.sep, "/"):
             label = f"{label} {tool['path']}"
         tool["announced"] = stage
         state.emit(f"❌ {label} failed" if stage == "failed" else f"🔧 {label}")
 
     def _permission(self, state: _Round, params: dict[str, Any]) -> dict[str, Any]:
-        """Answer `session/request_permission`: allow once, unless it names a write outside the task's scope."""
+        """Answer `session/request_permission`: allow once, unless it names a write outside the task's scope or
+        something the run's permission level leaves out."""
         inv = state.invocation
         call = params.get("toolCall") if isinstance(params.get("toolCall"), dict) else {}
         known = state.tools.get(str(call.get("toolCallId") or ""), {})
-        kind = str(call.get("kind") or known.get("kind") or "")
+        meta = call.get("_meta") if isinstance(call.get("_meta"), dict) else {}
+        tool = str(meta.get("codebuddy.ai/toolName") or "")
+        kind = str(call.get("kind") or workbuddy.TOOL_KINDS.get(tool) or known.get("kind") or "")
         paths = [str(loc["path"]) for loc in call.get("locations") or [] if isinstance(loc, dict) and loc.get("path")]
         paths += [
             str(item["path"]) for item in call.get("content") or []
             if isinstance(item, dict) and item.get("type") == "diff" and item.get("path")
         ]
+        if not paths:  # the request may name the file in the tool's own input only, or leave it to the earlier update
+            given = call.get("rawInput") if isinstance(call.get("rawInput"), dict) else {}
+            paths = [str(given[key]) for key in _PATH_KEYS if isinstance(given.get(key), str) and given[key]]
+            paths = paths or list(known.get("paths") or [])
         denied = ""
-        if kind in WRITE_KINDS:
+        if inv.permission_level == READ and (kind == "execute" or workbuddy.foreign_tool(tool)):
+            denied = "this task is read-only"
+        elif inv.permission_level == EDIT and kind == "fetch":
+            denied = "this task runs without network"
+        elif kind in WRITE_KINDS:
             scope = [str(p) for p in ((inv.task_spec.get("scope") or {}).get("paths") or [])]
             artifact_root = inv.artifact_dir.resolve()
             if is_read_only(inv):
@@ -606,6 +707,8 @@ class AcpAdapter(ExecutorAdapter):
                     break
                 relative = self._relative(inv, raw)
                 if relative is None:
+                    if inv.permission_level == FULL:
+                        continue
                     with suppress(OSError, RuntimeError, ValueError):
                         Path(raw).resolve().relative_to(artifact_root)
                         continue  # the summary file lives in the artifact directory
@@ -616,6 +719,7 @@ class AcpAdapter(ExecutorAdapter):
         wanted = ("reject_once", "reject_always") if denied else ("allow_once", "allow_always")
         pick = next((o for want in wanted for o in options if o.get("kind") == want), None)
         if denied:
+            state.refused.append(denied)
             state.emit(f"⛔ Denied {kind}: {denied}")
         if pick is None:
             return {"outcome": {"outcome": "cancelled"}}
@@ -623,11 +727,27 @@ class AcpAdapter(ExecutorAdapter):
 
     # ---- one round ------------------------------------------------------------------------------------
 
-    @staticmethod
-    def _model_option(config_options: Any) -> tuple[str, list[str], str]:
+    @classmethod
+    def _model_option(cls, config_options: Any) -> tuple[str, list[str], str]:
         """The session's model selector: (option id, offered values, current value)."""
+        return cls._select_option(config_options, "model", "model")
+
+    @classmethod
+    def _effort_option(cls, config_options: Any) -> tuple[str, list[str], str]:
+        return cls._select_option(config_options, "thought_level", "effort")
+
+    @classmethod
+    def _levels(cls, config_options: Any) -> list[str] | None:
+        """The effort levels a session offers for its model, without its own word for "none chosen"; None when the
+        agent sent no options at all."""
+        if not isinstance(config_options, list):
+            return None
+        return [value.lower() for value in cls._effort_option(config_options)[1] if value.lower() not in DEFAULT_EFFORT]
+
+    @staticmethod
+    def _select_option(config_options: Any, category: str, default_id: str) -> tuple[str, list[str], str]:
         for option in config_options if isinstance(config_options, list) else []:
-            if not isinstance(option, dict) or not (option.get("category") == "model" or option.get("id") == "model"):
+            if not isinstance(option, dict) or not (option.get("category") == category or option.get("id") == default_id):
                 continue
             values: list[str] = []
             for entry in option.get("options") or []:
@@ -646,6 +766,11 @@ class AcpAdapter(ExecutorAdapter):
             "clientInfo": {"name": "brainswat", "version": package_version() or "0"},
         }
 
+    def _name_from(self, init: dict[str, Any]) -> None:
+        info = init.get("agentInfo") if isinstance(init.get("agentInfo"), dict) else {}
+        if info.get("name") and not self.workbuddy:
+            self.agent_name = f"ACP agent ({str(info['name'])[:40]})"
+
     def _mcp_servers(self, invocation: ExecutionInvocation) -> list[dict[str, Any]]:
         server = invocation.env_mcp
         if server is None:
@@ -657,15 +782,72 @@ class AcpAdapter(ExecutorAdapter):
             "env": [{"name": key, "value": value} for key, value in server.env],
         }]
 
+    async def _apply_effort(self, conn: AcpConnection, state: _Round, config_options: Any) -> str:
+        """Set the round's effort when the session's model offers it. Returns the level that applies, "" for the
+        model's default."""
+        levels = self._levels(config_options)
+        if levels is None:
+            return ""
+        self._effort_levels = levels
+        option_id, offered, current = self._effort_option(config_options)
+        asked = self.effort_for(state.invocation)
+        # F72: a task's own lower level the model lacks falls back to the card's.
+        effort = next((value for value in (asked, self.reasoning_effort) if value in levels), "")
+        if asked != effort:
+            state.emit(f"⚠️ This model offers no effort '{asked}'; it runs with {effort or 'its default'}")
+        # Without one, a resumed session goes back to the default: an earlier round may have set a level.
+        target = next((v for v in offered if (v.lower() == effort if effort else v.lower() in DEFAULT_EFFORT)), current)
+        if target != current:
+            try:
+                await conn.call(
+                    "session/set_config_option",
+                    {"sessionId": state.session_id, "configId": option_id, "value": target},
+                    self.handshake_timeout_sec,
+                )
+            except AcpError:
+                state.emit(f"⚠️ The agent refused effort '{target}'; it runs with its default")
+                return ""
+        return effort
+
+    async def _ask_before_writing(self, conn: AcpConnection, state: _Round, config_options: Any) -> None:
+        """Whatever the user chose as WorkBuddy's own default mode, a task runs in the one that asks for each write and
+        command: the Worker answers from the task's scope and permission level."""
+        option_id, offered, current = self._select_option(config_options, "mode", "mode")
+        if "default" in offered and current != "default":
+            await conn.call(
+                "session/set_config_option", {"sessionId": state.session_id, "configId": option_id, "value": "default"},
+                self.handshake_timeout_sec,
+            )
+
+    def _reported_usage(self, state: _Round) -> dict[str, Any]:
+        """The tokens of the round's own responses, from the notation that has more of them. What a helper agent
+        (its `Agent` tool) used is in neither."""
+        def count(value: Any) -> int:
+            return value if isinstance(value, int) and not isinstance(value, bool) and value > 0 else 0
+
+        totals: list[dict[str, Any]] = []
+        for notation, reports in state.usage.items():
+            read, written, details = (
+                ("inputTokens", "outputTokens", "inputTokensDetails") if notation == "inputTokens"
+                else ("prompt_tokens", "completion_tokens", "prompt_tokens_details")
+            )
+            total = {"inputTokens": 0, "outputTokens": 0, "cachedReadTokens": 0}
+            for report in reports.values():
+                parts = report.get(details) if isinstance(report.get(details), dict) else {}
+                cached = min(count(parts.get("cached_tokens")), count(report.get(read)))  # part of what was read
+                total["cachedReadTokens"] += cached
+                total["inputTokens"] += count(report.get(read)) - cached
+                total["outputTokens"] += count(report.get(written))
+            totals.append(total)
+        return max(totals, key=lambda total: sum(total.values()), default={})
+
     async def _drive(self, handle: ExecutionHandle, conn: AcpConnection, state: _Round) -> tuple[str, str, str]:
         """Handshake, session, one prompt. Returns the closing event as (kind, message, stage)."""
         ref, inv = handle.backend_ref, handle.invocation
         login_hint = ""
         try:
             init = await conn.call("initialize", self._initialize_params(), self.handshake_timeout_sec)
-            info = init.get("agentInfo") if isinstance(init.get("agentInfo"), dict) else {}
-            if info.get("name"):
-                self.agent_name = f"ACP agent ({str(info['name'])[:40]})"
+            self._name_from(init)
             # `authMethods` only lists how to log in; agents list it when no login is needed too (OpenCode does).
             method = next((m for m in init.get("authMethods") or [] if isinstance(m, dict)), {})
             login_hint = " ".join(str(method.get("description") or method.get("name") or "").split())[:160]
@@ -683,7 +865,10 @@ class AcpAdapter(ExecutorAdapter):
                     session = await conn.call(
                         resume_method, {"sessionId": previous, **session_params}, self.session_timeout_sec
                     )
-                    resumed = True
+                    # An agent that does not know the session here may say so by an empty one instead of an error.
+                    resumed = resume_method == "session/resume" or state.replayed > 0
+                    if not resumed:
+                        state.emit("⚠️ The earlier session is empty here; sending the full task to a new session")
                 except AcpError as exc:
                     if exc.code == AUTH_REQUIRED:
                         raise
@@ -700,7 +885,8 @@ class AcpAdapter(ExecutorAdapter):
             ref["session_id"], ref["resumed"] = state.session_id, resumed
             self._login_detail = ""
 
-            option_id, offered, current = self._model_option(session.get("configOptions"))
+            config_options = session.get("configOptions")
+            option_id, offered, current = self._model_option(config_options)
             if offered:
                 self._models, self._models_detail = offered, ""
                 if not resumed:  # a resumed session reports the model it was given, not the agent's default
@@ -716,12 +902,16 @@ class AcpAdapter(ExecutorAdapter):
                     ref["environment_failure"] = {"deterministic": True, "category": "executor_config", "detail": detail}
                     return "failed", detail, "FAILED_ENVIRONMENT"
                 else:
-                    await conn.call(
+                    answer = await conn.call(
                         "session/set_config_option",
                         {"sessionId": state.session_id, "configId": option_id, "value": wanted},
                         self.handshake_timeout_sec,
                     )
                     ref["model"] = wanted
+                    config_options = answer.get("configOptions")  # the effort levels are the new model's
+            ref["effort"] = await self._apply_effort(conn, state, config_options)
+            if self.workbuddy:
+                await self._ask_before_writing(conn, state, config_options)
 
             if not inv.followup_prompt:
                 prompt = inv.prompt_file.read_text(encoding="utf-8")
@@ -735,15 +925,31 @@ class AcpAdapter(ExecutorAdapter):
             else:
                 prompt = fresh_followup_prompt(inv, inv.followup_prompt)
             ref["prompting"] = True
-            result = await conn.call(
-                "session/prompt",
-                {
-                    "sessionId": state.session_id,
-                    "prompt": [{"type": "text", "text": with_summary_instructions(inv, prompt)}],
-                },
-                None,  # bounded by the task timeout in stream_events
-            )
+            text, usage = with_summary_instructions(inv, prompt), {}
+            for refusals in range(REFUSALS_MAX + 1):
+                state.refused.clear()
+                result = await conn.call(
+                    "session/prompt",
+                    {"sessionId": state.session_id, "prompt": [{"type": "text", "text": text}]},
+                    None,  # bounded by the task timeout in stream_events
+                )
+                spent = result["usage"] if isinstance(result.get("usage"), dict) else {}
+                usage = {**usage, **{k: usage.get(k, 0) + v for k, v in spent.items() if isinstance(v, int)}}
+                if result.get("stopReason") != "cancelled" or not state.refused or handle.cancelled or refusals == REFUSALS_MAX:
+                    break
+                # Some agents (WorkBuddy) end the whole turn when a request is refused and never tell the model why.
+                text = (
+                    f"That step was refused: {'; '.join(dict.fromkeys(state.refused))}. Do not try it again in another way. "
+                    "Go on with the rest of the task, and name what is missing because of it in your summary."
+                )
         except AcpError as exc:
+            if self.workbuddy and (failure := workbuddy.failure_for(exc.code, exc.data, exc.message)):
+                category, detail = failure[0], english(failure[1])
+                if category == "login":
+                    self._login_detail = detail
+                ref["last_error"] = detail
+                ref["environment_failure"] = {"deterministic": True, "category": category, "detail": detail[:240]}
+                return "failed", detail, "FAILED_ENVIRONMENT"
             if exc.code == AUTH_REQUIRED:
                 detail = f"{self.agent_name} requires login. Run the agent's login on this machine"
                 detail += f": {login_hint}" if login_hint else "."
@@ -779,7 +985,7 @@ class AcpAdapter(ExecutorAdapter):
             ref["turn_done"].set()
 
         self._flush_message(state)
-        usage = result.get("usage") if isinstance(result.get("usage"), dict) else {}
+        usage = usage or self._reported_usage(state)
         # ACP counts cached and thought tokens apart from input and output, as the usage record does.
         round_usage: dict[str, Any] = {
             "input_tokens": usage.get("inputTokens"),
@@ -802,6 +1008,9 @@ class AcpAdapter(ExecutorAdapter):
         ref["usage"] = add_usage({}, round_usage)
 
         stop = str(result.get("stopReason") or "")
+        meta = result.get("_meta") if isinstance(result.get("_meta"), dict) else {}
+        if stop == "cancelled" and not handle.cancelled and meta.get("codebuddy.ai/finishReason") == "stop":
+            stop = "end_turn"  # after a refusal WorkBuddy calls every later turn of the session cancelled, finished or not
         if stop == "end_turn":
             return "finished", "ACP turn finished", "EXECUTING_AGENT"
         if stop == "cancelled" and handle.cancelled:
@@ -828,7 +1037,7 @@ class AcpAdapter(ExecutorAdapter):
         )
         ref["conn"] = conn
         mode = "fix round" if inv.followup_prompt else "new session"
-        yield ExecutionEvent(kind="started", message=f"ACP agent started ({inv.task_id}, {mode})")
+        yield ExecutionEvent(kind="started", message=f"{self.agent_name} started ({inv.task_id}, {mode})")
         conn.start()
         driver = asyncio.create_task(self._drive(handle, conn, state))
         driver.add_done_callback(lambda _task: state.events.put_nowait(None))
@@ -840,7 +1049,7 @@ class AcpAdapter(ExecutorAdapter):
                 if remaining <= 0:
                     await managed.terminate_tree()
                     ref["timed_out"] = True
-                    yield ExecutionEvent(kind="failed", message="ACP agent timed out", stage="TIMED_OUT")
+                    yield ExecutionEvent(kind="failed", message=f"{self.agent_name} timed out", stage="TIMED_OUT")
                     return
                 try:
                     event = await asyncio.wait_for(state.events.get(), timeout=min(remaining, 15.0))
@@ -889,7 +1098,7 @@ class AcpAdapter(ExecutorAdapter):
         metadata = {
             "session_id": str(ref.get("session_id") or ""),
             "model": str(ref.get("model") or ""),
-            "reasoning_effort": "",
+            "reasoning_effort": str(ref.get("effort") or ""),
         }
         if handle.cancelled:
             return ExecutorOutputSummary(executor_status="CANCELLED", summary="Cancelled", **metadata)
@@ -904,11 +1113,12 @@ class AcpAdapter(ExecutorAdapter):
                 review_findings=raw.get("review_findings", []),
                 blockers=raw.get("blockers", []),
                 notes_for_orchestrator=raw.get("notes_for_orchestrator", ""),
+                needs_permission=permission_request(raw),
                 **metadata,
             )
             return finalize_file_summary(output, final_message)
         output = output_summary_from_message(final_message, **metadata)
         if output is not None:
             return output
-        fallback = final_message or str(ref.get("last_error") or "") or "ACP agent completed execution."
+        fallback = final_message or str(ref.get("last_error") or "") or f"{self.agent_name} completed execution."
         return ExecutorOutputSummary(executor_status="SUCCESS", summary=fallback[:1500], **metadata)

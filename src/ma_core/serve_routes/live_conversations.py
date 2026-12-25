@@ -35,10 +35,12 @@ class UpdateConversationRequest(BaseModel):
     # Agents the conversation's runs may use, and their default verification; [] restores the default.
     allowed_agents: list[str] | None = None
     verification: list[dict[str, Any]] | None = None
+    brain_id: str | None = None  # another planner for it from now on: a Brain ID or its canvas agent ID
 
 
 class ConversationMessageRequest(BaseModel):
     text: str
+    brain_id: str | None = None  # the planner this message goes to: another one takes the conversation over with it
 
 
 class StartConversationRunRequest(BaseModel):
@@ -47,6 +49,16 @@ class StartConversationRunRequest(BaseModel):
     autonomy: str | None = None
     from_message_id: str | None = None
     auto_merge_low_risk: bool = False  # as in `POST /api/live/runs`: the dispatch window's option
+
+
+class DispatchConversationTaskRequest(BaseModel):
+    agent_id: str
+    text: str
+    idempotency_key: str  # the same for every try of one message: a second one returns the first one's task
+    allow_empty_verification: bool = False
+    permission_level: str | None = None  # picked by hand, which allows it for this task
+    accept_gaps: bool = False
+    brain_id: str | None = None  # as in a message: the planner that reviews the result
 
 
 @contextmanager
@@ -72,6 +84,10 @@ def _resolve_brain_id(store: StudioStore, value: str) -> str:
 
 
 def register_live_conversation_routes(app: FastAPI, *, store: StudioStore, sched: BrokerScheduler) -> None:
+    def with_brain_id(body: BaseModel) -> dict[str, Any]:
+        fields = body.model_dump()
+        return {**fields, "brain_id": _resolve_brain_id(store, fields["brain_id"]) if fields["brain_id"] else None}
+
     @app.get("/api/live/conversations")
     async def live_list_conversations(
         project_id: str, include_archived: bool = False, canvas_id: str | None = None,
@@ -105,7 +121,7 @@ def register_live_conversation_routes(app: FastAPI, *, store: StudioStore, sched
     async def live_update_conversation(conversation_id: str, body: UpdateConversationRequest) -> dict[str, Any]:
         """Rename it, change its autonomy or reset its Brain session; only the operator can (no Brain route)."""
         with _http_errors():
-            return sched.update_conversation(conversation_id, **body.model_dump())
+            return sched.update_conversation(conversation_id, **with_brain_id(body))
 
     @app.post("/api/live/conversations/{conversation_id}/archive")
     async def live_archive_conversation(conversation_id: str) -> dict[str, Any]:
@@ -125,11 +141,12 @@ def register_live_conversation_routes(app: FastAPI, *, store: StudioStore, sched
 
     @app.post("/api/live/conversations/{conversation_id}/messages")
     async def live_post_conversation_message(conversation_id: str, body: ConversationMessageRequest) -> dict[str, Any]:
+        """With the `brain_id` of another planner, the conversation goes to it and the message is stored in one step:
+        when either is refused, nothing changes."""
         with _http_errors():
-            return sched.post_conversation_message(conversation_id, body.text)
+            return sched.post_conversation_message(conversation_id, **with_brain_id(body))
 
-    @app.post("/api/live/conversations/{conversation_id}/start")
-    async def live_start_conversation_run(conversation_id: str, body: StartConversationRunRequest) -> dict[str, Any]:
+    def sync_canvas(conversation_id: str) -> None:
         view = sched.get_conversation(conversation_id)
         if view is not None and not view["legacy"] and not view["archived_at"]:
             _require_registered_project(app, view["project_id"])
@@ -139,8 +156,21 @@ def register_live_conversation_routes(app: FastAPI, *, store: StudioStore, sched
                 _publish_canvas_policies(store.get_state(), sched, only_project_id=view["project_id"])
             except Exception:
                 logger.debug("Could not sync the canvas policy for project %s", view["project_id"], exc_info=True)
+
+    @app.post("/api/live/conversations/{conversation_id}/start")
+    async def live_start_conversation_run(conversation_id: str, body: StartConversationRunRequest) -> dict[str, Any]:
+        sync_canvas(conversation_id)
         with _http_errors():
             return sched.start_conversation_run(conversation_id, **body.model_dump())
+
+    @app.post("/api/live/conversations/{conversation_id}/dispatch")
+    async def live_dispatch_conversation_task(
+        conversation_id: str, body: DispatchConversationTaskRequest,
+    ) -> dict[str, Any]:
+        """Hand one task to one agent without asking the planner for a plan; the planner reviews the result."""
+        sync_canvas(conversation_id)
+        with _http_errors():
+            return sched.dispatch_conversation_task(conversation_id, **with_brain_id(body))
 
     @app.get("/api/live/conversations/{conversation_id}/feed")
     async def live_conversation_feed(conversation_id: str, after_seq: int = 0, limit: int = 200) -> dict[str, Any]:

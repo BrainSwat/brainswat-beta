@@ -21,7 +21,10 @@ import hashlib
 import json
 import ntpath
 import os
+import posixpath
+import re
 import subprocess
+import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable
@@ -144,6 +147,78 @@ def check_import_path(
     return resolved
 
 
+# Windows' drives inside WSL, and the home folders on them.
+_WSL_DRIVE = re.compile(r"/mnt/[a-z](?:/users(?:/[^/]+)?)?", re.IGNORECASE)
+
+
+def too_wide(
+    path: str, *, pathmod: Any = os.path, realpath: Callable[[str], str] | None = None, home: str | None = None,
+) -> bool:
+    """Whether `path` is the home folder, a folder above it or a whole drive. It holds everything a person has, their
+    keys and sign-ins included, so it is never opened as one project; projects opened before this was refused go on."""
+    def real(some: str) -> str:
+        return pathmod.normcase(pathmod.normpath((realpath or pathmod.realpath)(pathmod.expanduser(some))))
+
+    target = real(path)
+    return (
+        pathmod.dirname(target) == target or _within(real(home or "~"), target, pathmod.sep)
+        or (pathmod is posixpath and _WSL_DRIVE.fullmatch(target) is not None)
+    )
+
+
+def _refuse_too_wide(path: str) -> None:
+    if too_wide(path):
+        raise ImportRefused(
+            "too_wide", f"'{path}' is a home folder, a folder above one or a whole drive, not one project; choose the "
+            "folder inside it that holds the code", path=path,
+        )
+
+
+# Keys and sign-ins, which no agent needs to read: folders of nothing else, what coding agents keep beside a project's
+# own settings, and private keys by their usual names. A plain folder is taken without them; a commit is taken as it is.
+KEY_FOLDERS = frozenset((".ssh", ".aws", ".gnupg"))
+KEY_PLACES = {".claude": frozenset((".credentials.json", "projects")), ".codex": frozenset(("auth.json", "sessions"))}
+_KEY_FILE = re.compile(r".*\.pem|id_(?:rsa|dsa|ecdsa|ed25519)(?:_sk)?", re.IGNORECASE)
+KEYS_SHOWN = 5
+
+
+def key_file(rel: str) -> str | None:
+    """The key file or folder of keys that `rel` ("/" between folders) is or lies in."""
+    parts = rel.split("/")
+    for depth, part in enumerate(parts, 1):
+        name, inside = part.casefold(), depth < len(parts)
+        if name in KEY_FOLDERS:
+            return "/".join(parts[:depth]) + ("/" if inside else "")
+        if inside and parts[depth].casefold() in KEY_PLACES.get(name, ()):
+            return "/".join(parts[:depth + 1]) + ("/" if depth + 1 < len(parts) else "")
+    return rel if _KEY_FILE.fullmatch(parts[-1]) else None
+
+
+def key_files_in(path: str, *, seconds: float = 10) -> list[str]:
+    """The key files and folders of keys in a folder, to say before it is opened that they stay out of the project.
+    It stops looking after `seconds`: what it did not reach is left out all the same."""
+    found: list[str] = []
+    until = time.monotonic() + seconds
+    level = [""]
+    while level and time.monotonic() < until and len(found) < 50:
+        below: list[str] = []
+        for rel in level:
+            try:
+                with os.scandir(os.path.join(path, rel)) as entries:
+                    for entry in entries:
+                        folder = entry.is_dir(follow_symlinks=False)
+                        if key_file(rel + entry.name):
+                            found.append(f"{rel}{entry.name}{'/' if folder else ''}")
+                        elif folder and entry.name != ".git" and f"{entry.name}/" not in SKIPPED_DIRS:
+                            below.append(f"{rel}{entry.name}/")
+            except OSError:
+                continue  # not readable: the import itself says so
+            if time.monotonic() > until:
+                break
+        level = below
+    return sorted(found)
+
+
 def _git_env(base: dict[str, str] | None = None) -> dict[str, str]:
     env = dict(base if base is not None else os.environ)
     for name in _GIT_LOCATION_VARS:
@@ -154,12 +229,12 @@ def _git_env(base: dict[str, str] | None = None) -> dict[str, str]:
 
 def _git(
     args: list[str], *, cwd: str | None = None, env: dict[str, str] | None = None, check: bool = True,
-    timeout: int = GIT_TIMEOUT_SEC,
+    timeout: int = GIT_TIMEOUT_SEC, stdin: bytes | None = None,
 ) -> subprocess.CompletedProcess[bytes]:
     try:
         proc = subprocess.run(
             ["git", "--no-replace-objects", *args], cwd=cwd, env=env or _git_env(), capture_output=True,
-            timeout=timeout, check=False,
+            timeout=timeout, check=False, **({"stdin": subprocess.DEVNULL} if stdin is None else {"input": stdin}),
         )
     except subprocess.TimeoutExpired as exc:
         raise ImportRefused("git_error", f"git {args[0] if args else ''} took longer than {timeout}s") from exc
@@ -267,14 +342,94 @@ def _escape_exclude(rel: str) -> str:
     return stripped + "\\ " * (len(escaped) - len(stripped))
 
 
+# Installed or generated files that no one wants as project code: left out of a plain folder without a .gitignore too.
+SKIPPED_DIRS = ("node_modules/", ".venv/", "venv/", "__pycache__/", ".tox/", ".mypy_cache/", ".pytest_cache/", ".gradle/",
+                ".next/", ".nuxt/", ".DS_Store")
+OPTIONS_TRAILER = "BrainSwat-Folder"
+
+
+def repositories_in(path: str) -> list[str]:
+    """The repositories inside a folder, up to three levels down, as relative paths with "/"; the folder's own `.git`
+    is not one of them, and a repository inside a repository is not looked for."""
+    found: list[str] = []
+    level = [""]
+    for _depth in range(3):
+        below: list[str] = []
+        for rel in level:
+            try:
+                with os.scandir(os.path.join(path, rel)) as entries:
+                    folders = [entry for entry in entries if entry.is_dir(follow_symlinks=False)]
+            except OSError:
+                continue  # not readable: the import itself says so
+            for entry in folders:
+                name = f"{rel}{entry.name}/"
+                if os.path.lexists(os.path.join(entry.path, ".git")):
+                    found.append(name[:-1])
+                elif f"{entry.name}/" not in SKIPPED_DIRS and not entry.name.startswith("."):
+                    below.append(name)
+        level = below[:2000]
+    return sorted(found)
+
+
+def _snapshot_options(repo: Path, parent: str | None, *, include_nested: bool) -> dict[str, bool]:
+    """How this folder is read: decided at a project's import and written into that commit, so that every later sync
+    of the project reads the same files, whatever other projects were opened from the folder. A project imported
+    before this existed says nothing and is read as it was then."""
+    if parent is None:
+        return {"nested": include_nested, "skip": True, "keys": False}
+    noted = _git(["--git-dir", str(repo), "log", "-1", "--format=%B", f"--grep=^{OPTIONS_TRAILER}:", parent, "--"]).stdout
+    line = next((ln for ln in noted.decode("utf-8", "replace").splitlines() if ln.startswith(f"{OPTIONS_TRAILER}:")), "")
+    words = line.partition(":")[2].split()
+    return {"nested": "nested" in words, "skip": "skip-dependencies" in words, "keys": "skip-keys" not in words}
+
+
+def _files_of_nested(path: str, nested: list[str]) -> list[str]:
+    """The files of the repositories inside a folder, as they are on the disk, by each one's own ignore rules."""
+    files: list[str] = []
+    for prefix in nested:
+        inner = os.path.join(path, prefix)
+        listed = _git(["ls-files", "-z", "--cached", "--others", "--exclude-standard"], cwd=inner).stdout
+        for raw in dict.fromkeys(listed.split(b"\0")):
+            rel = os.fsdecode(raw)
+            full = _long_path(os.path.join(inner, rel))
+            # A deleted file is still listed; a repository inside this one is listed as a directory.
+            if rel and not rel.endswith("/") and (os.path.islink(full) or os.path.isfile(full)):
+                files.append(prefix + rel)
+    return files
+
+
+def _add_nested(repo: Path, path: str, files: list[str]) -> None:
+    """Put files of nested repositories in the index. `git add` would record each repository as a link instead."""
+    lines: list[bytes] = []
+    regular = []
+    for rel in files:
+        full = _long_path(os.path.join(path, rel))
+        if os.path.islink(full):
+            sha = _git(["--git-dir", str(repo), "hash-object", "-w", "--stdin"],
+                       stdin=os.fsencode(os.readlink(full))).stdout.strip()
+            lines.append(b"120000 " + sha + b"\t" + os.fsencode(rel))
+        elif "\n" in rel:
+            raise ImportRefused("git_error", f"A file name with a line break cannot be imported: {rel!r}")
+        else:
+            regular.append(rel)
+    if regular:
+        names = b"".join(os.fsencode(_long_path(os.path.join(path, rel))) + b"\n" for rel in regular)
+        shas = _git(["--git-dir", str(repo), "hash-object", "-w", "--no-filters", "--stdin-paths"], stdin=names).stdout
+        for rel, sha in zip(regular, shas.split(), strict=True):
+            runs = os.name != "nt" and os.stat(os.path.join(path, rel)).st_mode & 0o100
+            lines.append((b"100755 " if runs else b"100644 ") + sha + b"\t" + os.fsencode(rel))
+    _git(["--git-dir", str(repo), "update-index", "-z", "--index-info"], stdin=b"".join(line + b"\0" for line in lines))
+
+
 def snapshot_directory(
     path: str, settings: ImportSettings, local_root: Path, *, inside_repo: str | None, parent: str | None = None,
-    parent_source: tuple[str, str] | None = None, parent_env: dict[str, str] | None = None,
+    parent_source: tuple[str, str] | None = None, parent_env: dict[str, str] | None = None, include_nested: bool = False,
 ) -> dict[str, Any]:
     """Snapshot the directory as a commit of the snapshot repository (`refs/heads/preview`). With `parent` (B136: a
     sync), the commit is a child of the commit the directory last held, fetched first from `parent_source` (remote,
     ref; `parent_env` for its credential) when the snapshot repository lacks it; `changed` says whether the files
-    differ from that commit's. Never writes the directory."""
+    differ from that commit's. `include_nested` (at the import; a sync follows it): the files of the repositories
+    inside the folder belong to the project too. Never writes the directory."""
     repo = snapshot_repo(local_root, path)
     if not (repo / "HEAD").is_file():
         repo.parent.mkdir(parents=True, exist_ok=True)
@@ -283,21 +438,31 @@ def snapshot_directory(
             _git(["--git-dir", str(repo), "config", key, value])
     (repo / "info").mkdir(exist_ok=True)
     (repo / "info" / "attributes").write_text(SNAPSHOT_ATTRIBUTES, encoding="utf-8")
-    (repo / "info" / "exclude").write_text("", encoding="utf-8")
+    if parent and _git(
+        ["--git-dir", str(repo), "cat-file", "-e", f"{parent}^{{commit}}"], check=False,
+    ).returncode and parent_source:
+        _git(["--git-dir", str(repo), *PUSH_STALL_CONFIG, "fetch", "--no-tags", "--quiet", parent_source[0],
+              f"+{parent_source[1]}:refs/heads/base"], env=_git_env(parent_env), timeout=PUSH_TIMEOUT_SEC)
+    if parent and _git(["--git-dir", str(repo), "cat-file", "-e", f"{parent}^{{commit}}"], check=False).returncode:
+        raise ImportRefused("git_error", f"The commit '{parent[:12]}' the directory last held is not available")
+    options = _snapshot_options(repo, parent, include_nested=include_nested)
+    skipped = "".join(f"{name}\n" for name in SKIPPED_DIRS) if options["skip"] else ""
+    (repo / "info" / "exclude").write_text(skipped, encoding="utf-8")
     (repo / "index").unlink(missing_ok=True)  # every snapshot starts empty, so removed files drop out
     tree_args = ["--git-dir", str(repo), "--work-tree", path]
     listed = _git([*tree_args, "ls-files", "-z", "--others", "--exclude-standard"], cwd=path).stdout
     sizes: list[tuple[int, str]] = []
-    nested: list[str] = []
     outside: list[str] = []
+    keys: dict[str, list[str]] = {}  # each key file or folder of keys, and its files
     gitignore = False
     base = os.path.normcase(os.path.normpath(path))
-    for raw in listed.split(b"\0"):
-        if not raw:
-            continue
-        rel = os.fsdecode(raw)
-        if rel.endswith("/"):
-            nested.append(rel)  # another repository inside: git would record only a link to it
+    entries = [os.fsdecode(raw) for raw in listed.split(b"\0") if raw]
+    nested = [rel for rel in entries if rel.endswith("/")]  # repositories inside: git would record only a link to each
+    of_nested = _files_of_nested(path, nested) if options["nested"] else []
+    inside_nested: list[str] = []
+    for index, rel in enumerate([*(rel for rel in entries if not rel.endswith("/")), *of_nested]):
+        if not options["keys"] and (key := key_file(rel)):
+            keys.setdefault(key, []).append(rel)
             continue
         real = os.path.normcase(os.path.normpath(os.path.realpath(os.path.join(path, rel))))
         if not _within(real, base, os.sep):
@@ -309,13 +474,20 @@ def snapshot_directory(
             continue  # removed while listing; `add` below skips it too
         gitignore = gitignore or rel == ".gitignore" or rel.endswith("/.gitignore")
         sizes.append((size, rel))
+        if index >= len(entries) - len(nested):
+            inside_nested.append(rel)
     total = sum(size for size, _ in sizes)
     _over_limit(settings, len(sizes), total, git=False)
-    if nested or outside:
+    if nested or outside or keys:
         (repo / "info" / "exclude").write_text(
-            "".join(f"/{_escape_exclude(rel)}\n" for rel in (*nested, *outside)), encoding="utf-8",
+            skipped + "".join(f"/{_escape_exclude(rel)}\n" for rel in (*nested, *outside, *keys)), encoding="utf-8",
         )
     _git([*tree_args, "add", "--all", "--", "."], cwd=path)
+    if keys:  # a `.gitignore` that names one with "!" is stronger than the list above
+        _git([*tree_args, "update-index", "--force-remove", "-z", "--stdin"], cwd=path,
+             stdin=b"".join(os.fsencode(rel) + b"\0" for files in keys.values() for rel in files))
+    if inside_nested:
+        _add_nested(repo, path, inside_nested)
     tree = _git([*tree_args, "write-tree"], cwd=path).stdout.decode("ascii").strip()
     name, email = IMPORT_AUTHOR
     env = _git_env()
@@ -323,15 +495,14 @@ def snapshot_directory(
     parents: list[str] = []
     changed = True
     if parent:
-        if _git(["--git-dir", str(repo), "cat-file", "-e", f"{parent}^{{commit}}"], check=False).returncode and parent_source:
-            _git(["--git-dir", str(repo), *PUSH_STALL_CONFIG, "fetch", "--no-tags", "--quiet", parent_source[0],
-                  f"+{parent_source[1]}:refs/heads/base"], env=_git_env(parent_env), timeout=PUSH_TIMEOUT_SEC)
         known = _git(["--git-dir", str(repo), "rev-parse", "--verify", "--quiet", f"{parent}^{{tree}}"], check=False)
         if known.returncode:
             raise ImportRefused("git_error", f"The commit '{parent[:12]}' the directory last held is not available")
         parents = ["-p", parent]
         changed = known.stdout.decode("ascii").strip() != tree
     message = f"{'Snapshot' if parent else 'Import'} of {os.path.basename(path) or path}"
+    if parent is None:
+        message += f"\n\n{OPTIONS_TRAILER}: skip-dependencies{' nested' if options['nested'] else ''} skip-keys"
     commit = _git(
         ["--git-dir", str(repo), "commit-tree", tree, *parents, "-m", message], env=env,
     ).stdout.decode("ascii").strip()
@@ -341,12 +512,15 @@ def snapshot_directory(
         "file_count": len(sizes), "total_bytes": total, "largest": _largest(sizes), "gitignore": gitignore,
         "nested_repos": nested[:NESTED_SHOWN], "nested_repo_count": len(nested),
         "outside_links": outside[:NESTED_SHOWN], "outside_link_count": len(outside),
+        "key_files": sorted(keys)[:KEYS_SHOWN], "key_file_count": len(keys),
     }
 
 
-def _resolve(raw_path: str, local_root: Path) -> tuple[str, ImportSettings]:
+def _resolve(raw_path: str, local_root: Path, *, new: bool = False) -> tuple[str, ImportSettings]:
     settings = load_import_settings(local_root)
     path = check_import_path(raw_path, settings.roots, str(local_root), settings_file=settings.settings_file)
+    if new:
+        _refuse_too_wide(path)
     if not os.path.isdir(path):
         raise ImportRefused("not_found", f"No directory at '{path}' on this node", path=path)
     return path, settings
@@ -354,7 +528,7 @@ def _resolve(raw_path: str, local_root: Path) -> tuple[str, ImportSettings]:
 
 def preview_import(raw_path: str, local_root: Path) -> dict[str, Any]:
     """Describe what an import of `raw_path` would push, and pin it as a commit. Never writes the directory."""
-    path, settings = _resolve(raw_path, local_root)
+    path, settings = _resolve(raw_path, local_root, new=True)
     top = repository_top(path)
     if top is not None and _same_path(top, path):
         preview = _preview_repository(path, settings)
@@ -367,7 +541,7 @@ def push_import(
     raw_path: str, local_root: Path, *, commit: str, remote_url: str, ref: str, auth_env: dict[str, str],
 ) -> dict[str, Any]:
     """Push the commit the operator confirmed, and nothing else, to `ref` (the project's import staging ref)."""
-    path, _settings = _resolve(raw_path, local_root)
+    path, _settings = _resolve(raw_path, local_root, new=True)
     top = repository_top(path)
     if top is not None and _same_path(top, path):
         head = _git(["rev-parse", "--verify", "--quiet", "HEAD^{commit}"], cwd=path, check=False)
@@ -572,7 +746,7 @@ def _same_file(a: str, b: str) -> bool:
 
 def in_the_way(path: str, files: list[str], project_files: set[str]) -> list[str]:
     """What a forced checkout of `files` would remove although the project never had it: a directory where a file
-    goes (with whatever the user keeps in it), or a file or link where a directory goes."""
+    goes (with whatever the user keeps in it), a file or link where a directory goes, or a key file that was left out."""
     blocked: list[str] = []
     checked: set[str] = set()
     for rel in files:
@@ -586,7 +760,9 @@ def in_the_way(path: str, files: list[str], project_files: set[str]) -> list[str
             if os.path.lexists(full) and (os.path.islink(full) or not os.path.isdir(full)) and prefix not in project_files:
                 blocked.append(prefix)
         full = _long_path(os.path.join(path, *parts))
-        if os.path.isdir(full) and not os.path.islink(full):
+        if (os.path.isdir(full) and not os.path.islink(full)) or (
+            rel not in project_files and key_file(rel) and os.path.lexists(full)
+        ):
             blocked.append(rel)
     return blocked
 

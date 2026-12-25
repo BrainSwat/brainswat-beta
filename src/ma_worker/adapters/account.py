@@ -18,9 +18,19 @@ class QuotaWindow(TypedDict):
     group: NotRequired[str]  # B53: set when only one of several model groups applies and which one is unknown
 
 
+class Balance(TypedDict):
+    """Money left on an account paid by use (`ma_worker/balance.py`). `state`: `ok`, `low`, or `empty` when it no longer
+    answers requests."""
+
+    amounts: list[dict[str, str]]  # {"currency": "CNY", "amount": "12.30"}, the one with the most left first
+    state: str
+    read_at: str
+
+
 class ExecutorAccount(TypedDict):
     auth_mode: str
     windows: list[QuotaWindow]
+    balance: NotRequired[Balance]
     checked_at: str
     observed_at: NotRequired[str]
     source: str
@@ -35,6 +45,7 @@ def account_result(
     checked_at: str | None = None,
     observed_at: str | None = None,
     error: str | None = None,
+    balance: Balance | None = None,
 ) -> ExecutorAccount:
     result: ExecutorAccount = {
         "source": source,
@@ -46,6 +57,8 @@ def account_result(
         result["observed_at"] = observed_at
     if error:
         result["error"] = error
+    if balance is not None:
+        result["balance"] = balance
     return result
 
 

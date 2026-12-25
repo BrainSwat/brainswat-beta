@@ -13,6 +13,7 @@ from collections.abc import Awaitable, Callable, Iterable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 from ma_core.config import WorkerConfig
 from ma_core.instruction_files import (
@@ -20,6 +21,7 @@ from ma_core.instruction_files import (
     valid_instruction_filename,
 )
 from ma_core.task_scope import scope_matches
+from ma_git.commit_text import AUTHOR
 from ma_git.worktree_manager import (
     MAX_HYGIENE_FINDINGS, HygieneResult, WorktreeManager, _git, has_commit, remove_tree,
 )
@@ -54,6 +56,7 @@ class PreparedWorktree:
     git_env: dict[str, str]
     merge_commit: str | None = None
     conflict_paths: tuple[str, ...] = ()
+    remote: tuple[str, str] = ("", "")  # the Broker's address at that time, and the repository's path below it
 
 
 class UnresolvedMergeError(RuntimeError):
@@ -181,7 +184,8 @@ class GitWorkspace:
         env["MA_GIT_TOKEN"] = self._worker_token()
         env["GIT_TERMINAL_PROMPT"] = "0"
         env["GCM_INTERACTIVE"] = "never"
-        env["NO_PROXY"] = "127.0.0.1,localhost,100.64.0.0/10"
+        # The Broker's own host too: an older curl does not read the address range.
+        env["NO_PROXY"] = f"127.0.0.1,localhost,100.64.0.0/10,{urlsplit(self.config.broker_url).hostname or ''}".rstrip(",")
         if platform.system().lower().startswith("win"):
             askpass = self.config.spool_dir / "git_askpass.cmd"
             if not askpass.exists():
@@ -211,7 +215,8 @@ class GitWorkspace:
         before_checkout: Callable[[], Awaitable[None]],
     ) -> PreparedWorktree:
         spec = claim["task_spec"]
-        remote_url = f"{self.config.broker_url}{claim['git_remote_path']}"
+        remote = self.config.broker_url, claim["git_remote_path"]
+        remote_url = "".join(remote)
         git_env = self.auth_env()
         ctx_pack = spec.get("context_pack") or {}
         retry = claim.get("task_context") or {}
@@ -249,8 +254,8 @@ class GitWorkspace:
             commit, conflicts = await self._in_repo_thread(
                 spec["project_id"], self._merge_previous_attempt, path, merge_update, git_env,
             )
-            return PreparedWorktree(path, branch, git_env, commit, conflicts)
-        return PreparedWorktree(path, branch, git_env)
+            return PreparedWorktree(path, branch, git_env, commit, conflicts, remote=remote)
+        return PreparedWorktree(path, branch, git_env, remote=remote)
 
     def _bring_commits(self, project_id: str, git_remote_path: str, commits: list[str], fetched: set[str]) -> Path:
         """This node's repository cache of a project, fetched first when a commit is missing. `fetched` holds the
@@ -396,7 +401,7 @@ class GitWorkspace:
         if _git(path, "merge-base", "--is-ancestor", commit, remote_ref).returncode:
             raise RuntimeError(f"Previous attempt commit {commit} is missing from {branch}")
         merge = _git(
-            path, "-c", "rerere.enabled=false", "-c", "user.name=MA Worker", "-c",
+            path, "-c", "rerere.enabled=false", "-c", f"user.name={AUTHOR}", "-c",
             "user.email=worker@multi-agent.local", "merge", "--no-ff", "--no-edit", "--no-commit", commit,
         )
         conflicts = cls._unmerged_paths(path)
@@ -461,6 +466,11 @@ class GitWorkspace:
             require_clean_git_diff=must_stay_clean(spec),
         )
 
+    def _moved_remote(self, worktree: PreparedWorktree) -> str | None:
+        """Where to push when the Broker has another address than when the worktree was prepared; else None."""
+        prepared_at, path = worktree.remote
+        return f"{self.config.broker_url}{path}" if path and prepared_at != self.config.broker_url else None
+
     async def publish(
         self,
         spec: dict[str, Any],
@@ -500,8 +510,9 @@ class GitWorkspace:
                 task_id=spec["task_id"],
                 agent_id=spec["target_agent"],
                 title=spec["title"],
-                git_env=worktree.git_env,
+                git_env=self.auth_env(),
                 incomplete_reason="timed out" if timed_out else None,
+                remote_url=self._moved_remote(worktree),
             )
         return spec["base_commit"], False
 
@@ -534,7 +545,7 @@ class GitWorkspace:
 
     def cleanup_registered_worktrees(self, paths: Iterable[str]) -> None:
         for stale_path in paths:
-            path = Path(stale_path)
+            path = Path(stale_path).resolve()  # `..` must not lead out
             if path.exists() and path.is_relative_to(self.config.worktrees_dir.resolve()):
                 self.cleanup_worktree("_cleanup", path)
 

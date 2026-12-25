@@ -8,6 +8,7 @@ import shutil
 import socket
 import stat
 import subprocess
+import sys
 import threading
 import time
 import tomllib
@@ -17,6 +18,7 @@ import httpx
 import pytest
 import uvicorn
 
+import ma_brain
 from ma_core.config import BrokerConfig
 from ma_broker.server import create_broker_app
 from ma_worker import brain_provision
@@ -122,6 +124,24 @@ def test_claude_registration_in_the_chosen_scope(broker_url, tmp_path, monkeypat
 
 
 @pytest.mark.timing
+def test_deepseek_harness_is_connected_turn_by_turn_and_nothing_is_written_for_it(tmp_path, monkeypatch):
+    monkeypatch.setattr(brain_provision, "mcp_handshake", lambda launch, **_: {
+        "ok": True, "tools": brain_provision.REQUIRED_TOOLS, "tool_call": {"ok": True}})
+    home = tmp_path / "home"
+    home.mkdir()
+    result = provision_brain(
+        cli_type="dsh", broker_url="http://b:1", local_root=tmp_path / "worker", home=home, runner=fake_cli([]),
+    )
+    assert result.passed, result.checks
+    assert [check["name"] for check in result.checks] == ["dsh_mcp_config", "mcp_handshake", "broker_round_trip"]
+    assert not list(home.iterdir()) and not (tmp_path / "worker").exists()
+    removed = remove_brain_registration(
+        brain_id="old", local_root=tmp_path / "worker", home=home, runner=fake_cli([]),
+        registrations=[{"cli_type": "dsh", "scope": "user", "project_dir": None}],
+    )
+    assert removed.passed and [check["name"] for check in removed.checks] == ["token_removed"]
+
+
 def test_unreachable_broker_fails_the_round_trip(tmp_path, monkeypatch):
     monkeypatch.setattr(brain_provision.shutil, "which", lambda name: f"/usr/bin/{name}")
     result = provision_brain(
@@ -307,3 +327,18 @@ def test_revoking_asks_every_machine_the_brain_was_activated_on(tmp_path):
             assert client.post("/api/live/brains/planner/revoke").json()["cleanups"] == []
     finally:
         app.state.storage.close()
+
+
+@pytest.mark.parametrize(("started", "unneeded"), [
+    # A planner turn waits for this server before its first model request, and the CLI starts it anew every turn.
+    ("ma_brain.mcp_server", ("ma_broker.scheduler", "ma_worker.daemon")),
+    # The CLI starts `ma-env` anew for every task with an Env; the Worker uses the same module without the MCP library.
+    ("ma_worker.env_mcp", ("ma_worker.daemon", "ma_worker.adapters", "mcp")),
+    # The MCP library takes nearly half of the server's start; the Broker loads `handoff_policy` at the first review.
+    ("ma_core.serve, ma_brain.handoff_policy", ("mcp",)),
+])
+def test_a_process_starts_without_what_it_does_not_need(started, unneeded):
+    code = f"import sys, {started}; print([m for m in {unneeded} if m in sys.modules])"
+    found = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=True, env={
+        **os.environ, "PYTHONPATH": str(Path(ma_brain.__file__).resolve().parents[1])}).stdout
+    assert found.strip() == "[]"

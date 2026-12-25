@@ -8,6 +8,7 @@ Tests run against an in-process broker.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import os
 import shutil
@@ -26,7 +27,7 @@ from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import httpx
-from helpers import make_report, passing_result, sample_project_cfg, sample_task
+from helpers import NO_GAPS, make_report, mock_executor, passing_result, sample_project_cfg, sample_task
 from mcp.server.mcpserver.exceptions import ToolError
 
 from ma_broker.scheduler import ACTIONABLE_EVENT_TYPES, BrokerScheduler, PolicyViolationError, StateConflictError
@@ -35,8 +36,10 @@ from ma_broker.storage import BrokerStorage
 from ma_brain.handoff_policy import build_compact_snapshot, compact_event
 from ma_brain.mcp_server import BrokerBrainClient, create_mcp_server
 from ma_core.config import BrokerConfig, WorkerConfig, utc_now_iso
+from ma_core.permission_levels import PERMISSION_CAPABILITY
 from ma_core.schemas import SchemaValidationError
 from ma_core.serve import create_unified_app
+from ma_git import compose
 from ma_git.git_http_gateway import init_bare_repo
 from ma_git.integration_merger import MergeOutcome
 from ma_git.worktree_manager import HygieneResult, WorktreeManager
@@ -133,7 +136,7 @@ class InvariantTestCase(unittest.TestCase):
     def register(self, **fields) -> None:
         self.sched.register_worker({
             "schema_version": "1.0", "node_id": "node-1", "host_os": "linux",
-            "reported_at": utc_now_iso(), "executors": [], **fields,
+            "reported_at": utc_now_iso(), "executors": [mock_executor(WORKER)], **fields,
         })
 
     def expire_lease(self, claim: dict) -> None:
@@ -788,6 +791,70 @@ class IdempotencyTests(InvariantTestCase):
         self.assertIn("t1", str(ctx.exception))
 
 
+class RelayedCommandTests(InvariantTestCase):
+    """(5) A command on an Env that another computer connects to runs at most once, and (6) for the agent of its lease."""
+
+    ENV = {"id": "env-1", "env_type": "local", "worker_node_id": "far", "permission": "exec"}
+
+    def setUp(self) -> None:
+        super().setUp()
+        other = {**self.ENV, "id": "env-2"}
+        self.sched.set_topology_policy(project_id=PID, policy={
+            "envs": {"env-1": self.ENV, "env-2": other}, "agent_envs": {WORKER: [self.ENV], "someone-else": [other]},
+        })
+        self.register()
+        self.submit("t1")
+        (self.lease,) = self.claim()
+
+    def ask(self, hold_id: str) -> dict:
+        return self.sched.queue_env_call(
+            node_id="far", kind="exec_env", payload={"env": self.ENV, "command": "true"}, hold=(hold_id, self.lease["lease_id"]),
+        )
+
+    def lock(self, hold_id: str) -> None:
+        self.sched.acquire_env_lock(
+            hold_id=hold_id, env_id="env-1", mode="shared", task_id="t1", lease_id=self.lease["lease_id"])
+
+    def handed_out(self) -> list[str]:
+        return [d["diag_id"] for d in self.sched.get_worker_runtime_config("far")["pending_diagnostics"]]
+
+    def test_a_relayed_command_runs_at_most_once(self) -> None:
+        self.lock("h")
+        diag_id = self.ask("h")["diag_id"]
+        with self.assertRaises(StateConflictError):
+            self.ask("h")  # the same request once more
+        self.assertEqual(self.handed_out(), [diag_id])
+        with self.storage.transaction() as conn:  # no answer for a long time: it may have run
+            conn.execute("UPDATE node_diagnostics SET dispatched_at = dispatched_at - 100000")
+        self.assertEqual(self.handed_out(), [])
+        self.assertEqual(self.sched.end_lost_env_commands(), 1)
+        self.assertEqual(self.sched.get_diagnostic(diag_id)["result"]["ran"], "maybe")
+        self.assertEqual(self.handed_out(), [])
+
+        self.lock("h2")
+        withdrawn = self.ask("h2")["diag_id"]
+        self.sched._start_env_calls()  # the server starts again: whoever asked is gone
+        self.assertEqual(self.sched.get_diagnostic(withdrawn)["result"]["ran"], "no")
+        self.assertEqual(self.handed_out(), [])
+
+        self.lock("h3")
+        forgotten = self.ask("h3")["diag_id"]
+        self.assertEqual(self.sched.end_lost_env_commands(now_ts=time.time() + 30), 0, "somebody may still follow it")
+        self.assertEqual(self.sched.end_lost_env_commands(now_ts=time.time() + 120), 1)
+        self.assertEqual(self.sched.get_diagnostic(forgotten)["result"]["ran"], "no")
+        self.assertEqual(self.handed_out(), [])
+
+    def test_only_the_leases_own_agent_counts(self) -> None:
+        lease = self.sched.env_lock_lease(task_id="t1", lease_id=self.lease["lease_id"])
+        self.assertEqual(self.sched.env_of_lease(lease, "env-1")["permission"], "exec")
+        with self.assertRaises(PolicyViolationError):
+            self.sched.env_of_lease(lease, "env-2")
+        self.expire_lease(self.lease)
+        self.sched.reap_expired_leases()
+        with self.assertRaises(StateConflictError):
+            self.sched.env_lock_lease(task_id="t1", lease_id=self.lease["lease_id"])
+
+
 class MilestoneReportTests(InvariantTestCase):
     def test_only_owner_can_append_reports_and_the_operator_reads_them_from_the_broker(self) -> None:
         owner = self.sched.create_brain("owner", "Owner", [PID])
@@ -958,6 +1025,7 @@ class EventNoiseTests(InvariantTestCase):
     def test_worker_online_only_announces_new_stale_or_changed_profiles(self) -> None:
         executor = {
             "agent_id": WORKER, "executor_type": "mock", "adapter_mode": "mock", "health": "READY",
+            "permission_gaps": NO_GAPS,
             "capabilities": ["code_edit", "unit_test"], "max_concurrency": 1, "current_load": 0,
         }
         second = {**executor, "agent_id": "local-mock-2"}
@@ -2587,6 +2655,7 @@ class QuotaExhaustionTests(InvariantTestCase):
             windows = [{**w, "resets_at": resets_at} for w in extra]
         self.register(executors=[{
             "agent_id": WORKER, "executor_type": "codex", "adapter_mode": "cli_exec", "health": "READY",
+            "permission_gaps": NO_GAPS,
             "capabilities": ["code_edit"], "max_concurrency": 1, "current_load": 0,
             "account": {
                 "auth_mode": "subscription", "source": "test", "checked_at": utc_now_iso(),
@@ -2631,6 +2700,7 @@ class QuotaExhaustionTests(InvariantTestCase):
         observed_at = (now - timedelta(seconds=age_sec)).isoformat().replace("+00:00", "Z")
         return {
             "agent_id": agent_id, "executor_type": "codex", "adapter_mode": "cli_exec", "health": "READY",
+            "permission_gaps": NO_GAPS,
             "capabilities": ["code_edit"], "max_concurrency": 1, "current_load": 0,
             "account": {
                 "auth_mode": "subscription", "source": "test", "checked_at": utc_now_iso(), "observed_at": observed_at,
@@ -2780,6 +2850,76 @@ class QuotaExhaustionTests(InvariantTestCase):
         self.assertEqual(self.sched.get_task_waiting_reason("t1")["reason"], "quota")
         self.assertEqual(self.sched.route_quota_stuck_tasks(), [])
         self.assertEqual(self.task("t1")["target_agent"], WORKER)
+
+    # 0.6.0: the operator's own answer to a used-up quota, once by a click or as the project's standing policy.
+    def _started_task_out_of_quota(self) -> None:
+        self._stuck_task(autonomy="semi")
+        self.register(executors=[self._quota_executor(WORKER, 50, age_sec=60)])
+        self._fail("limit", reset_in_h=2)
+        self.register(executors=[
+            self._quota_executor(WORKER, 0, age_sec=60), self._quota_executor(self.SPARE, 60, executor_type="agy"),
+        ])
+        self.assertEqual(self.sched.get_task_waiting_reason("t1")["reason"], "quota")
+
+    def test_a_task_given_to_another_agent_does_not_wait_for_the_first_ones_reset(self) -> None:
+        self._started_task_out_of_quota()
+        self.sched.retry_failed_task(project_id=PID, task_id="t1", next_target_agent=self.SPARE)
+        self.assertIsNone(self.task("t1")["not_before"])
+        (claim,) = self.sched.claim_tasks(node_id="node-1", executor_ids=[self.SPARE], max_items=1)
+        self.assertEqual(claim["task_spec"]["target_agent"], self.SPARE)
+
+    def test_quota_policy_decides_whether_a_task_is_moved_or_the_operator_asked(self) -> None:
+        self._started_task_out_of_quota()
+
+        def asked() -> bool:
+            return any(i["kind"] == "agent_quota" for i in self.sched.get_operator_inbox(PID)["items"])
+
+        self.assertEqual((self.sched.move_quota_waits(), asked()), ([], True), "the default asks and moves nothing")
+        self.sched.set_quota_policy(PID, "wait")
+        self.assertEqual((self.sched.move_quota_waits(), asked()), ([], False))
+        self.sched.set_quota_policy(PID, "move")
+        self.assertEqual(self.sched.move_quota_waits(), [{"task_id": "t1", "from": WORKER, "to": self.SPARE}])
+        # Bounded: it is not moved back to the agent it left, even when that one has quota again.
+        self.register(executors=[
+            self._quota_executor(WORKER, 80), self._quota_executor(self.SPARE, 0, executor_type="agy"),
+        ])
+        self.assertEqual(self.sched.move_quota_waits(), [])
+        self.assertEqual(self.task("t1")["target_agent"], self.SPARE)
+        with self.assertRaises(ValueError):
+            self.sched.set_quota_policy(PID, "never")
+
+    # An account paid by use: empty is like a used-up quota without a reset (scheduling/balance.py).
+    def _paid_executor(self, state: str) -> dict:
+        now = utc_now_iso()
+        return {**self._quota_executor(WORKER, 50), "account": {
+            "auth_mode": "api", "source": "dsh credentials", "checked_at": now, "windows": [],
+            "balance": {"state": state, "read_at": now, "amounts": [{"currency": "CNY", "amount": "0.40"}]},
+        }}
+
+    def test_a_task_on_an_empty_account_is_moved_only_by_the_projects_policy_and_once(self) -> None:
+        self._stuck_task(autonomy="semi")
+        self.register(executors=[self._paid_executor("empty"), self._quota_executor(self.SPARE, 60, executor_type="agy")])
+        self.assertEqual(self.sched.get_task_waiting_reason("t1"), {"reason": "balance", "agent_id": WORKER})
+        self.assertEqual((self.claim(), self.sched.move_quota_waits()), ([], []))
+        self.sched.set_quota_policy(PID, "move")
+        self.assertEqual(self.sched.move_quota_waits(), [{"task_id": "t1", "from": WORKER, "to": self.SPARE}])
+        self.assertEqual(self.sched.move_quota_waits(), [])
+
+    def test_a_refusal_with_money_left_keeps_the_agent_paused(self) -> None:
+        # Invariant 7: readings that keep showing money do not lift the pause, so refusals cannot follow each other.
+        self.register(executors=[self._paid_executor("low")])
+        with self.storage.transaction() as conn:
+            conn.execute("INSERT INTO executor_recovery (node_id, agent_id, paused_at, paused_reason) VALUES (?, ?, ?, ?)",
+                         ("node-1", WORKER, utc_now_iso(), "The account has no balance left."))
+        paused = lambda: self.storage.query_one("SELECT paused_at FROM executor_recovery WHERE agent_id = ?", (WORKER,))
+        for _ in range(3):
+            self.register(executors=[self._paid_executor("low")])
+            self.assertIsNotNone(paused())
+        self.submit("t1")
+        self.register(executors=[self._paid_executor("empty")])
+        self.assertEqual((paused(), self.claim()), (None, []), "the reading holds the work back instead")
+        self.register(executors=[self._paid_executor("ok")])
+        self.assertEqual(len(self.claim()), 1)
 
     # B181: a task waiting for the reset goes on early when a later reading shows quota left.
     def _fail(self, key: str, *, status: str = "FAILED_ENVIRONMENT", reset_in_h: float | None = None) -> float:
@@ -3532,6 +3672,7 @@ class ExecutorConcurrencyCapTests(InvariantTestCase):
     def register_executor(self, max_concurrency: int) -> None:
         self.register(executors=[{
             "agent_id": WORKER, "executor_type": "mock", "adapter_mode": "mock", "health": "READY",
+            "permission_gaps": NO_GAPS,
             "capabilities": ["code_edit"], "max_concurrency": max_concurrency, "current_load": 0,
         }])
 
@@ -3726,7 +3867,7 @@ class TimedOutAttemptTests(InvariantTestCase):
         self.assertTrue(report["git"]["pushed"])
         head, subject = self.remote_branch(first["branch"]).stdout.split("\n", 1)
         self.assertEqual(head, report["git"]["head_commit"])
-        self.assertTrue(subject.startswith("[incomplete: timed out] [task:t1]"), subject)
+        self.assertTrue(subject.startswith("[incomplete: timed out] ") and "[task:" not in subject, subject)
         self.assertEqual(self.task("t1")["status"], "QUEUED")
 
         # Another node: the files come from the pushed branch, not from the old worktree.
@@ -3933,6 +4074,34 @@ class ManagedProcessTreeTests(unittest.TestCase):
         with self.assertRaises(ProcessLookupError):
             os.kill(grandchild, 0)
         self.assertFalse(asyncio.run(scenario(alive=True))[0])
+
+    @unittest.skipIf(sys.platform.startswith("win"), "POSIX sessions")
+    def test_terminate_tree_ends_a_command_that_runs_in_a_session_of_its_own(self) -> None:
+        """Agent CLIs start each command that way: stopping a task used to leave its command running to the end."""
+        from ma_worker import win_job
+
+        # The "CLI" starts a command in a new session, and that one a process of its own beside it.
+        cli = ("import subprocess, sys; p = subprocess.Popen(['sh', '-c', 'sleep 30 & echo $$ $!; wait'],"
+               " start_new_session=True); p.wait()")
+
+        async def scenario(table) -> tuple[bool | None, list[int]]:
+            with tempfile.TemporaryDirectory() as td, table:
+                managed = await win_job.spawn_managed_process([sys.executable, "-c", cli], cwd=Path(td))
+                pids = [int(pid) for pid in (await managed.proc.stdout.readline()).split()]
+                await managed.terminate_tree()
+                return managed.tree_exited, pids
+
+        exists = Path.exists
+        for name, table in (
+            ("the system's own way", contextlib.nullcontext()),
+            ("without /proc", patch.object(Path, "exists", lambda self: str(self) != "/proc/self/stat" and exists(self))),
+        ):
+            with self.subTest(name):
+                exited, pids = asyncio.run(scenario(table))
+                self.assertTrue(exited)
+                self.assertEqual(len(pids), 2)
+                for pid in pids:
+                    self.assertFalse(win_job._process_alive(pid))
 
 
 class PostMergeVerificationTests(InvariantTestCase):
@@ -4724,10 +4893,12 @@ class BrainTurnTests(InvariantTestCase):
         }])
         result = self.sched.set_brain_managed(self.BRAIN, enabled=True, workdir="/brains/t")
         self.assertEqual((result["kind"], result["driver_state"]), ("brain_turns", "IDLE"))
-        # The first turn opens a new session and checks for work (no event needed).
-        (wake,) = self.sched.schedule_brain_turns()
-        self.assertIsNone(self.payload(wake)["session_id"])
-        self.finish(wake, session_id="sess-1")
+        self.assertEqual(self.sched.schedule_brain_turns(), [], "only just made a planner: nobody asked it anything")
+        # The first turn opens a new session.
+        self.sched.post_operator_message(self.BRAIN, PID, "hello")
+        (first,) = self.sched.schedule_brain_turns()
+        self.assertIsNone(self.payload(first)["session_id"])
+        self.finish(first, session_id="sess-1")
 
     def brain(self) -> dict:
         row = self.storage.query_one("SELECT * FROM brains WHERE brain_id = ?", (self.BRAIN,))
@@ -4858,10 +5029,15 @@ class BrainTurnTests(InvariantTestCase):
         self.assertIn(f"operator conversation {conversation}", self.payload(retry)["prompt"])
 
     def test_a_brain_starts_at_most_one_run_per_operator_message(self) -> None:
-        """Invariant 7 (F54): in a full-auto conversation a Brain starts a run only while answering an operator
-        message, once per message: neither the retry of a failed turn nor a turn woken by run events starts another."""
+        """Invariant 7 (F54): at every autonomy level a Brain starts a run only while answering an operator message,
+        once per message: neither the retry of a failed turn nor a turn woken by run events starts another."""
+        for autonomy in ("suggest", "semi", "full"):
+            with self.subTest(autonomy=autonomy):
+                self.check_one_run_per_operator_message(autonomy)
+
+    def check_one_run_per_operator_message(self, autonomy: str) -> None:
         conversation = self.sched.create_conversation(
-            project_id=PID, brain_id=self.BRAIN, autonomy="full",
+            project_id=PID, brain_id=self.BRAIN, autonomy=autonomy,
         )["conversation_id"]
         asked = self.sched.post_conversation_message(conversation, "go")
         outside = self.sched.reply_from_brain(
@@ -4871,7 +5047,7 @@ class BrainTurnTests(InvariantTestCase):
         self.assertIn("managed turn", outside["note"])
         (turn,) = self.sched.schedule_brain_turns()
         first = self.sched.reply_from_brain(self.BRAIN, PID, "starting", propose_run={"goal": "do it"})["proposal"]
-        self.assertIsNotNone(first["run_id"])
+        self.assertEqual(self.sched.get_run(first["run_id"])["autonomy"], autonomy)
         self.finish(turn, ok=False)
         self.sched.cancel_run(project_id=PID, run_id=first["run_id"])
         (retry,) = self.sched.schedule_brain_turns(now_ts=time.time() + 120)
@@ -4887,6 +5063,36 @@ class BrainTurnTests(InvariantTestCase):
         self.assertIsNone(late["run_id"])
         self.assertIn("no operator message", late["note"])
         self.finish(woken)
+
+    def test_a_message_given_to_another_planner_does_not_start_a_second_run(self) -> None:
+        """Invariant 7: the turn that began the run failed, so its message is still unread and goes along to the planner
+        the operator picks next. It is the same message all the same."""
+        other = "planner-other"
+        self.register(executors=[{
+            "agent_id": name, "executor_type": "codex", "adapter_mode": "cli_exec", "health": "READY",
+            "health_detail": "", "capabilities": ["static_review"], "max_concurrency": 1, "current_load": 0,
+        } for name in (self.BRAIN, other)])
+        self.sched.set_brain_managed(other, enabled=True, workdir="/brains/o")
+        conversation = self.sched.create_conversation(project_id=PID, brain_id=self.BRAIN)["conversation_id"]
+        self.sched.post_conversation_message(conversation, "go")
+        (turn,) = self.sched.schedule_brain_turns()
+        run_id = self.sched.reply_from_brain(self.BRAIN, PID, "on it", propose_run={"goal": "do it"})["proposal"]["run_id"]
+        self.assertIsNotNone(run_id)
+        self.finish(turn, ok=False)
+        self.sched.cancel_run(project_id=PID, run_id=run_id)
+        self.sched.update_conversation(conversation, brain_id=other)
+        (turn,) = self.sched.schedule_brain_turns()
+        self.assertIn('"text": "go"', self.payload(turn)["prompt"])
+        again = self.sched.reply_from_brain(other, PID, "me too", propose_run={"goal": "do it"})["proposal"]
+        self.assertIsNone(again["run_id"])
+        self.assertIn("already started", again["note"])
+        self.finish(turn)
+        self.sched.post_conversation_message(conversation, "go on then")
+        (turn,) = self.sched.schedule_brain_turns()
+        self.assertIsNotNone(
+            self.sched.reply_from_brain(other, PID, "yes", propose_run={"goal": "do it"})["proposal"]["run_id"],
+            "a new message is a new request",
+        )
 
     def test_consecutive_failed_turns_open_the_brain_circuit(self) -> None:
         from ma_broker.scheduling.brain_turns import BRAIN_TURN_MAX_FAILURES
@@ -4906,6 +5112,46 @@ class BrainTurnTests(InvariantTestCase):
         self.assertEqual(self.sched.set_brain_managed(self.BRAIN, enabled=True, workdir=None)["driver_state"], "IDLE")
         (turn,) = self.sched.schedule_brain_turns()
         self.assertEqual((self.payload(turn)["session_id"], self.brain()["turn_failures"]), ("sess-1", 0))
+
+    def stalled(self) -> list[dict]:
+        return [i for i in self.sched.get_operator_inbox(PID)["items"] if i["kind"] == "brain_stalled"]
+
+    def test_waking_a_stopped_brain_gives_it_exactly_one_more_turn(self) -> None:
+        from ma_broker.scheduling.brain_turns import BRAIN_TURN_MAX_FAILURES
+        from ma_broker.scheduling.common import StateConflictError
+
+        self.sched.post_operator_message(self.BRAIN, PID, "status?")
+        with self.assertRaisesRegex(StateConflictError, "has not stopped"):
+            self.sched.wake_brain(self.BRAIN)
+        now = time.time()
+        for i in range(BRAIN_TURN_MAX_FAILURES):
+            self.assertEqual(self.stalled(), [], "it still tries by itself")
+            (turn,) = self.sched.schedule_brain_turns(now_ts=now + 1000 * (i + 1))
+            self.finish(turn, ok=False)
+        (item,) = self.stalled()
+        self.assertEqual((item["reason"], item["paused_reason"]), ("stopped", "codex exited with code 1"))
+        self.assertEqual([a["path"] for a in item["actions"]], [f"/api/live/brains/{self.BRAIN}/wake"])
+        events = self.payload(turn)["event_seqs"]
+        for _ in range(2):  # each time the operator asks, and only then
+            self.assertEqual(self.sched.wake_brain(self.BRAIN)["driver_state"], "IDLE")
+            self.assertEqual(self.stalled(), [])
+            (turn,) = self.sched.schedule_brain_turns(now_ts=now + 10**6)
+            self.assertEqual(self.payload(turn)["event_seqs"], events, "what it left undone")
+            self.finish(turn, ok=False)
+            self.assertEqual(self.brain()["driver_state"], "CIRCUIT_OPEN")
+            self.assertEqual(self.sched.schedule_brain_turns(now_ts=now + 10**7), [])
+        self.sched.wake_brain(self.BRAIN)
+        (turn,) = self.sched.schedule_brain_turns(now_ts=now + 10**6)
+        self.finish(turn)
+        self.assertEqual((self.brain()["driver_state"], self.brain()["turn_failures"], self.stalled()), ("IDLE", 0, []))
+
+    def test_a_refused_sign_in_stops_the_brain_at_its_first_failure(self) -> None:
+        self.sched.post_operator_message(self.BRAIN, PID, "status?")
+        (turn,) = self.sched.schedule_brain_turns()
+        self.finish(turn, ok=False, sign_in=True)
+        self.assertEqual(self.brain()["driver_state"], "CIRCUIT_OPEN")
+        self.assertEqual(self.stalled()[0]["reason"], "sign_in")
+        self.assertEqual(self.sched.schedule_brain_turns(now_ts=time.time() + 10**6), [])
 
     def test_a_used_up_limit_waits_for_its_reset_and_is_bounded(self) -> None:
         from ma_broker.scheduling.brain_turns import QUOTA_MAX_WAITS, QUOTA_RETRY_SEC
@@ -5578,6 +5824,130 @@ class TimerRuleInvariantTests(InvariantTestCase):
         self.assertEqual(self.storage.query_one("SELECT COUNT(*) AS n FROM runs WHERE conversation_id IS NOT NULL")["n"], 1)
 
 
+class DirectDispatchInvariantTests(InvariantTestCase):
+    """A task the operator hands to an agent from a conversation (docs/14 §9) keeps every rule of a planned one."""
+
+    guardrails = {"max_retries_per_task": 2, "max_consecutive_failures": 9}
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.sched.register_project({
+            **sample_project_cfg(PID, **self.guardrails),
+            "default_verification_commands": [
+                {"name": "unit-tests", "cmd": "python -m pytest -q", "required": True, "timeout_sec": 60}],
+        }, seed_repo=False)
+        self.sched.create_brain("planner", "Planner", [PID])
+        self.sched.set_topology_policy(PID, {"agent_access": {WORKER: {"directory_permission": "worktree-rw"}}})
+        self.cid = self.sched.create_conversation(project_id=PID, brain_id="planner")["conversation_id"]
+
+    def send(self, text: str = "Do it", key: str = "k") -> dict:
+        return self.sched.dispatch_conversation_task(self.cid, agent_id=WORKER, text=text, idempotency_key=key)
+
+    def test_the_same_request_is_one_task_in_one_run(self) -> None:
+        """(5) Also after the task was sent again to work, and after its run ended."""
+        first = self.send()
+        self.assertEqual(self.send()["task_id"], first["task_id"])
+        self.sched.cancel_task(project_id=PID, task_id=first["task_id"])
+        self.assertTrue(self.send()["already_sent"])
+        self.assertEqual(len(self.sched.get_conversation(self.cid)["run_ids"]), 1)
+        self.assertNotEqual(self.send(key="other")["task_id"], first["task_id"])
+
+    def test_a_conversation_keeps_one_open_run(self) -> None:
+        runs = {self.send(f"Job {n}", key=f"k{n}")["run_id"] for n in range(3)}
+        self.assertEqual(len(runs), 1)
+
+    def test_it_is_accepted_only_after_its_checks_and_its_attempts_are_bounded(self) -> None:
+        """(2) (7)"""
+        task_id = self.send()["task_id"]
+        for attempt in (1, 2):
+            (claim,) = self.claim()
+            self.sched.submit_report(make_report(
+                claim, idempotency_key=f"direct-{attempt}", status="FAILED_VERIFICATION",
+                verification_results=[{**passing_result(), "passed": False, "exit_code": 1}],
+            ))
+            with self.assertRaises(ValueError):
+                self.sched.accept_and_merge_task(project_id=PID, task_id=task_id)
+        self.assertEqual(self.task(task_id)["status"], "FAILED_EXHAUSTED")
+        self.assertEqual(self.claim(), [])
+
+
+class PermissionLevelInvariantTests(InvariantTestCase):
+    """What an agent may do on its machine: only the operator allows more, and asking for more has a bound."""
+
+    guardrails = {"max_retries_per_task": 9, "max_consecutive_failures": 9}
+
+    def _register(self, **fields) -> None:
+        self.register(worker_capabilities=[PERMISSION_CAPABILITY], executors=[{**mock_executor(WORKER), **fields}])
+
+    def _stops_for(self, level: str) -> None:
+        """The agent cannot go on with what it may do now, and says which level it needs."""
+        (claim,) = self.claim()
+        self.sched.submit_report({
+            **make_report(claim, idempotency_key=claim["lease_id"], status="BLOCKED_NEEDS_DECISION", verification_results=[]),
+            "needs_permission": {"level": level, "reason": "no network"},
+        })
+        self.assertEqual(self.task("t1")["status"], "NEEDS_DECISION")
+
+    def test_a_planner_raises_a_task_to_a_level_once(self) -> None:
+        """(7) An agent that keeps asking for the same level does not go round with its planner for ever."""
+        self._register()
+        self.sched.set_agent_permission(WORKER, PID, ceiling="edit")
+        self.submit("t1", permission_level="edit")
+        self._stops_for("edit_net")
+        self.sched.retry_failed_task(project_id=PID, task_id="t1", permission_level="edit_net")
+        self.assertEqual(self.claim(), [], "above the agent's ceiling: nothing runs before the operator answers")
+        self.sched.decide_task_permission("t1", "lower")
+        self._stops_for("edit_net")
+        with self.assertRaises(StateConflictError):
+            self.sched.retry_failed_task(project_id=PID, task_id="t1", permission_level="edit_net")
+        self.assertEqual(self.task("t1")["status"], "NEEDS_DECISION")
+        self.sched.retry_failed_task(project_id=PID, task_id="t1", permission_level="edit_net", granted=True)
+        (claim,) = self.claim()
+        self.assertEqual(claim["permission"], {"level": "edit_net"})
+
+    def test_only_the_operator_gives_a_task_more_than_its_agent_may_do(self) -> None:
+        """Neither a planner's submission or retry, nor the Broker's own retry, starts a task above the ceiling."""
+        self._register()
+        self.submit("t1", permission_level="full")
+        self.assertEqual(self.claim(), [])
+        self.sched.decide_task_permission("t1", "allow")
+        (claim,) = self.claim()
+        failing = {**passing_result(), "passed": False, "exit_code": 1}
+        self.sched.submit_report(make_report(
+            claim, idempotency_key="r1", status="FAILED_VERIFICATION", verification_results=[failing],
+        ))
+        (again,) = self.claim()
+        self.assertEqual(again["permission"], {"level": "full"}, "the same task keeps what it was allowed")
+        self.submit("t2", permission_level="full")
+        self.assertEqual(self.claim(), [], "and no other task got it")
+
+    def test_what_an_agent_may_do_in_one_project_it_may_not_do_in_another(self) -> None:
+        self._register()
+        self.sched.register_project(sample_project_cfg("other"))
+        run_id = self.sched.create_or_update_run(project_id="other", goal="another project")["run_id"]
+        self.sched.set_agent_permission(WORKER, "other", ceiling="full", confirm=True)
+        self.sched.submit_task_dag(project_id="other", run_id=run_id, tasks=[sample_task(
+            project_id="other", run_id=run_id, task_id="there", title="Task there", target_agent=WORKER,
+            permission_level="full",
+        )])
+        self.submit("here", permission_level="full")
+        (claim,) = self.claim()
+        self.assertEqual((claim["task_spec"]["task_id"], claim["permission"]), ("there", {"level": "full"}))
+        self.assertEqual(self.claim(), [])
+        waiting = self.sched.get_task_waiting_reason("here")
+        self.assertEqual((waiting["cause"], waiting["ceiling"]), ("above_ceiling", "edit_net"))
+        asked = [(item["kind"], item.get("task_id")) for item in self.sched.get_operator_inbox(PID)["items"]]
+        self.assertIn(("permission", "here"), asked)
+
+    def test_a_machine_that_cannot_hold_a_level_gets_no_task_unasked(self) -> None:
+        self._register(permission_gaps={**NO_GAPS, "edit_net": ["write"]})
+        self.submit("t1")
+        self.assertEqual(self.claim(), [])
+        self.assertEqual(self.sched.get_run(self.run_id)["total_attempts"], 0)
+        self.sched.decide_task_permission("t1", "allow")
+        self.assertEqual(len(self.claim()), 1)
+
+
 class RetryStartTests(InvariantTestCase):
     """B163: a retry says where it starts, and a task sent back to its base never goes back to the given-up work."""
 
@@ -5633,6 +6003,7 @@ class RetryStartTests(InvariantTestCase):
     def _register_as(self, executor_type: str) -> None:
         self.register(executors=[{
             "agent_id": WORKER, "executor_type": executor_type, "adapter_mode": "cli_exec", "health": "READY",
+            "permission_gaps": NO_GAPS,
             "capabilities": ["code_edit"], "max_concurrency": 1, "current_load": 0,
         }])
 
@@ -5865,3 +6236,202 @@ class RetryStartTests(InvariantTestCase):
         self.assertNotIn("resume_from_branch", self.claim()[0]["task_spec"]["context_pack"])
         self.assertNotEqual(self.task("t1")["restart_attempt"], None)
         self.assertEqual(first["attempt_no"], 1)
+
+
+class SeveralSourcesTests(InvariantTestCase):
+    """A project whose code came from several places: (3) its composed commits never go to one of them, and (7) one
+    delivery at a time, each step of it with a deadline."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        with self.storage.transaction() as conn:
+            self.sched._record_source_items_in_tx(conn, PID, [
+                {"folder": name, "kind": "git_url", "url": f"https://github.com/acme/{name}.git", "branch": "main",
+                 "taken_commit": "1" * 40} for name in ("api", "web")
+            ])
+
+    def test_a_run_opens_no_pull_request_for_the_composed_commit(self) -> None:
+        with self.assertRaisesRegex(StateConflictError, "several places"):
+            self.sched.set_github_pr(PID, {"enabled": True, "auto": True, "repository": "acme/api"})
+        with self.assertRaises(StateConflictError):
+            self.sched.register_project(
+                {**sample_project_cfg(PID), "github_pr": {"enabled": True, "auto": True, "repository": "acme/api"}},
+                seed_repo=False,
+            )
+        with self.assertRaisesRegex(ValueError, "each source"):
+            self.sched.request_pull_request(self.run_id)
+        self.assertEqual(self.storage.query_all("SELECT * FROM run_pull_requests"), [])
+
+    def test_work_outside_every_source_is_never_accepted(self) -> None:
+        """(2) The Broker reads the branch itself: a report that says all is well, and names no such file, changes
+        nothing, and neither do an override or the operator."""
+        for task_id, extra in (("t1", {}), ("t2", {"explore": True})):
+            spec = {**sample_task(project_id=PID, run_id=self.run_id, task_id=task_id, title="Stray work",
+                                  scope_paths=[f"api/{task_id}/**"]), **extra}
+            self.sched.submit_task_dag(project_id=PID, run_id=self.run_id, tasks=[spec])
+            (claim,) = self.claim()
+            report = MachineVerifiedGateTests.pushed_report(self, claim, task_id)  # writes a file at the top
+            self.assertEqual(self.sched.submit_report(report)["task_status"], "IN_REVIEW")
+            before = self.sched.get_project(PID)["integration_commit"]
+            with self.assertRaisesRegex(StateConflictError, "outside every code source"):
+                self.sched.accept_and_merge_task(
+                    project_id=PID, task_id=task_id, scope_override_reason="fine", skip_cross_review=True,
+                )
+            self.assertEqual(self.task(task_id)["status"], "IN_REVIEW")
+            self.assertEqual(self.sched.get_project(PID)["integration_commit"], before)
+
+    def test_one_open_delivery_and_no_step_without_a_deadline(self) -> None:
+        def start(delivery_id: str, status: str, deadline: float | None) -> None:
+            with self.storage.transaction() as conn:
+                conn.execute(
+                    "INSERT INTO project_deliveries (delivery_id, project_id, integration_commit, status, deadline_ts,"
+                    " created_at, updated_at) VALUES (?, ?, ?, ?, ?, 't', 't')", (delivery_id, PID, "1" * 40, status, deadline),
+                )
+
+        for status in ("PREPARING", "CHECKING", "PUBLISHING"):
+            with self.assertRaises(sqlite3.IntegrityError):
+                start("d", status, None)
+        start("d1", "PREPARING", time.time() + 60)
+        with self.assertRaises(sqlite3.IntegrityError):
+            start("d2", "PREPARING", time.time() + 60)
+        self.assertEqual(self.sched.open_delivery(PID)["delivery_id"], "d1")
+        self.sched.reap_deliveries(now_ts=time.time() + 61)
+        self.assertEqual(self.sched.get_delivery(PID, "d1")["status"], "FAILED")
+        self.assertIsNone(self.sched.open_delivery(PID))
+
+
+class DeliveryInvariantTests(InvariantTestCase):
+    """A delivery to several local repositories: (2) nothing goes out without the harness's exit codes, and (3) it
+    writes its own branch only: never one that is followed, protected, checked out or the default, and never by force."""
+
+    COMMANDS = [{"name": "all", "cmd": "pytest", "required": True, "timeout_sec": 60}]
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.root = Path(self._tmp.name).resolve()
+        self.repos = {name: self.root / name for name in ("api", "web")}
+        self.pid, self.head = "several", "bswat/several"
+        self.sched.register_project(
+            {**sample_project_cfg(self.pid), "default_verification_commands": self.COMMANDS}, seed_repo=False,
+        )
+        self.bare = self.sched.config.bare_repos_dir / f"{self.pid}.git"
+        items, heads = [], {}
+        for number, (name, path) in enumerate(self.repos.items()):
+            subprocess.run(["git", "init", "-q", str(path)], check=True)
+            self.run_git(path, "checkout", "-q", "-b", "trunk")
+            (path / "a.txt").write_text(name, encoding="utf-8")
+            self.run_git(path, "add", "-A")
+            self.run_git(path, "commit", "-q", "-m", "start")
+            self.run_git(self.bare, "fetch", "-q", str(path), "trunk")
+            commit, source_id = self.run_git(path, "rev-parse", "HEAD"), f"src-{number:010d}"
+            heads[name] = compose.lift(self.bare, compose.Source(source_id, name), commit)
+            items.append({"folder": name, "kind": "git_dir", "path": str(path), "branch": "trunk", "taken_commit": commit,
+                          "source_id": source_id})
+        stamp = compose.Stamp("BrainSwat", "brain@multi-agent.local", 1_700_000_000)
+        first = compose.compose(self.bare, heads, stamp, "Start")
+        self.run_git(self.bare, "update-ref", "refs/heads/import/main", first)
+        self.sched.import_project_code(self.pid, expected_commit=first, source_items=items)
+        work = self.root / "work"
+        subprocess.run(["git", "clone", "-q", "--no-checkout", str(self.bare), str(work)], check=True)
+        self.run_git(work, "checkout", "-q", "-b", "task", first)
+        for name in self.repos:
+            (work / name / "a.txt").write_text(f"{name}, changed", encoding="utf-8")
+        self.run_git(work, "commit", "-q", "-a", "-m", "change")
+        self.run_git(work, "push", "-q", "origin", "HEAD:refs/heads/edit")
+        self.sched.fast_forward_integration(self.pid, self.run_git(work, "rev-parse", "HEAD"), "operator")
+        with self.storage.transaction() as conn:
+            conn.execute("INSERT INTO worker_nodes (node_id, last_seen_at, registration_json) VALUES ('checker', ?, '{}')",
+                         (time.time(),))
+
+        async def fetch_sources(_sched, project_id: str) -> list[dict]:
+            return [{"source_id": item["source_id"], "folder": item["folder"], "tip": item["taken_commit"],
+                     "taken_commit": item["taken_commit"], "moved": False, "error": None}
+                    for item in self.sched.source_items(project_id)]
+
+        patcher = patch.object(BrokerScheduler, "fetch_sources", fetch_sources, create=True)  # the sync's method
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    @staticmethod
+    def run_git(path: Path, *args: str) -> str:
+        done = subprocess.run(["git", "-C", str(path), "-c", "user.name=t", "-c", "user.email=t@example.test", *args],
+                              capture_output=True, text=True, check=True)
+        return done.stdout.strip()
+
+    def refs(self) -> dict[str, str]:
+        return {name: self.run_git(path, "for-each-ref") for name, path in self.repos.items()}
+
+    def start(self, key: str) -> str:
+        async def drive() -> str:
+            delivery_id = (await self.sched.request_delivery(self.pid, key))["delivery_id"]
+            await self.sched.advance_deliveries()
+            return delivery_id
+
+        return asyncio.run(drive())
+
+    def finish(self, delivery_id: str, result: dict) -> dict:
+        diag = self.storage.query_one("SELECT diag_id FROM project_deliveries WHERE delivery_id = ?", (delivery_id,))
+        self.sched.record_diagnostic_result(diag_id=diag["diag_id"], result=result)
+        asyncio.run(self.sched.advance_deliveries())
+        return self.sched.get_delivery(self.pid, delivery_id)
+
+    def test_nothing_is_delivered_without_a_required_command_that_ended_with_zero(self) -> None:
+        before = self.refs()
+        good = {"name": "all", "passed": True, "exit_code": 0}
+        for number, result in enumerate((
+            {"status": "PASSED", "checks": []}, {"status": "PASSED", "checks": [{**good, "exit_code": None}]},
+            {"status": "PASSED", "checks": [{**good, "exit_code": 1}]}, {"status": "FAILED", "checks": [good]},
+            {"status": "PASSED", "checks": [{**good, "name": "something else"}]},
+        )):
+            view = self.finish(self.start(f"k{number}"), result)
+            self.assertEqual((view["status"], self.refs()), ("FAILED", before), result)
+        self.assertEqual(self.finish(self.start("good"), {"status": "PASSED", "checks": [good]})["status"], "DELIVERED")
+
+    def test_a_delivery_writes_no_branch_but_its_own(self) -> None:
+        before = {name: self.run_git(path, "rev-parse", "trunk") for name, path in self.repos.items()}
+        view = self.finish(self.start("k"), {"status": "PASSED", "checks": [{"name": "all", "passed": True, "exit_code": 0}]})
+        self.assertEqual(view["status"], "DELIVERED")
+        for name, path in self.repos.items():
+            self.assertEqual(self.run_git(path, "for-each-ref", "--format=%(refname)").split(),
+                             [f"refs/heads/{self.head}", "refs/heads/trunk"])
+            self.assertEqual(self.run_git(path, "rev-parse", "trunk"), before[name])
+            self.assertEqual(self.run_git(path, "status", "--porcelain"), "")
+
+    def test_a_branch_of_that_name_which_is_not_ours_to_write_is_refused(self) -> None:
+        web = self.repos["web"]
+
+        def refused(key: str) -> None:
+            before = self.refs()
+            view = self.sched.get_delivery(self.pid, self.start(key))
+            self.assertEqual((view["status"], self.refs()), ("FAILED", before), view)
+            self.assertTrue(view["items"][1]["error"], view)
+
+        self.run_git(web, "checkout", "-q", "-b", self.head)  # checked out
+        refused("checked-out")
+        self.run_git(web, "commit", "-q", "--allow-empty", "-m", "somebody's own")  # writing it would need force
+        self.run_git(web, "checkout", "-q", "trunk")
+        refused("force")
+        self.run_git(web, "branch", "-q", "-D", self.head)
+        self.run_git(web, "worktree", "add", "-q", "-b", self.head, str(self.root / "elsewhere"))  # in another worktree
+        refused("worktree")
+        self.run_git(web, "worktree", "remove", "--force", str(self.root / "elsewhere"))
+        self.run_git(web, "branch", "-q", "-D", self.head)
+        self.run_git(web, "branch", "other")
+        self.run_git(web, "symbolic-ref", f"refs/heads/{self.head}", "refs/heads/other")  # another branch's second name
+        refused("symbolic")
+        self.run_git(web, "symbolic-ref", "-d", f"refs/heads/{self.head}")
+
+        project = self.sched.get_project(self.pid)["config"]
+        project["git"]["protected_branches"] = ["main", self.head]
+        self.sched.register_project(project, seed_repo=False)
+        refused("protected")
+
+    def test_the_followed_branch_is_refused_whatever_its_name(self) -> None:
+        for path in self.repos.values():
+            self.run_git(path, "branch", self.head)
+        with self.storage.transaction() as conn:
+            conn.execute("UPDATE project_source_items SET branch = ? WHERE project_id = ?", (self.head, self.pid))
+        before = self.refs()
+        view = self.sched.get_delivery(self.pid, self.start("k"))
+        self.assertEqual((view["status"], self.refs()), ("FAILED", before))
+        self.assertTrue(all(self.head in item["error"] for item in view["items"]), view)

@@ -529,10 +529,12 @@ async def test_brain_companion_flags_are_operator_only_and_audited(broker):
 
     assert (await client.patch("/api/live/brains/missing", headers=operator, json=flags)).status_code == 404
     assert (await client.patch(path, headers=operator, json={"allow_self_edit": "true"})).status_code == 422
-    assert (await client.patch(path, headers=operator, json=flags)).json() == {"brain_id": "planner-a", **flags}
+    assert (await client.patch(path, headers=operator, json=flags)).json() == {
+        "brain_id": "planner-a", "self_approve_after_review": False, **flags,
+    }
     new_flags = {**flags, "allow_self_edit": False}
     assert (await client.patch(path, headers=operator, json={"allow_self_edit": False})).json() == {
-        "brain_id": "planner-a", **new_flags,
+        "brain_id": "planner-a", "self_approve_after_review": False, **new_flags,
     }
     listed = (await client.get("/api/live/brains", headers=operator)).json()["brains"]
     assert {key: listed[0][key] for key in flags} == new_flags
@@ -546,7 +548,8 @@ async def test_brain_companion_flags_are_operator_only_and_audited(broker):
         if event["event_type"] == "brain.config_updated"
     ]
     assert [event["payload"] for event in events] == [
-        {"brain_id": "planner-a", **flags}, {"brain_id": "planner-a", **new_flags},
+        {"brain_id": "planner-a", "self_approve_after_review": False, **flags},
+        {"brain_id": "planner-a", "self_approve_after_review": False, **new_flags},
     ]
     for event in events:
         assert event["actor"] == {"kind": "human", "id": "operator"}

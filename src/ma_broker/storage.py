@@ -9,6 +9,9 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Iterator
 
+from ma_core.config import utc_now_iso
+from ma_core.permission_levels import DEFAULT_CEILING
+
 
 SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS projects (
@@ -37,6 +40,7 @@ CREATE TABLE IF NOT EXISTS brains (
     allow_self_edit INTEGER NOT NULL DEFAULT 0,
     allow_self_approve INTEGER NOT NULL DEFAULT 0,
     allow_effort_choice INTEGER NOT NULL DEFAULT 0,
+    self_approve_after_review INTEGER NOT NULL DEFAULT 0,
     created_at TEXT,
     revoked_at TEXT,
     last_seen_at REAL,
@@ -161,6 +165,74 @@ CREATE TABLE IF NOT EXISTS project_sources (
     recorded_at TEXT NOT NULL
 );
 
+-- The places the code of a several-source project comes from, each in its own top-level folder of the project's
+-- repository; a one-source project has no row here. `folder_key`: the name as Windows and macOS compare it.
+-- `taken_commit`: the source's own commit last brought in; for a plain folder, the commit it last held.
+-- `delivered_commit`: what was last delivered there. `github_pr_json`: that source's pull-request settings, a token
+-- by reference only. A removed source keeps its row (`removed_at`).
+CREATE TABLE IF NOT EXISTS project_source_items (
+    source_id TEXT PRIMARY KEY CHECK (source_id <> 'main'),
+    project_id TEXT NOT NULL REFERENCES projects(project_id) ON DELETE CASCADE,
+    folder TEXT NOT NULL CHECK (length(folder) BETWEEN 1 AND 24 AND instr(folder, '/') = 0),
+    folder_key TEXT NOT NULL,
+    position INTEGER NOT NULL,
+    kind TEXT NOT NULL CHECK (kind IN ('git_dir', 'git_url', 'folder')),
+    path TEXT,
+    url TEXT,
+    branch TEXT,
+    taken_commit TEXT NOT NULL,
+    delivered_commit TEXT,
+    target TEXT NOT NULL DEFAULT 'auto' CHECK (target IN ('auto', 'pull_request', 'branch')),
+    github_pr_json TEXT,
+    recorded_at TEXT NOT NULL,
+    removed_at TEXT,
+    UNIQUE (project_id, source_id),
+    CHECK ((path IS NULL) = (kind = 'git_url') AND (url IS NULL) = (kind <> 'git_url')
+           AND (branch IS NULL) = (kind = 'folder')),
+    CHECK (kind <> 'folder' OR (target = 'auto' AND github_pr_json IS NULL))
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_source_items_folder ON project_source_items (project_id, folder_key)
+    WHERE removed_at IS NULL;
+
+-- One delivery of a several-source project to all its places, and what it did at each. PARTIAL stays open until the
+-- rest is delivered or the operator cancels it; every step that works by itself has a deadline (invariant 7).
+CREATE TABLE IF NOT EXISTS project_deliveries (
+    delivery_id TEXT PRIMARY KEY,
+    project_id TEXT NOT NULL REFERENCES projects(project_id) ON DELETE CASCADE,
+    run_id TEXT,
+    integration_commit TEXT NOT NULL,
+    status TEXT NOT NULL CHECK (status IN ('PREPARING', 'CHECKING', 'PUBLISHING', 'PARTIAL', 'DELIVERED', 'FAILED',
+                                           'CANCELLED')),
+    diag_id TEXT,
+    deadline_ts REAL,
+    result_json TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    finished_at TEXT,
+    UNIQUE (project_id, delivery_id),
+    CHECK (status NOT IN ('PREPARING', 'CHECKING', 'PUBLISHING') OR deadline_ts IS NOT NULL),
+    CHECK ((finished_at IS NULL) = (status IN ('PREPARING', 'CHECKING', 'PUBLISHING', 'PARTIAL')))
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_deliveries_open ON project_deliveries (project_id)
+    WHERE status IN ('PREPARING', 'CHECKING', 'PUBLISHING', 'PARTIAL');
+
+CREATE TABLE IF NOT EXISTS project_delivery_items (
+    delivery_id TEXT NOT NULL,
+    source_id TEXT NOT NULL,
+    project_id TEXT NOT NULL,
+    "commit" TEXT,
+    base_commit TEXT,
+    head_branch TEXT,
+    state TEXT NOT NULL DEFAULT 'PENDING' CHECK (state IN ('PENDING', 'PUSHED', 'DONE', 'UNCHANGED', 'FAILED')),
+    pr_number INTEGER,
+    pr_url TEXT,
+    attempts INTEGER NOT NULL DEFAULT 0,
+    error TEXT,
+    PRIMARY KEY (delivery_id, source_id),
+    FOREIGN KEY (project_id, delivery_id) REFERENCES project_deliveries (project_id, delivery_id) ON DELETE CASCADE,
+    FOREIGN KEY (project_id, source_id) REFERENCES project_source_items (project_id, source_id) ON DELETE CASCADE
+);
+
 CREATE TABLE IF NOT EXISTS run_pull_requests (
     run_id TEXT PRIMARY KEY REFERENCES runs(run_id) ON DELETE CASCADE,
     project_id TEXT NOT NULL,
@@ -214,10 +286,46 @@ CREATE TABLE IF NOT EXISTS tasks (
     needs_operator INTEGER NOT NULL DEFAULT 0,
     escalation_reasons_json TEXT NOT NULL DEFAULT '[]',
     merge_commit TEXT,
+    permission_granted TEXT,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL,
     FOREIGN KEY(project_id) REFERENCES projects(project_id) ON DELETE CASCADE,
     FOREIGN KEY(run_id) REFERENCES runs(run_id) ON DELETE CASCADE
+);
+
+CREATE INDEX IF NOT EXISTS idx_tasks_project ON tasks (project_id, status);
+CREATE INDEX IF NOT EXISTS idx_tasks_run ON tasks (run_id);
+CREATE INDEX IF NOT EXISTS idx_tasks_status ON tasks (status);
+
+-- What the operator said to the agent at work on a task, until its next attempt takes it (docs/14 §9).
+CREATE TABLE IF NOT EXISTS task_notes (
+    note_id TEXT PRIMARY KEY,
+    task_id TEXT NOT NULL,
+    text TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    FOREIGN KEY(task_id) REFERENCES tasks(task_id) ON DELETE CASCADE
+);
+CREATE INDEX IF NOT EXISTS idx_task_notes_task ON task_notes(task_id);
+
+-- Permission levels (ma_core/permission_levels.py). The level a task asks for is in its spec;
+-- `tasks.permission_granted` is the highest one the operator allowed for that task alone.
+-- `accepted_json`: per level, the limits the agent cannot hold on its machine and the operator accepted once
+-- ({"edit": ["network"]}). `ceiling` was the agent's in every project: read once, for `agent_project_permissions`.
+CREATE TABLE IF NOT EXISTS agent_permissions (
+    agent_id TEXT PRIMARY KEY,
+    ceiling TEXT NOT NULL DEFAULT 'edit_net' CHECK (ceiling IN ('read', 'edit', 'edit_net', 'full')),
+    accepted_json TEXT NOT NULL DEFAULT '{}',
+    updated_at TEXT NOT NULL
+);
+
+-- The highest level tasks of an agent run at in a project without asking. No row: the default, so that a new project
+-- never starts with what another one allows.
+CREATE TABLE IF NOT EXISTS agent_project_permissions (
+    agent_id TEXT NOT NULL,
+    project_id TEXT NOT NULL REFERENCES projects(project_id) ON DELETE CASCADE,
+    ceiling TEXT NOT NULL CHECK (ceiling IN ('read', 'edit', 'edit_net', 'full')),
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY(agent_id, project_id)
 );
 
 CREATE TABLE IF NOT EXISTS task_deps (
@@ -240,9 +348,12 @@ CREATE TABLE IF NOT EXISTS attempts (
     started_at TEXT NOT NULL,
     finished_at TEXT,
     model_choice_json TEXT,
+    permission_json TEXT,
     FOREIGN KEY(task_id) REFERENCES tasks(task_id) ON DELETE CASCADE
 );
 
+-- The page asks for the last attempt of every task: without this each task reads the whole table.
+CREATE INDEX IF NOT EXISTS idx_attempts_task ON attempts (task_id, attempt_no);
 CREATE INDEX IF NOT EXISTS attempts_by_task_cancellation ON attempts (task_id, attempt_no)
 WHERE status = 'CANCELLED' AND report_json IS NULL;
 
@@ -262,6 +373,7 @@ CREATE TABLE IF NOT EXISTS leases (
     branch_deleted_at TEXT,
     FOREIGN KEY(task_id) REFERENCES tasks(task_id) ON DELETE CASCADE
 );
+CREATE INDEX IF NOT EXISTS idx_leases_task ON leases (task_id);
 
 CREATE TABLE IF NOT EXISTS worker_nodes (
     node_id TEXT PRIMARY KEY,
@@ -334,7 +446,19 @@ CREATE TABLE IF NOT EXISTS pairing_tokens (
     created_at TEXT NOT NULL,
     expires_at REAL NOT NULL,
     used_at TEXT,
-    used_by_node_id TEXT
+    used_by_node_id TEXT,
+    fixed_node INTEGER NOT NULL DEFAULT 0  -- the node is `suggested_node_id`, whatever the computer that pairs says
+);
+
+-- Computers that joined over Tailscale (`scheduling/tailnet.py`): the same BrainSwat on the same device keeps its node ID,
+-- another one never takes it over. `joined_at` is empty until it has paired.
+CREATE TABLE IF NOT EXISTS tailnet_nodes (
+    node_id TEXT PRIMARY KEY,
+    instance_id TEXT NOT NULL,
+    stable_id TEXT NOT NULL,
+    name TEXT NOT NULL,
+    joined_at TEXT,
+    UNIQUE (instance_id, stable_id)
 );
 
 CREATE TABLE IF NOT EXISTS node_credentials (
@@ -419,7 +543,8 @@ CREATE INDEX IF NOT EXISTS idx_run_checks_diag ON run_checks(diag_id);
 -- branch. status: MERGED (merged; `verified` says whether post-merge verification ran), VERIFYING (the merge result
 -- is being verified on a Worker, `diag_id`, bounded by `deadline_ts`), FAILED / ERROR (verification failed or could
 -- not run: the integration branch did not move), CONFLICT (nothing moved; `task_id` once a conflict-resolution task
--- was dispatched for it), RESOLVED (the integration branch has contained the commit since). `pin_branch` keeps the
+-- was dispatched for it), RESOLVED (the integration branch has contained the commit since),
+-- SUPERSEDED (several sources: a later sync, or an undo at the source, left nothing of the conflict). `pin_branch` keeps the
 -- commit reachable for that task; `folder_json` names the plain folder a snapshot came from.
 CREATE TABLE IF NOT EXISTS baseline_syncs (
     sync_id TEXT PRIMARY KEY,
@@ -456,6 +581,14 @@ CREATE TABLE IF NOT EXISTS node_diagnostics (
     created_at TEXT NOT NULL,
     finished_at TEXT
 );
+-- Every managed Brain turn leaves a row here for good; each Worker's poll wants the open ones, the node list the newest.
+CREATE INDEX IF NOT EXISTS idx_node_diagnostics_open ON node_diagnostics (node_id, created_at)
+    WHERE status IN ('PENDING', 'RUNNING');
+CREATE INDEX IF NOT EXISTS idx_node_diagnostics_node ON node_diagnostics (node_id, created_at);
+CREATE INDEX IF NOT EXISTS idx_node_diagnostics_kind ON node_diagnostics (kind, node_id, created_at);
+
+-- Each Worker asks for work every 2 seconds, and only the open leases matter to it.
+CREATE INDEX IF NOT EXISTS leases_active ON leases (status) WHERE status = 'ACTIVE';
 
 -- F49: timer rules. The operator's goal, opened as a new conversation and run at each slot of the schedule
 -- (`scheduling/timer_rules.py`). `last_slot` is the newest scheduled slot handled; `floor_at` is when the rule was
@@ -533,7 +666,8 @@ CREATE TABLE IF NOT EXISTS env_locks (
     node_id TEXT NOT NULL,
     requested_at REAL NOT NULL,
     acquired_at REAL,
-    expires_at REAL NOT NULL
+    expires_at REAL NOT NULL,
+    relay_diag TEXT
 );
 
 CREATE INDEX IF NOT EXISTS idx_env_locks_env ON env_locks (env_id, seq);
@@ -734,6 +868,11 @@ class BrokerStorage:
                         )
                         """
                     )
+                # The few messages the operator has not read, among all there ever were.
+                conn.execute(
+                    "CREATE INDEX IF NOT EXISTS idx_brain_messages_unread ON brain_messages (run_id) "
+                    "WHERE direction = 'from_brain' AND read_at IS NULL"
+                )
                 # F38: the latest executor progress summary from Worker heartbeats.
                 lease_columns = {row["name"] for row in conn.execute("PRAGMA table_info(leases)")}
                 if "progress_json" not in lease_columns:
@@ -743,11 +882,15 @@ class BrokerStorage:
                 # B107 ③: when the attempt's task branch was cleaned up.
                 if "branch_deleted_at" not in lease_columns:
                     conn.execute("ALTER TABLE leases ADD COLUMN branch_deleted_at TEXT")
+                if "fixed_node" not in {row["name"] for row in conn.execute("PRAGMA table_info(pairing_tokens)")}:
+                    conn.execute("ALTER TABLE pairing_tokens ADD COLUMN fixed_node INTEGER NOT NULL DEFAULT 0")
                 executor_columns = {row["name"] for row in conn.execute("PRAGMA table_info(node_executor_configs)")}
                 if "account_label" not in executor_columns:
                     conn.execute("ALTER TABLE node_executor_configs ADD COLUMN account_label TEXT")
                 # F72: whether a Brain may lower a task's effort, and what an attempt was given.
                 brain_columns = {row["name"] for row in conn.execute("PRAGMA table_info(brains)")}
+                if "self_approve_after_review" not in brain_columns:
+                    conn.execute("ALTER TABLE brains ADD COLUMN self_approve_after_review INTEGER NOT NULL DEFAULT 0")
                 if "allow_effort_choice" not in brain_columns:
                     conn.execute("ALTER TABLE brains ADD COLUMN allow_effort_choice INTEGER NOT NULL DEFAULT 0")
                     # An unreleased build stored `difficulty` in specs; a retry would now refuse such a spec.
@@ -765,13 +908,31 @@ class BrokerStorage:
                 # How large the Brain's own session was at its last turn (a conversation's is on its row).
                 if "context_tokens" not in brain_columns:
                     conn.execute("ALTER TABLE brains ADD COLUMN context_tokens INTEGER")
+                # The relayed command that runs under this hold (`scheduling/env_calls.py`).
+                if "relay_diag" not in {row["name"] for row in conn.execute("PRAGMA table_info(env_locks)")}:
+                    conn.execute("ALTER TABLE env_locks ADD COLUMN relay_diag TEXT")
                 attempt_columns = {row["name"] for row in conn.execute("PRAGMA table_info(attempts)")}
                 if "model_choice_json" not in attempt_columns:
                     conn.execute("ALTER TABLE attempts ADD COLUMN model_choice_json TEXT")
+                if "permission_json" not in attempt_columns:
+                    conn.execute("ALTER TABLE attempts ADD COLUMN permission_json TEXT")
+                if "permission_granted" not in {row["name"] for row in conn.execute("PRAGMA table_info(tasks)")}:
+                    conn.execute("ALTER TABLE tasks ADD COLUMN permission_granted TEXT")
                 conn.execute(
                     "INSERT OR IGNORE INTO node_admin (node_id, executors_managed) "
                     "SELECT DISTINCT node_id, 1 FROM node_executor_configs"
                 )
+                # Once: the projects there are keep the ceiling each agent had in all of them. Here and not in the
+                # server's start, which goes on after an error: an agent held at `read` would then change code.
+                if not conn.execute("SELECT 1 FROM broker_meta WHERE key = 'project_ceiling_backfill'").fetchone():
+                    conn.execute(
+                        "INSERT OR IGNORE INTO agent_project_permissions (agent_id, project_id, ceiling, updated_at)"
+                        " SELECT a.agent_id, p.project_id, a.ceiling, a.updated_at FROM agent_permissions a, projects p"
+                        " WHERE a.ceiling != ?", (DEFAULT_CEILING,),
+                    )
+                    conn.execute(
+                        "INSERT INTO broker_meta (key, value) VALUES ('project_ceiling_backfill', ?)", (utc_now_iso(),),
+                    )
 
     def close(self) -> None:
         with self._lock:

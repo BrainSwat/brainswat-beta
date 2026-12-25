@@ -10,6 +10,8 @@ import re
 import shlex
 import shutil
 import stat
+import subprocess
+import sys
 import tempfile
 import time
 import uuid
@@ -19,6 +21,7 @@ from datetime import datetime, timezone
 from pathlib import Path, PureWindowsPath
 from typing import Any, AsyncIterator, Iterator
 
+from ma_core.permission_levels import EDIT, EDIT_NET, FULL, LEVELS, READ
 from ma_worker.adapters.account import ExecutorAccount, QuotaWindow, account_result, normalize_utc, read_account_cli
 from ma_worker.adapters.base import (
     add_usage,
@@ -36,25 +39,79 @@ from ma_worker.adapters.base import (
     note_quota_exhaustion,
     capture_message_summary,
     finalize_file_summary,
+    git_common_dir,
     is_read_only,
     output_summary_from_message,
+    package_cache_env,
+    permission_request,
     read_summary_file,
     summary_mtime,
     with_summary_instructions,
+    writable_dirs,
 )
+from ma_worker.balance import LastBalance, claude_code_key, read_key_balance
+from ma_worker.claude_provider import run_env
 from ma_worker.discovery import discover_cli_models, discover_cli_version
 from ma_worker.harness import _SHELL_ASSIGNMENT, verification_command_segments
+from ma_worker.sandbox_placeholders import remove_placeholders
 from ma_worker.win_job import ManagedProcess, spawn_managed_process
 
 logger = logging.getLogger(__name__)
 
 VALID_CLAUDE_EFFORTS = {"low", "medium", "high", "xhigh", "max"}
 
+# No bare "Edit" or "Write": such a rule allows writing anywhere on the machine. `acceptEdits` already covers the
+# worktree and the report directory (`--add-dir`).
 DEFAULT_ALLOWED_TOOLS = (
-    "Read", "Edit", "Write", "Glob", "Grep",
+    "Read", "Glob", "Grep",
     "Bash(git status:*)", "Bash(git diff:*)", "Bash(git log:*)",
     "Bash(python -m pytest:*)", "Bash(python3 -m pytest:*)", "Bash(pytest:*)",
 )
+WEB_TOOLS = ("WebFetch", "WebSearch")
+# Beside the default list at `edit_net` where commands run without a sandbox and only the listed ones run at all.
+PACKAGE_MANAGER_TOOLS = tuple(f"Bash({name}:*)" for name in (
+    "npm", "npx", "pnpm", "yarn", "uv", "uvx", "pip", "pip3", "python -m pip", "python3 -m pip", "poetry", "cargo",
+    "go", "dotnet", "mvn", "gradle", "bundle", "composer",
+))
+# The first version whose sandbox and settings hold everything `_run_settings` relies on (its changelog: writes outside
+# the working directories 2.1.314, a linked worktree's git data and settings 2.1.325).
+MIN_SANDBOX_VERSION = (2, 1, 325)
+SANDBOX_RECHECK_SEC = 600.0
+SANDBOX_NOTE = (
+    "\n\n---\n## Command sandbox\n"
+    "Terminal commands run in a sandbox: they can write only in the working directory and the temporary directory "
+    "(`$TMPDIR`). This repository's git data is read-only, so `git add` and `git commit` fail; the Worker commits your "
+    "changes. Empty files such as `.bashrc` or `.vscode` that `git status` lists belong to the sandbox: ignore them.\n"
+)
+_sandbox_checks: dict[tuple[str, str], tuple[float, bool]] = {}
+
+
+def os_sandbox_missing(cli_version: str) -> str:
+    """Why Claude Code cannot confine commands on this machine; empty when it can. It uses bubblewrap and socat on
+    Linux, and one that is installed may still not work, so it is tried (at most once in a while)."""
+    version = tuple(int(part) for part in re.findall(r"\d+", cli_version)[:3])
+    if os.name == "nt":
+        return "Claude Code has none on Windows"
+    if version < MIN_SANDBOX_VERSION:
+        return f"it needs Claude Code {'.'.join(map(str, MIN_SANDBOX_VERSION))} or later"
+    if sys.platform == "darwin":
+        return "" if shutil.which("sandbox-exec") else "sandbox-exec is missing"
+    bwrap, socat = shutil.which("bwrap"), shutil.which("socat")
+    if not bwrap or not socat:
+        return "bubblewrap and socat must both be installed"
+    checked = _sandbox_checks.get((bwrap, socat))
+    if checked is None or time.monotonic() - checked[0] > SANDBOX_RECHECK_SEC:
+        try:
+            works = subprocess.run(
+                [bwrap, "--unshare-user", "--unshare-net", "--dev-bind", "/", "/", "true"],
+                stdin=subprocess.DEVNULL, capture_output=True, timeout=5,
+            ).returncode == 0
+        except subprocess.TimeoutExpired:  # a busy machine: what was found before still counts
+            works = checked is not None and checked[1]
+        except OSError:
+            works = False
+        checked = _sandbox_checks[bwrap, socat] = time.monotonic(), works
+    return "" if checked[1] else "bubblewrap does not work here (unprivileged user namespaces may be switched off)"
 
 
 def _bash_rule_words(segment: str) -> list[tuple[str, str]]:
@@ -235,8 +292,12 @@ class ClaudeCodeCliAdapter(ExecutorAdapter):
         ):
             raise ValueError("allowed_tools must be a list of nonempty Claude Code tool rules")
         self.allowed_tools = DEFAULT_ALLOWED_TOOLS if allowed_tools is None else tuple(allowed_tools)
+        self._own_tools = allowed_tools is not None
+        # Why commands are not confined here, as the last probe reported it; "" when they are, None before the first.
+        self._sandbox_missing: str | None = None
         self._quota_cache_path: Path | None = None
         self._stream_quota: tuple[list[QuotaWindow], datetime] | None = None
+        self._last_balance = LastBalance()
         # F32: each session's last reported total_cost_usd, the baseline for its next resume.
         self._session_costs: dict[str, float] = {}
         if local_root is not None and re.fullmatch(r"[a-z0-9][a-z0-9_-]{1,31}", agent_id):
@@ -334,8 +395,28 @@ class ClaudeCodeCliAdapter(ExecutorAdapter):
                 with suppress(OSError):
                     temporary_path.unlink(missing_ok=True)
 
+    async def _check_sandbox(self, exe: str | None) -> str:
+        """Find out whether there is a sandbox for commands; returns the CLI's version."""
+        version = await asyncio.to_thread(discover_cli_version, exe) if exe else ""
+        if version or self._sandbox_missing is None:  # a version that could not be read this time says nothing
+            self._sandbox_missing = await asyncio.to_thread(os_sandbox_missing, version)
+        return version
+
+    def _permission_gaps(self) -> dict[str, list[str]]:
+        gaps: dict[str, list[str]] = {level: [] for level in LEVELS}
+        if self._sandbox_missing:
+            gaps |= {EDIT: ["write", "network"], EDIT_NET: ["write"]}
+        if os.name != "nt" and os.geteuid() == 0:
+            del gaps[FULL]  # the CLI refuses to skip its permission checks as root
+        return gaps
+
     async def probe(self) -> WorkerCapabilityProfile:
         exe = shutil.which(self.claude_bin)
+        models = await asyncio.to_thread(discover_cli_models, "claude", exe) if exe else []
+        version = await self._check_sandbox(exe)
+        detail = f"Resolved binary: {exe}" if exe else f"Binary '{self.claude_bin}' not found in PATH"
+        if exe and self._sandbox_missing:
+            detail += f". Commands run without a sandbox on this machine: {self._sandbox_missing}"
         return WorkerCapabilityProfile(
             agent_id=self.agent_id,
             executor_type=self.executor_type,
@@ -346,10 +427,11 @@ class ClaudeCodeCliAdapter(ExecutorAdapter):
             current_load=self.current_load,
             model_hint=self.model_hint,
             reasoning_effort=self.reasoning_effort,
-            available_models=await asyncio.to_thread(discover_cli_models, "claude", exe) if exe else [],
+            available_models=models,
             models_exhaustive=False,
-            cli_version=await asyncio.to_thread(discover_cli_version, exe) if exe else "",
-            health_detail=f"Resolved binary: {exe}" if exe else f"Binary '{self.claude_bin}' not found in PATH",
+            cli_version=version,
+            health_detail=detail,
+            permission_gaps=self._permission_gaps(),
         )
 
     async def probe_account(self) -> ExecutorAccount:
@@ -368,6 +450,11 @@ class ClaudeCodeCliAdapter(ExecutorAdapter):
                     mode = "subscription"
                 elif method in ("api_key", "api_key_helper", "oauth_token", "third_party", "console"):
                     mode = "api"
+        key = await asyncio.to_thread(claude_code_key)
+        # `hash`: only to notice another key, whose balance is another one.
+        left = await self._last_balance.read(hash(key) if key else None, lambda: asyncio.to_thread(read_key_balance, key))
+        if key:  # paid by use; the quota kept from an earlier subscription says nothing about it
+            return account_result(source, mode, error=error, balance=left)
         if self._stream_quota:
             windows, observed_at = self._stream_quota
             return account_result(
@@ -375,6 +462,42 @@ class ClaudeCodeCliAdapter(ExecutorAdapter):
                 observed_at=observed_at.isoformat().replace("+00:00", "Z"), error=error,
             )
         return account_result(source, mode, error=error)
+
+    def _launch_env(self, invocation: ExecutionInvocation | None = None) -> dict[str, str]:
+        # The user settings stay out of a run (`--setting-sources`), but not the sign-in another provider's set-up
+        # keeps there. They win over the environment, as they do in the CLI itself.
+        caches = package_cache_env(invocation) if invocation is not None and self._confined(invocation) else {}
+        return {**super()._launch_env(invocation), **caches, **run_env()}
+
+    def _confined(self, invocation: ExecutionInvocation) -> bool:
+        """Whether this run's commands go through the OS sandbox. Until a probe has said that there is none they do:
+        the CLI then refuses to start rather than run them unconfined."""
+        return invocation.permission_level in (EDIT, EDIT_NET) and not self._sandbox_missing
+
+    def _run_settings(self, invocation: ExecutionInvocation) -> dict[str, Any]:
+        """The `--settings` that hold a run's level; they win over the repository's own `.claude/settings.json`."""
+        settings: dict[str, Any] = {}
+        if invocation.permission_level in (EDIT, EDIT_NET):
+            settings["permissions"] = {"blockWritesOutsideWorkingDirectories": True}
+        if invocation.permission_level == EDIT:
+            # These run in the CLI itself, not in the sandbox, and the repository's settings could allow them.
+            settings["permissions"]["deny"] = list(WEB_TOOLS)
+        if invocation.permission_level == READ or self._confined(invocation):
+            # The CLI starts these programs of the repository itself, outside the sandbox and the tool rules.
+            settings |= {"disableAllHooks": True, "apiKeyHelper": ""}
+        if self._confined(invocation):
+            network = invocation.permission_level == EDIT_NET
+            git_data = git_common_dir(invocation.worktree_path)
+            settings["sandbox"] = {
+                "enabled": True, "failIfUnavailable": True, "allowUnsandboxedCommands": False,
+                "autoAllowBashIfSandboxed": True,
+                "network": {"allowedDomains": ["*"]} if network else {"allowedDomains": [], "strictAllowlist": True},
+                # Without this a command could move the branches of the repository every task shares.
+                "filesystem": {
+                    "allowWrite": writable_dirs(invocation), "denyWrite": [str(git_data)] if git_data else [],
+                },
+            }
+        return settings
 
     def build_command(self, invocation: ExecutionInvocation) -> list[str]:
         exe = shutil.which(self.claude_bin) or self.claude_bin
@@ -388,13 +511,16 @@ class ClaudeCodeCliAdapter(ExecutorAdapter):
             cmd.extend(["--effort", effort])
         if invocation.resume_session_id:
             cmd.extend(["--resume", invocation.resume_session_id])
+        if settings := self._run_settings(invocation):
+            cmd.extend(["--settings", json.dumps(settings, separators=(",", ":"))])
         if invocation.sandbox_mode == "read-only":
             cmd.extend([
                 "--permission-mode", "dontAsk", "--tools", "Read,Glob,Grep",
                 "--disallowedTools", "Edit", "Write", "NotebookEdit", "Bash", "mcp__*",
             ])
         else:
-            cmd.extend(["--permission-mode", "acceptEdits"])
+            full = invocation.permission_level == FULL
+            cmd.extend(["--permission-mode", "bypassPermissions" if full else "acceptEdits"])
             if invocation.output_summary_path:
                 cmd.extend(["--add-dir", str(invocation.output_summary_path.parent)])
             verification_tools = dict.fromkeys(
@@ -409,8 +535,12 @@ class ClaudeCodeCliAdapter(ExecutorAdapter):
                 # this Worker-owned file outside the worktree; nothing is registered with `claude mcp add`.
                 cmd.extend(["--mcp-config", str(self.write_mcp_config(invocation))])
                 env_mcp_tools.append(f"mcp__{invocation.env_mcp.name}")
-            if self.allowed_tools or verification_tools or env_mcp_tools:
-                cmd.extend(["--allowedTools", *self.allowed_tools, *verification_tools, *env_mcp_tools])
+            level_tools: tuple[str, ...] = ()
+            if invocation.permission_level == EDIT_NET and not self._own_tools:
+                level_tools = WEB_TOOLS if self._confined(invocation) else (*WEB_TOOLS, *PACKAGE_MANAGER_TOOLS)
+            tools = [*self.allowed_tools, *level_tools, *verification_tools, *env_mcp_tools]
+            if tools:
+                cmd.extend(["--allowedTools", *tools])
         return cmd
 
     @staticmethod
@@ -428,6 +558,14 @@ class ClaudeCodeCliAdapter(ExecutorAdapter):
 
     async def _launch(self, invocation: ExecutionInvocation, prompt: str) -> ExecutionHandle:
         previous_summary = summary_mtime(invocation.output_summary_path)
+        if invocation.permission_level in (EDIT, EDIT_NET):
+            if self._sandbox_missing is None:
+                await self._check_sandbox(shutil.which(self.claude_bin))
+            if self._confined(invocation):
+                # What a killed run left behind, if this Worker died with it.
+                await asyncio.to_thread(remove_placeholders, invocation.worktree_path)
+                if not invocation.resume_session_id:
+                    prompt += SANDBOX_NOTE
         with executor_launch("Claude Code"):
             managed = await spawn_managed_process(
                 self.build_command(invocation), cwd=invocation.worktree_path,
@@ -559,6 +697,8 @@ class ClaudeCodeCliAdapter(ExecutorAdapter):
         finally:
             await managed.reap()
             self.current_load -= 1
+            if self._confined(handle.invocation):
+                await asyncio.to_thread(remove_placeholders, handle.invocation.worktree_path)
 
     def _round_usage(self, state: dict[str, Any], result: dict[str, Any]) -> dict[str, Any]:
         """F32: tokens are this process's own, but `--resume` restores the session's earlier cost into
@@ -638,6 +778,7 @@ class ClaudeCodeCliAdapter(ExecutorAdapter):
                     review_findings=structured.get("review_findings", []),
                     blockers=structured.get("blockers", []),
                     notes_for_orchestrator=structured.get("notes_for_orchestrator", ""),
+                    needs_permission=permission_request(structured),
                     **metadata,
                 )
                 return finalize_file_summary(output, final_message)

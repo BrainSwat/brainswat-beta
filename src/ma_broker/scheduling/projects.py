@@ -29,13 +29,36 @@ SOURCE_KINDS = ("upstream", "local_dir", "node_dir", "push")
 # Where the Broker keeps the snapshot repositories of plain directories on its own machine (as a Worker does in its
 # own data directory), and the import.json whose "max_files" / "max_bytes" bound them; its "roots" do not apply here.
 LOCAL_IMPORTS_DIR = "local_imports"
+LOCAL_FETCH_TIMEOUT_SEC = 600  # a repository on a slow or disconnected drive must not hold an import forever
 
 
 def _git_at(path: str, *args: str) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
         ["git", "--no-replace-objects", "-C", path, *args], capture_output=True, text=True, encoding="utf-8",
-        errors="replace", check=False, env=dir_import._git_env(),
+        errors="replace", check=False, env=dir_import._git_env(), stdin=subprocess.DEVNULL, timeout=60,
     )
+
+
+def checked_out_branch(path: str) -> str | None:
+    """The branch a repository has checked out, for an import that names none; None when `path` is a plain folder.
+    Raises ValueError, in words for the operator, when there is nothing to import yet."""
+    if not is_repository_at(path):
+        return None
+    branch = _git_at(path, "symbolic-ref", "--quiet", "--short", "HEAD").stdout.strip()
+    if _git_at(path, "rev-parse", "--verify", "--quiet", "HEAD^{commit}").returncode:
+        raise ValueError(tr("import.no_commits"))
+    if not branch:
+        raise ValueError(tr("import.detached"))
+    return branch
+
+
+def uncommitted_at(path: str) -> int:
+    """How many changed or new files of a repository no commit holds: a project never sees those. 0 when git cannot tell."""
+    try:  # reading the status must not refresh (write) the repository's index
+        status = _git_at(path, "--no-optional-locks", "status", "--porcelain", "-z", "--no-renames", "--untracked-files=normal")
+    except (OSError, subprocess.TimeoutExpired):
+        return 0
+    return sum(1 for item in status.stdout.split("\0") if item) if status.returncode == 0 else 0
 
 
 def is_repository_at(path: str) -> bool:
@@ -107,6 +130,8 @@ class ProjectsMixin:
                 check=False,
             )
             integration_commit = head_res.stdout.strip() if head_res.returncode == 0 else None
+            if self.source_items(project_id):
+                self._refuse_one_source_settings(project_cfg)
             existing = conn.execute(
                 "SELECT created_at FROM projects WHERE project_id = ?", (project_id,)
             ).fetchone()
@@ -132,6 +157,8 @@ class ProjectsMixin:
         project = self.get_project(project_id)
         if not project:
             raise LookupError("Project not found")
+        if self.source_items(project_id):
+            raise StateConflictError(tr("sources.pr_per_source"))
         settings = project["config"].get("github_pr", {})
         target = self.pull_request_target(project)
         if not target["available"]:
@@ -147,6 +174,8 @@ class ProjectsMixin:
             "credential": credential}
 
     def set_github_pr(self, project_id: str, settings: dict[str, Any]) -> dict[str, Any]:
+        if self.source_items(project_id):
+            raise StateConflictError(tr("sources.pr_per_source"))
         self._set_project_config_field(project_id, "github_pr", settings or None, clear=not settings)
         return self.get_github_pr(project_id)
 
@@ -206,6 +235,13 @@ class ProjectsMixin:
             raise ValueError("scope_overlap_policy must be 'queue' or 'reject'")
         return self._set_project_config_field(project_id, "scope_overlap_policy", policy, clear=policy == "queue")
 
+    def set_quota_policy(self, project_id: str, policy: Any) -> dict[str, Any]:
+        """A task waits for its agent's quota: 'ask' shows it to the operator (default), 'move' gives it to a free
+        agent (`move_quota_waits`), 'wait' does neither. In every case it goes on by itself after the reset."""
+        if policy not in ("ask", "move", "wait"):
+            raise ValueError("quota_policy must be 'ask', 'move' or 'wait'")
+        return self._set_project_config_field(project_id, "quota_policy", policy, clear=policy == "ask")
+
     def set_cross_review(self, project_id: str, paths: list[str]) -> dict[str, Any]:
         """F31: path rules that require a passing REVIEW by another executor before merge; [] turns it off."""
         cleaned = [str(p).strip() for p in paths if str(p).strip()]
@@ -231,6 +267,33 @@ class ProjectsMixin:
             "project_id": project_id,
             "default_task_timeout_sec": result["guardrails"]["default_task_timeout_sec"],
         }
+
+    def copy_working_settings(self, from_project_id: str, project_id: str) -> None:
+        """Take over how another project's team works: its quota policy, time limits and overlap policy. A setting the
+        other project leaves at its default is left at the default here too. Settings about its code are not copied."""
+        with self.storage.transaction() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            source, target = (
+                self.storage.loads(row["config_json"], {}) if row else None for row in (
+                    conn.execute("SELECT config_json FROM projects WHERE project_id = ?", (pid,)).fetchone()
+                    for pid in (from_project_id, project_id)
+                )
+            )
+            if source is None or target is None:
+                raise LookupError("Project not found")
+            for key in ("quota_policy", "scope_overlap_policy"):
+                target.pop(key, None)
+                if key in source:
+                    target[key] = source[key]
+            limits = source.get("guardrails") or {}
+            for key in ("max_run_duration_sec", "default_task_timeout_sec"):
+                if key in limits:
+                    target["guardrails"][key] = limits[key]
+            validate_payload("project.schema.json", target)
+            conn.execute(
+                "UPDATE projects SET config_json = ?, updated_at = ? WHERE project_id = ?",
+                (self.storage.dumps(target), utc_now_iso(), project_id),
+            )
 
     def set_protected_paths(self, project_id: str, paths: list[str]) -> dict[str, Any]:
         """F57: path rules Brain-dispatched writable tasks may not touch; [] protects no files."""
@@ -427,6 +490,9 @@ class ProjectsMixin:
             behind = int(counted.stdout.strip() or 0) if counted.returncode == 0 else 0
             counted = git("rev-list", "--count", f"{commit}..{integration}")  # B136: what landing would bring there
             ahead = int(counted.stdout.strip() or 0) if counted.returncode == 0 else 0
+            trees = git("rev-parse", f"{commit}^{{tree}}", f"{integration}^{{tree}}").stdout.split()
+            if len(trees) == 2 and trees[0] == trees[1]:
+                ahead = 0  # the same files: a result that was squashed into the branch has arrived
             # The same test `fast_forward_integration` applies, so a sync offered here is a sync that succeeds.
             ancestor = git("merge-base", "--is-ancestor", integration, commit).returncode == 0
         finally:
@@ -465,6 +531,8 @@ class ProjectsMixin:
         files are those of that commit; otherwise the snapshot's commit, now in the project's repository under its
         sync pin (`pin` False: only `changed`). Blocks on git: call it off the event loop."""
         source = self.project_source(project_id)
+        if source and source["kind"] == "several":
+            raise StateConflictError(tr("sources.one_only"))
         if not source or source["kind"] != "local_dir" or source["is_git"]:
             raise ValueError(f"Project '{project_id}' was not imported from plain files on the Broker's machine")
         path = source["path"]
@@ -525,7 +593,9 @@ class ProjectsMixin:
     def _local_imports_root(self) -> Path:
         return self.config.data_dir / LOCAL_IMPORTS_DIR
 
-    def stage_local_import(self, project_id: str, *, branch: str, source_path: str) -> dict[str, Any]:
+    def stage_local_import(
+        self, project_id: str, *, branch: str, source_path: str, include_nested: bool = False,
+    ) -> dict[str, Any]:
         """Put the code of a directory on the Broker's machine on the project's `import/<branch>` staging ref.
 
         A git repository: its `branch` is fetched, as before. Any other directory is snapshotted the way a Worker
@@ -539,6 +609,8 @@ class ProjectsMixin:
         if not source.is_absolute() or not source.is_dir():
             raise ValueError(f"'{source_path}' is not an existing absolute directory on the Broker host")
         path = str(source.resolve())
+        if dir_import.too_wide(path):
+            raise ValueError(tr("import.too_wide"))
         bare_repo = self.config.bare_repos_dir / f"{project_id}.git"
         import_ref = f"refs/heads/import/{branch}"
 
@@ -546,10 +618,14 @@ class ProjectsMixin:
             return subprocess.run(
                 ["git", "--no-replace-objects", "--git-dir", str(bare_repo), "fetch", "--no-tags", remote, refspec],
                 capture_output=True, text=True, encoding="utf-8", errors="replace", check=False,
+                stdin=subprocess.DEVNULL, env={**os.environ, "GIT_TERMINAL_PROMPT": "0"}, timeout=LOCAL_FETCH_TIMEOUT_SEC,
             )
 
         if is_repository_at(path):
-            fetched = fetch(path, f"+refs/heads/{branch}:{import_ref}")
+            try:
+                fetched = fetch(path, f"+refs/heads/{branch}:{import_ref}")
+            except subprocess.TimeoutExpired:
+                raise ValueError(tr("import.timeout", minutes=LOCAL_FETCH_TIMEOUT_SEC // 60)) from None
             if fetched.returncode:
                 raise ValueError(
                     f"Could not fetch branch '{branch}' from '{source_path}': {fetched.stderr.strip()[-300:]}"
@@ -562,7 +638,7 @@ class ProjectsMixin:
                 path, None, str(self.config.data_dir), settings_file=settings.settings_file,
             )
             snapshot = dir_import.snapshot_directory(
-                path, settings, root, inside_repo=dir_import.repository_top(path),
+                path, settings, root, inside_repo=dir_import.repository_top(path), include_nested=include_nested,
             )
         except dir_import.ImportRefused as exc:
             raise ValueError(exc.reason) from None
@@ -571,7 +647,7 @@ class ProjectsMixin:
             raise ValueError(f"Could not take the snapshot of '{path}': {fetched.stderr.strip()[-300:]}")
         counts = {key: snapshot[key] for key in (
             "file_count", "total_bytes", "largest", "gitignore", "nested_repos", "nested_repo_count",
-            "outside_links", "outside_link_count",
+            "outside_links", "outside_link_count", "key_files", "key_file_count",
         )}
         return {"path": path, "is_git": False, "commit": snapshot["commit"], "snapshot": {
             **counts, "limits": {"max_files": settings.max_files, "max_bytes": settings.max_bytes},
@@ -581,7 +657,12 @@ class ProjectsMixin:
         """Where the project's code came from, as the Broker recorded it when it imported the code (None: not
         recorded, e.g. a project with no code yet). `{"kind": "upstream", "url", "branch"}`, `{"kind":
         "local_dir", "path", "is_git", "commit"}`, `{"kind": "node_dir", "node_id", "path", "is_git", "commit"}` or
-        `{"kind": "push"}`. Delivery, landing, sync and export decide from this alone, never from a Studio card."""
+        `{"kind": "push"}`. A project whose code came from several places has `{"kind": "several", "sources": [...]}`
+        (`source_items`) and none of the other keys: what works on one place refuses it. Delivery, landing, sync and
+        export decide from this alone, never from a Studio card."""
+        if items := self.source_items(project_id):
+            keys = ("source_id", "folder", "kind", "path", "url", "branch")
+            return {"kind": "several", "sources": [{key: item[key] for key in keys} for item in items]}
         row = self.storage.query_one("SELECT * FROM project_sources WHERE project_id = ?", (project_id,))
         if not row:
             return None
@@ -654,24 +735,32 @@ class ProjectsMixin:
         not the project's is in the way of its files. Blocks on git: call it off the event loop, then
         `record_local_write_back` on it."""
         source = self.project_source(project_id)
+        if source and source["kind"] == "several":
+            raise StateConflictError(tr("sources.one_only"))
         if not source or source["kind"] != "local_dir" or source["is_git"]:
             raise ValueError(f"Project '{project_id}' was not imported from plain files on the Broker's machine")
         project = self.get_project(project_id)
         commit = project["integration_commit"] if project else None
         if not commit:
             raise StateConflictError(f"Project '{project_id}' has no code to write back")
-        path = source["path"]
+        branch = project["config"]["git"].get("integration_branch", EXPORT_BRANCH).removeprefix("refs/heads/")
+        return self.write_back_folder(
+            project_id, source["path"], commit=commit, base_commit=source["commit"] or "", ref=f"refs/heads/{branch}",
+        )
+
+    def write_back_folder(self, project_id: str, path: str, *, commit: str, base_commit: str, ref: str) -> dict[str, Any]:
+        """`write_back_local_directory` for one plain folder: its files become those of `commit`, which `ref` of the
+        project's repository reaches; what `base_commit` had and `commit` has not is deleted."""
         if not os.path.isdir(path):
             raise ValueError(f"There is no directory at '{path}' any more; nothing was written")
         if is_repository_at(path):
             raise StateConflictError(
                 f"'{path}' is a git repository now; it was imported as plain files, so nothing was written"
             )
-        branch = project["config"]["git"].get("integration_branch", EXPORT_BRANCH).removeprefix("refs/heads/")
         try:
             out = dir_import.export_to_directory(
-                path, self._local_imports_root(), commit, source["commit"] or "",
-                str(self.config.bare_repos_dir / f"{project_id}.git"), f"refs/heads/{branch}", dict(os.environ),
+                path, self._local_imports_root(), commit, base_commit,
+                str(self.config.bare_repos_dir / f"{project_id}.git"), ref, dict(os.environ),
             )
         except dir_import.ImportRefused as exc:
             raise StateConflictError(exc.reason) from None
@@ -715,10 +804,33 @@ class ProjectsMixin:
             )
         self._broadcast_events([event], project_id)
 
+    def record_landing(self, project_id: str, *, branch: str, path: str, commit: str, actor_id: str) -> None:
+        """The project's result is on the main branch of its repository now (`ma_git.land_main` put it there)."""
+        with self.storage.transaction() as conn:
+            event = self._emit_event(
+                conn=conn, event_type="integration.synced", severity="INFO", project_id=project_id,
+                actor_kind="human", actor_id=actor_id, summary=f"Landed on '{branch}' of {path}",
+                payload={"direction": "land", "branch": branch, "new_commit": commit},
+            )
+        self._broadcast_events([event], project_id)
+
+    def last_delivery(self, project_id: str) -> dict[str, Any] | None:
+        """When a project with one source on this computer was last delivered, and how: `land` and `export` name the
+        branch, `write_back` puts files back."""
+        row = self.storage.query_one(
+            "SELECT occurred_at, event_json FROM events WHERE project_id = ? AND event_type = 'integration.synced'"
+            " AND json_extract(event_json, '$.payload.direction') IN ('land', 'export', 'write_back')"
+            " ORDER BY seq DESC LIMIT 1", (project_id,),
+        )
+        if not row:
+            return None
+        payload = self.storage.loads(row["event_json"], {})["payload"]
+        return {"at": row["occurred_at"], "kind": payload["direction"], "branch": payload.get("branch")}
+
     def import_project_code(
         self, project_id: str, *, branch: str = "main", source_path: str | None = None, actor_id: str = "operator",
         expected_commit: str | None = None, node_source: dict[str, Any] | None = None, from_upstream: bool = False,
-        staged: dict[str, Any] | None = None,
+        staged: dict[str, Any] | None = None, source_items: list[dict[str, Any]] | None = None,
     ) -> dict[str, Any]:
         """Give a newly created, still empty project its starting code (F1).
 
@@ -733,7 +845,14 @@ class ProjectsMixin:
         A directory import from a node (F60) passes the commit the operator confirmed, which the staging ref must
         hold, and where it came from (`node_source`: node_id, path, is_git), recorded with the import. An import
         from the project's upstream address (F67, `from_upstream`) was fetched into the staging ref by the Broker.
+
+        `source_items`: the places of a several-source project (`check_source_items`), recorded with the import. The
+        staging ref then holds the commit composed of them, which `expected_commit` must name.
         """
+        if source_items is not None and (
+            source_path or staged or node_source or from_upstream or not expected_commit
+        ):
+            raise ValueError("source_items go with the composed commit alone")
         if not IMPORT_BRANCH.match(branch) or ".." in branch or branch.endswith((".lock", "/")):
             raise ValueError(f"Invalid branch name '{branch}'")
         project = self.get_project(project_id)
@@ -786,6 +905,8 @@ class ProjectsMixin:
                     "UPDATE projects SET integration_commit = ?, updated_at = ? WHERE project_id = ?",
                     (commit, utc_now_iso(), project_id),
                 )
+                if source_items is not None:
+                    self._record_source_items_in_tx(conn, project_id, source_items)
                 source = "node" if node_source else "path" if source_path else "url" if from_upstream else "push"
                 kind = {"node": "node_dir", "path": "local_dir", "url": "upstream", "push": "push"}[source]
                 conn.execute(
@@ -808,6 +929,8 @@ class ProjectsMixin:
                     payload={
                         "branch": branch, "commit": commit, "source": source,
                         **({"node_id": node_source["node_id"], "path": node_source["path"]} if node_source else {}),
+                        **({"source": "several", "folders": [i["folder"] for i in self.source_items(project_id)]}
+                           if source_items is not None else {}),
                     },
                 ))
                 conn.commit()

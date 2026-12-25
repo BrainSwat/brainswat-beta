@@ -370,7 +370,7 @@ function renderInfraCanvas() {
                 const liveW = (appState.live.workers || []).find((w) => w.agent_id === ag.id);
                 const providerType = resolveAgentProviderType(ag, liveW);
                 const modelTag = (ag.provider?.model_hint || liveW?.model_hint || providerType || "").trim();
-                const effTag = effectiveEffort(providerType, ag.provider?.reasoning_effort ?? liveW?.reasoning_effort);
+                const effTag = effectiveEffort(providerType, ag.provider?.reasoning_effort ?? liveW?.reasoning_effort, acpEffortLevels(liveW));
                 const agIcon = typeof agentIconForAgent === "function" ? agentIconForAgent(ag, liveW) : "";
                 return `
                   <div class="infra-slot-item ${slotSel ? "slot-selected" : ""}" data-infra-slot-agent="${esc(ag.id)}" title="${esc(t("infra.agentSlotTitle"))}">

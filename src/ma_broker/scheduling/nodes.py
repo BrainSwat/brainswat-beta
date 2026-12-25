@@ -16,12 +16,13 @@ from typing import Any
 
 from ma_broker.scheduling.brain_stall import _brain_quota
 from ma_broker.scheduling.brain_turns import BRAIN_QUOTA_REFRESH_TIMEOUT_SEC
-from ma_broker.scheduling.common import StateConflictError
+from ma_broker.scheduling.common import StateConflictError, acp_program
+from ma_broker.scheduling.balance import out_of_balance, without_amounts
 from ma_broker.scheduling.dispatch import _node_allows_executor, _utc_timestamp, account_exhausted_reset_at
 from ma_broker.scheduling.node_imports import NODE_DIRECTORY_KINDS
 from ma_core.config import utc_now_iso
 from ma_core.instruction_files import valid_instruction_filename
-from ma_core.messages import received_json as _detail_message
+from ma_core.messages import received_json as _detail_message, tr
 from ma_core.release import Release
 from ma_core.schemas import validate_payload
 from ma_core.version import build_id, package_version, version_status
@@ -30,9 +31,11 @@ from ma_core.version import build_id, package_version, version_status
 # A handed-out diagnostic without a result after this long is handed out again, at most this many times in all.
 DIAGNOSTIC_REDISPATCH_SEC = 600
 DIAGNOSTIC_MAX_DISPATCHES = 3
+CANCELLED_LEASES_SHOWN_SEC = 600
 CLI_KINDS = ("install_cli", "update_cli")
-# Allow the 900s installer plus discovery and reporting. Never replay a potentially completed install.
-CLI_RESULT_TIMEOUT_SEC = 1200
+# Allow 600s for Node.js and the 900s installer, plus discovery and reporting. Never replay a potentially completed install.
+CLI_RESULT_TIMEOUT_SEC = 1800
+CLI_STEPS = ("node", "unpack", "install")  # what an installation says it is doing (`ma_worker/cli_install.py`)
 ACCOUNT_REFRESH_COOLDOWN_SEC = 30
 BRAIN_QUOTA_REFRESH_INTERVAL_SEC = 600
 # F58: Workers that handle `upgrade_worker` say so; older ones are upgraded by hand once.
@@ -48,8 +51,20 @@ UPGRADE_LOST_AFTER_SEC = 900
 # the helper (300s), and equals the unanswered-diagnostic bound (3 dispatches, 600s apart), which only a polling
 # Worker reaches.
 UPGRADE_DEADLINE_SEC = 1800
-# Claude auth status only reads login state. Custom and mock adapters have no live quota probe.
-QUOTA_REFRESH_EXECUTOR_TYPES = frozenset({"codex", "agy"})
+# Claude auth status only reads login state. Custom and mock adapters have no live quota probe. DeepSeek Harness has no
+# quota: what is read again is its account's balance.
+QUOTA_REFRESH_EXECUTOR_TYPES = frozenset({"codex", "agy", "dsh"})
+
+
+def quota_refresh_supported(executor: dict[str, Any]) -> bool:
+    """Whether its quota or balance can be read on demand. Claude Code tells its quota only during a task, but one that
+    another provider bills has a balance to read."""
+    return executor["executor_type"] in QUOTA_REFRESH_EXECUTOR_TYPES or "balance" in (executor.get("account") or {})
+
+
+# Left out of the node list, which every open page asks for every few seconds: what a Brain's turn was told and did, and
+# the instruction files older versions wrote. The diagnostic's own route has them.
+_LONG_DIAG_FIELDS = ("prompt", "markdown", "turn_steps", "turn_step_messages", "turn_reply")
 
 
 class AccountRefreshRateLimitError(Exception):
@@ -96,6 +111,15 @@ class NodesMixin:
             used.add(candidate)
             entry["agent_id"] = candidate
 
+    def with_free_names(self, node_id: str, tools: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        """A node's discovered tools, each recommended Agent ID one that no other node uses: a computer that joined before
+        this one had a team may have taken `local-codex-1`."""
+        tools = [tool for tool in tools if tool.get("recommended_agent_id")]
+        entries = [{"agent_id": tool["recommended_agent_id"]} for tool in tools]
+        with self.storage.transaction() as conn:
+            self._suffix_names_taken_elsewhere_in_tx(conn, node_id, entries)
+        return [{**tool, "recommended_agent_id": entry["agent_id"]} for tool, entry in zip(tools, entries, strict=True)]
+
     def _node_id_for_pairing_in_tx(self, conn: Connection, node_id: str, host_os: str) -> str:
         """`<id>-<os>` when the ID belongs to another machine: WSL and its Windows host share one host name (B142).
 
@@ -119,7 +143,9 @@ class NodesMixin:
         suggested_node_id: str | None = None,
         network_hint: str | None = None,
         ttl_sec: int = 600,
+        fixed_node: bool = False,
     ) -> dict[str, Any]:
+        """`fixed_node`: whoever pairs with it becomes `suggested_node_id` and nothing else."""
         ttl = max(60, min(int(ttl_sec), 3600))
         raw_token = f"map_{secrets.token_urlsafe(24)}"
         token_hash = hashlib.sha256(raw_token.encode("utf-8")).hexdigest()
@@ -128,10 +154,11 @@ class NodesMixin:
         with self.storage.transaction() as conn:
             conn.execute(
                 """
-                INSERT INTO pairing_tokens (token_hash, label, suggested_node_id, network_hint, created_at, expires_at)
-                VALUES (?, ?, ?, ?, ?, ?)
+                INSERT INTO pairing_tokens
+                    (token_hash, label, suggested_node_id, network_hint, created_at, expires_at, fixed_node)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
                 """,
-                (token_hash, label[:120], suggested_node_id, network_hint, now_iso, expires_at),
+                (token_hash, label[:120], suggested_node_id, network_hint, now_iso, expires_at, int(fixed_node)),
             )
         return {
             "pairing_token": raw_token,
@@ -172,11 +199,18 @@ class NodesMixin:
             if float(row["expires_at"]) < now_ts:
                 raise PermissionError("Pairing token has expired")
 
-            chosen_id = (node_id or row["suggested_node_id"] or f"node-{uuid.uuid4().hex[:6]}").strip().lower()
-            chosen_id = re.sub(r"[^a-z0-9_-]", "-", chosen_id).strip("-_")[:32]
-            if not chosen_id or not chosen_id[0].isalnum():
-                chosen_id = f"node-{uuid.uuid4().hex[:6]}"
-            chosen_id = self._node_id_for_pairing_in_tx(conn, chosen_id, host_os)
+            if row["fixed_node"]:
+                chosen_id = str(row["suggested_node_id"])
+                conn.execute("UPDATE tailnet_nodes SET joined_at = ? WHERE node_id = ?", (now_iso, chosen_id))
+            else:
+                chosen_id = (node_id or row["suggested_node_id"] or f"node-{uuid.uuid4().hex[:6]}").strip().lower()
+                chosen_id = re.sub(r"[^a-z0-9_-]", "-", chosen_id).strip("-_")[:32]
+                if not chosen_id or not chosen_id[0].isalnum():
+                    chosen_id = f"node-{uuid.uuid4().hex[:6]}"
+                if conn.execute("SELECT 1 FROM tailnet_nodes WHERE node_id = ?", (chosen_id,)).fetchone():
+                    chosen_id = self._free_node_id_in_tx(conn, chosen_id)  # that name is a joined computer's own
+                else:
+                    chosen_id = self._node_id_for_pairing_in_tx(conn, chosen_id, host_os)
 
             issued_token = f"maw_{secrets.token_urlsafe(24)}"
             issued_hmac = secrets.token_urlsafe(32)
@@ -235,7 +269,7 @@ class NodesMixin:
                     etype = str(tool.get("executor_type") or "custom")
                     if etype == "mock" and not include_mock:
                         continue
-                    if etype not in ("mock", "codex", "claude_code", "agy", "custom", "acp"):
+                    if etype not in ("mock", "codex", "claude_code", "agy", "dsh", "custom", "acp"):
                         continue
                     if etype == "acp" and not tool.get("command"):
                         continue
@@ -325,7 +359,7 @@ class NodesMixin:
         for executor in (registration or {}).get("executors") or []:
             agent_id = str(executor.get("agent_id") or "").strip().lower()
             executor_type = str(executor.get("executor_type") or "").strip().lower()
-            if not agent_id or agent_id == skip_agent_id or executor_type not in ("mock", "codex", "claude_code", "agy"):
+            if not agent_id or agent_id == skip_agent_id or executor_type not in ("mock", "codex", "claude_code", "agy", "dsh"):
                 continue  # A custom CLI or ACP agent needs its command, which a registration does not carry.
             config = {
                 "agent_id": agent_id,
@@ -346,8 +380,8 @@ class NodesMixin:
         if not re.match(r"^[a-z0-9][a-z0-9_-]{1,31}$", agent_id):
             raise ValueError("agent_id must match ^[a-z0-9][a-z0-9_-]{1,31}$")
         executor_type = str(executor_cfg.get("executor_type") or "").strip().lower()
-        if executor_type not in ("mock", "codex", "claude_code", "agy", "custom", "acp"):
-            raise ValueError("executor_type must be one of mock, codex, claude_code, agy, custom, acp")
+        if executor_type not in ("mock", "codex", "claude_code", "agy", "dsh", "custom", "acp"):
+            raise ValueError("executor_type must be one of mock, codex, claude_code, agy, dsh, custom, acp")
         if executor_type == "custom" and not str(executor_cfg.get("command_template") or "").strip():
             raise ValueError("custom executor requires command_template")
         command: list[str] = []
@@ -372,8 +406,11 @@ class NodesMixin:
             raise ValueError("account_label allows up to 64 letters, digits, spaces, dots, underscores or hyphens")
 
         raw_effort = str(executor_cfg.get("reasoning_effort") or "").strip().lower()
-        if raw_effort not in ("", "low", "medium", "high", "xhigh", "max", "ultra"):
-            raw_effort = ""
+        if executor_type == "acp":  # the agent names its own levels, per model
+            if not re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,31}", raw_effort):
+                raw_effort = ""
+        elif raw_effort not in ("", "low", "medium", "high", "xhigh", "max", "ultra"):
+            raw_effort = raw_effort if (executor_type, raw_effort) == ("dsh", "off") else ""
 
         normalized: dict[str, Any] = {
             "agent_id": agent_id,
@@ -393,6 +430,9 @@ class NodesMixin:
         }
         if executor_cfg.get("command_template"):
             normalized["command_template"] = str(executor_cfg["command_template"])
+            if executor_type == "custom" and not executor_cfg.get("binary"):  # what the Worker looks for to say it is there
+                program = re.match(r"""\s*(?:"([^"]+)"|'([^']+)'|(\S+))""", normalized["command_template"])
+                normalized["binary"] = next(filter(None, program.groups())) if program else executor_type
         if command:
             normalized["command"] = command
         if executor_cfg.get("capabilities"):
@@ -536,7 +576,9 @@ class NodesMixin:
             )
         ]
 
-    def retire_worker_node(self, node_id: str, *, reason: str = "", actor_id: str = "operator") -> dict[str, Any]:
+    def retire_worker_node(
+        self, node_id: str, *, reason: str = "", actor_id: str = "operator", actor_kind: str = "human",
+    ) -> dict[str, Any]:
         """Stop a node taking work (F07). In-flight leases drain; registration is refused until it is paired again.
 
         Its worker_nodes, lease and attempt rows stay for audit; views hide it once no lease is active.
@@ -571,7 +613,7 @@ class NodesMixin:
             })
             events.append(self._emit_event(
                 conn=conn, event_type="node.retired", severity="WARN", project_id="_global",
-                actor_kind="human", actor_id=actor_id,
+                actor_kind=actor_kind, actor_id=actor_id,
                 summary=(
                     f"Retired worker node '{node_id}'" + (f": {reason.strip()[:120]}" if reason.strip() else "")
                     + (f"; {active_leases} active lease(s) draining" if active_leases else "")
@@ -580,10 +622,13 @@ class NodesMixin:
                 payload={"node_id": node_id, "active_leases": active_leases, "stranded_task_ids": stranded},
             ))
         self._broadcast_events(events)
+        self.stand_down_brains_of_node(node_id)
         self._push_worker_signal(node_id, {"type": "config.sync", "node_id": node_id})
         return {"node_id": node_id, "retired": True, "active_leases": active_leases, "stranded_task_ids": stranded}
 
-    def revoke_node_credentials(self, node_id: str, *, actor_id: str = "operator") -> dict[str, Any]:
+    def revoke_node_credentials(
+        self, node_id: str, *, actor_id: str = "operator", actor_kind: str = "human",
+    ) -> dict[str, Any]:
         """Revoke a paired node's token and HMAC secret (F07). Pairing again issues new ones."""
         now_iso = utc_now_iso()
         events: list[dict[str, Any]] = []
@@ -596,11 +641,12 @@ class NodesMixin:
                 raise ValueError(f"Worker node '{node_id}' has no active paired credentials")
             events.append(self._emit_event(
                 conn=conn, event_type="node.credentials_revoked", severity="WARN", project_id="_global",
-                actor_kind="human", actor_id=actor_id,
+                actor_kind=actor_kind, actor_id=actor_id,
                 summary=f"Revoked paired credentials of worker node '{node_id}'",
                 payload={"node_id": node_id},
             ))
         self._broadcast_events(events)
+        self.stand_down_brains_of_node(node_id)
         return {"node_id": node_id, "revoked": True}
 
     def get_worker_runtime_config(
@@ -640,12 +686,13 @@ class NodesMixin:
             events.extend(turn_events)
             # A diagnostic handed out but never answered is handed out again, with a bounded dispatch count.
             # A managed start waits for its write even when the two diagnostics span separate claims.
-            # A Brain turn is never handed out twice: its lease bounds it and reclaims it (F35).
+            # A Brain turn is never handed out twice: its lease bounds it and reclaims it (F35). Nor is a command on an
+            # Env, which may have run: whoever asked, or the watchdog, ends it (`env_calls.py`).
             rows = conn.execute(
                 """
-                SELECT d.* FROM node_diagnostics d WHERE d.node_id = ?
+                SELECT d.* FROM node_diagnostics d WHERE d.node_id = ? AND d.status IN ('PENDING', 'RUNNING')
                 AND (d.status = 'PENDING' OR (
-                    d.status = 'RUNNING' AND d.kind != 'brain_turn' AND COALESCE(d.dispatched_at, 0) <
+                    d.status = 'RUNNING' AND d.kind NOT IN ('brain_turn', 'exec_env') AND COALESCE(d.dispatched_at, 0) <
                     CASE WHEN d.kind IN ('install_cli', 'update_cli') THEN ? ELSE ? END))
                 AND (d.kind != 'brain_session' OR (
                     EXISTS (SELECT 1 FROM brains b WHERE b.driver_diag_id = d.diag_id
@@ -728,11 +775,13 @@ class NodesMixin:
         pol_rows = self.storage.query_all("SELECT policy_json FROM topology_policies")
         for pr in pol_rows:
             pol = self.storage.loads(pr["policy_json"], {})
-            pol_envs = pol.get("envs") or {}
-            pol_agent_envs = pol.get("agent_envs") or {}
+            # The stored policy keeps "this computer" as the card has it, which says nothing to another node.
+            pol_envs = {eid: self._env_with_its_node(env) for eid, env in (pol.get("envs") or {}).items()}
+            pol_agent_envs = {
+                aid: [self._env_with_its_node(env) for env in envs or []] for aid, envs in (pol.get("agent_envs") or {}).items()
+            }
             for eid, edata in pol_envs.items():
-                wn = str(edata.get("worker_node_id") or "").strip()
-                if wn == node_id:
+                if edata["worker_node_id"] == node_id:
                     node_envs[eid] = edata
             for aid, elist in pol_agent_envs.items():
                 if aid in local_agent_ids and elist:
@@ -758,6 +807,11 @@ class NodesMixin:
                 "agent_envs": node_agent_envs,
             },
             "pending_diagnostics": pending_diags,
+            # So that a stopped agent ends with the next poll; its next heartbeat would tell the Worker much later.
+            "cancelled_leases": [row["lease_id"] for row in self.storage.query_all(
+                "SELECT lease_id FROM leases WHERE node_id = ? AND status = 'CANCELLED' AND last_heartbeat_at > ?",
+                (node_id, now_ts - CANCELLED_LEASES_SHOWN_SEC),
+            )],
         }
 
     def _schedule_legacy_brain_migrations(self, conn: Connection, node_id: str) -> None:
@@ -805,7 +859,7 @@ class NodesMixin:
                 entry = {"agent_id": agent_id, "node_id": node_id}
                 if worker["node_status"] != "ONLINE":
                     results.append({**entry, "status": "offline"})
-                elif executor["executor_type"] not in QUOTA_REFRESH_EXECUTOR_TYPES:
+                elif not quota_refresh_supported(executor):
                     results.append({**entry, "status": "unsupported"})
                 else:
                     try:
@@ -856,7 +910,7 @@ class NodesMixin:
             )
             if brain is None:
                 return {"note": "Brain is no longer active."}
-        agents = self._agent_availability(self._quota_targets(brain))
+        agents = {key: without_amounts(agent) for key, agent in self._agent_availability(self._quota_targets(brain)).items()}
         return {"agents": list(agents.values()), **({"note": note} if note else {})}
 
     def _agent_availability(self, targets: set[str] | None) -> dict[str, dict[str, Any]]:
@@ -894,6 +948,8 @@ class NodesMixin:
                         entry["reason"] = "agent_offline"
                     elif reset:
                         entry.update(reason="quota", resets_at=reset)
+                    elif out_of_balance(account, now_ts):
+                        entry["reason"] = "balance"
                     elif slots[aid] <= 0:
                         entry["reason"] = "agent_busy"
                     entry["claimable"] = "reason" not in entry
@@ -911,6 +967,7 @@ class NodesMixin:
             reason = found[agent_id].get("reason", "") if agent_id in found else "agent_offline"
             states[agent_id] = "paused" if reason.startswith("paused") else {
                 "": "free", "agent_busy": "busy", "agent_offline": "offline", "quota": "quota",
+                "balance": "no_balance",
             }[reason]
         return states
 
@@ -1004,10 +1061,14 @@ class NodesMixin:
         return None
 
     def worker_upgrade_unavailable_reason(
-        self, node_id: str, node: dict[str, Any], *, release: Release, embedded_node_id: str | None,
+        self, node_id: str, node: dict[str, Any], *, release: Release | None, embedded_node_id: str | None,
     ) -> str | None:
+        """`release` may be None for a computer that joined over Tailscale, which never takes one."""
         if node_id == embedded_node_id:
             return "This is the built-in Worker. Upgrade the Broker instead."
+        if self.is_tailnet_node(node_id):
+            return tr("tailnet.update_there")  # its Worker is part of the application there
+        assert release is not None
         # Checked before the online state: the Worker restarts, and goes briefly offline, while it upgrades.
         if self.storage.query_one(
             "SELECT 1 FROM node_diagnostics WHERE node_id = ? AND kind = 'upgrade_worker' AND finished_at IS NULL",
@@ -1138,6 +1199,8 @@ class NodesMixin:
         payload: dict[str, Any] | None = None,
         operator_cli_request: bool = False,
     ) -> dict[str, Any]:
+        if kind == "exec_env":  # nobody would follow it: see `env_calls.py`
+            raise ValueError("Use POST /api/live/env/exec to run a command on an Env")
         if kind not in (
             *CLI_KINDS,
             "ping",
@@ -1146,7 +1209,6 @@ class NodesMixin:
             "provision_brain",
             "probe_env",
             "probe_node_env",
-            "exec_env",
             "provision_env_mcp",
             "cleanup_worktree",
             "remove_instructions",
@@ -1156,7 +1218,7 @@ class NodesMixin:
         ):
             raise ValueError(
                 "Diagnostic kind must be 'ping', 'probe', 'smoke_test', 'provision_brain', 'probe_env', 'probe_node_env', "
-                "'exec_env', 'provision_env_mcp', 'cleanup_worktree', 'remove_instructions', 'refresh_account', "
+                "'provision_env_mcp', 'cleanup_worktree', 'remove_instructions', 'refresh_account', "
                 "'refresh_models', 'install_cli', 'update_cli', or 'upgrade_worker'"
             )
         now_iso = utc_now_iso()
@@ -1166,8 +1228,8 @@ class NodesMixin:
                 if not operator_cli_request:
                     raise ValueError("Use the operator CLI install or update route")
                 cli = (payload or {}).get("cli")
-                if cli not in ("claude_code", "codex", "agy"):
-                    raise ValueError("Unknown CLI. Expected claude_code, codex or agy")
+                if cli not in ("claude_code", "codex", "agy", "dsh", "codebuddy"):
+                    raise ValueError("Unknown CLI. Expected claude_code, codex, agy, dsh or codebuddy")
                 payload = {"cli": cli}
                 conn.execute("BEGIN IMMEDIATE")
                 row = conn.execute("SELECT registration_json FROM worker_nodes WHERE node_id = ?", (node_id,)).fetchone()
@@ -1178,8 +1240,14 @@ class NodesMixin:
                     " AND finished_at IS NULL", (node_id,),
                 ).fetchone():
                     raise StateConflictError("CLI install or update already in progress on this node")
+                through_acp = {
+                    held["agent_id"] for held in conn.execute(
+                        "SELECT agent_id, config_json FROM node_executor_configs WHERE node_id = ?", (node_id,),
+                    ) if acp_program(self.storage.loads(held["config_json"], {})) == cli
+                }
                 for executor in self.storage.loads(row["registration_json"], {}).get("executors", []):
-                    if executor["executor_type"] == cli and (executor["current_load"] or conn.execute(
+                    runs_it = executor["executor_type"] == cli or executor["agent_id"] in through_acp
+                    if runs_it and (executor["current_load"] or conn.execute(
                         "SELECT 1 FROM leases WHERE node_id = ? AND agent_id = ? AND status = 'ACTIVE'",
                         (node_id, executor["agent_id"]),
                     ).fetchone()):
@@ -1222,6 +1290,33 @@ class NodesMixin:
             "created_at": now_iso,
         }
 
+    def record_diagnostic_progress(
+        self, *, diag_id: str, progress: dict[str, Any], reporting_node_id: str | None = None,
+    ) -> dict[str, Any]:
+        """How far a running Brain turn, or the installation of a CLI, is. An installation's step is kept as the
+        diagnostic's result until the real one replaces it."""
+        row = self.storage.query_one("SELECT node_id, kind FROM node_diagnostics WHERE diag_id = ?", (diag_id,))
+        if row is None or row["kind"] not in CLI_KINDS:
+            return self.record_brain_turn_progress(
+                diag_id=diag_id, progress=progress, reporting_node_id=reporting_node_id,
+            )
+        if reporting_node_id not in (None, row["node_id"]):
+            raise PermissionError("CLI installation progress must come from its assigned Worker node")
+        said = progress.get("install") if isinstance(progress, dict) else None
+        if not isinstance(said, dict) or said.get("step") not in CLI_STEPS:
+            raise ValueError("Unknown installation step")
+        now = {"step": said["step"], **{
+            key: said[key] for key in ("percent", "mb") if type(said.get(key)) is int and 0 <= said[key] <= 1000
+        }}
+        with self.storage.transaction() as conn:
+            updated = conn.execute(
+                "UPDATE node_diagnostics SET result_json = ? WHERE diag_id = ? AND status = 'RUNNING'",
+                (self.storage.dumps(now), diag_id),
+            ).rowcount
+        if not updated:
+            raise StateConflictError(f"Diagnostic '{diag_id}' is over")
+        return {"diag_id": diag_id, **now}
+
     def record_diagnostic_result(
         self, *, diag_id: str, result: dict[str, Any], reporting_node_id: str | None = None,
     ) -> dict[str, Any]:
@@ -1243,9 +1338,16 @@ class NodesMixin:
             row = conn.execute("SELECT * FROM node_diagnostics WHERE diag_id = ?", (diag_id,)).fetchone()
             if not row:
                 raise ValueError(f"Diagnostic '{diag_id}' not found")
+            if reporting_node_id not in (None, row["node_id"]):
+                raise PermissionError("Diagnostic result must come from its assigned Worker node")
+            if row["kind"] == "exec_env":
+                if row["status"] in ("PASSED", "FAILED"):  # too late: whoever asked was told that it may have run
+                    return {
+                        "diag_id": diag_id, "status": row["status"], "finished_at": row["finished_at"],
+                        "result": self.storage.loads(row["result_json"]),
+                    }
+                result = self._take_env_answer(diag_id, status == "PASSED", result)
             if row["kind"] in NODE_DIRECTORY_KINDS:
-                if reporting_node_id is not None and reporting_node_id != row["node_id"]:
-                    raise PermissionError("Import result must come from its assigned Worker node")
                 if row["status"] in ("PASSED", "FAILED"):
                     return {
                         "diag_id": diag_id, "status": row["status"], "finished_at": row["finished_at"],
@@ -1253,13 +1355,7 @@ class NodesMixin:
                     }
                 if row["kind"] == "export_to_node" and status == "PASSED":
                     self._record_node_export_in_tx(conn, row)
-            if row["kind"] in CLI_KINDS and reporting_node_id not in (None, row["node_id"]):
-                raise PermissionError("CLI result must come from its assigned Worker node")
-            if row["kind"] == "probe_node_env" and reporting_node_id is not None and reporting_node_id != row["node_id"]:
-                raise PermissionError("Node environment probe result must come from its assigned Worker node")
             if row["kind"] == "brain_session":
-                if reporting_node_id is not None and reporting_node_id != row["node_id"]:
-                    raise PermissionError("Brain session result must come from its assigned Worker node")
                 if row["status"] in ("PASSED", "FAILED"):
                     return {
                         "diag_id": diag_id, "status": row["status"], "finished_at": row["finished_at"],
@@ -1302,8 +1398,6 @@ class NodesMixin:
                             executor_type="claude_code", workdir=brain["managed_workdir"], same_location=True,
                         )
             if row["kind"] == "brain_turn":
-                if reporting_node_id is not None and reporting_node_id != row["node_id"]:
-                    raise PermissionError("Brain turn result must come from its assigned Worker node")
                 if row["status"] in ("PASSED", "FAILED"):
                     return {
                         "diag_id": diag_id, "status": row["status"], "finished_at": row["finished_at"],
@@ -1311,8 +1405,6 @@ class NodesMixin:
                     }
                 events.extend(self._record_brain_turn_result(conn, dict(row), result, status == "PASSED"))
             if row["kind"] == "refresh_account":
-                if reporting_node_id is not None and reporting_node_id != row["node_id"]:
-                    raise PermissionError("Account refresh result must come from its assigned Worker node")
                 if row["status"] in ("PASSED", "FAILED"):
                     return {
                         "diag_id": diag_id, "status": row["status"], "finished_at": row["finished_at"],
@@ -1321,12 +1413,10 @@ class NodesMixin:
                 if status == "PASSED":
                     if not isinstance(result.get("account"), dict):
                         raise ValueError("Account refresh result must include an account")
-                    if not self._store_refreshed_account(conn, row["node_id"], row["agent_id"], result["account"]):
+                    if not self._store_refreshed_account(conn, row["node_id"], row["agent_id"], result["account"], events):
                         status = "FAILED"
                         result = {**result, "status": status, "summary": "Executor is no longer registered on this node"}
             if row["kind"] == "upgrade_worker":
-                if reporting_node_id is not None and reporting_node_id != row["node_id"]:
-                    raise PermissionError("Upgrade result must come from its assigned Worker node")
                 if row["status"] in ("PASSED", "FAILED"):
                     stored = self.storage.loads(row["result_json"], {}) or {}
                     if not stored.get("timed_out"):
@@ -1369,15 +1459,16 @@ class NodesMixin:
             project_id = event["project_id"]
             self._broadcast_events([event], None if project_id == "_global" else project_id)
         if row["kind"] == "verify_merge":
-            # The same diagnostic serves post-merge verification, a run's closing check and a sync's merge (B136); each
-            # ignores the others'.
+            # The same diagnostic serves post-merge verification, a run's closing check, a sync's merge (B136) and a
+            # delivery to several sources; each ignores the others'.
             self.complete_merge_check(diag_id=diag_id, result=result)
             self.complete_run_check(diag_id=diag_id, result=result)
             self.complete_sync_check(diag_id=diag_id, result=result)  # B136: a sync's merge
+            self.complete_delivery_check(diag_id=diag_id, result=result)
         return {"diag_id": diag_id, "status": status, "finished_at": now_iso, "result": result}
 
     def _store_refreshed_account(
-        self, conn: Connection, node_id: str, agent_id: str, account: dict[str, Any],
+        self, conn: Connection, node_id: str, agent_id: str, account: dict[str, Any], events: list[dict[str, Any]],
     ) -> bool:
         worker = conn.execute("SELECT registration_json FROM worker_nodes WHERE node_id = ?", (node_id,)).fetchone()
         if not worker:
@@ -1386,6 +1477,7 @@ class NodesMixin:
         for executor in registration["executors"]:
             if executor["agent_id"] != agent_id:
                 continue
+            before = dict(executor)
             previous_ts = _utc_timestamp((executor.get("account") or {}).get("checked_at"))
             executor["account"] = account
             validate_payload("worker-profile.schema.json", registration)
@@ -1395,6 +1487,7 @@ class NodesMixin:
                     "UPDATE worker_nodes SET registration_json = ? WHERE node_id = ?",
                     (self.storage.dumps(registration), node_id),
                 )
+                self._balance_was_read_in_tx(conn, node_id, before, executor, events)
             return True
         return False
 
@@ -1408,7 +1501,7 @@ class NodesMixin:
 
     def list_node_diagnostics(self, node_id: str, limit: int = 15) -> list[dict[str, Any]]:
         rows = self.storage.query_all(
-            "SELECT * FROM node_diagnostics WHERE node_id = ? ORDER BY created_at DESC LIMIT ?",
+            "SELECT * FROM node_diagnostics WHERE node_id = ? ORDER BY created_at DESC, rowid DESC LIMIT ?",
             (node_id, max(1, min(limit, 50))),
         )
         for r in rows:
@@ -1475,7 +1568,7 @@ class NodesMixin:
                 "tailscale_ip": w.get("tailscale_ip"),
                 "last_seen_at": w.get("last_seen_at"),
                 "executors": [
-                    {**ex, "quota_refresh_supported": ex["executor_type"] in QUOTA_REFRESH_EXECUTOR_TYPES}
+                    {**ex, "quota_refresh_supported": quota_refresh_supported(ex)}
                     for ex in w["executors"]
                 ],
                 "discovered_tools": w.get("discovered_tools", []),
@@ -1524,8 +1617,14 @@ class NodesMixin:
                     if executor["agent_id"] == row["agent_id"]:
                         executor.update(paused_at=row["paused_at"], paused_reason=row["paused_reason"])
 
+        joined = self.tailnet_node_ids()
         for nid, info in nodes_by_id.items():
-            info["recent_diagnostics"] = self.list_node_diagnostics(nid, limit=8)
+            info["tailnet"] = nid in joined  # it joined over Tailscale: its Worker is part of BrainSwat there
+            info["recent_diagnostics"] = [
+                {**diag, **{part: {key: value for key, value in diag[part].items() if key not in _LONG_DIAG_FIELDS}
+                            for part in ("payload", "result") if isinstance(diag[part], dict)}}
+                for diag in self.list_node_diagnostics(nid, limit=8)
+            ]
 
         return list(nodes_by_id.values())
 

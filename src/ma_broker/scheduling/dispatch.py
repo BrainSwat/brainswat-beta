@@ -10,6 +10,7 @@ from sqlite3 import Connection, Row
 from typing import Any
 
 from ma_core.config import utc_now_iso
+from ma_core.permission_levels import PERMISSION_CAPABILITY, gaps_of, level_of
 from ma_core.schemas import validate_payload
 from ma_core.security import redact_secrets
 from ma_core.verification_commands import VerificationCommandError
@@ -17,7 +18,13 @@ from ma_core.verification_commands import VerificationCommandError
 from ma_broker.scheduling.common import PolicyViolationError, StateConflictError, _parse_utc_dt
 from ma_broker.scheduling.progress import PROGRESS_STATUSES, progress_view, sanitize_progress, stall_warn_sec
 from ma_broker.scheduling.task_effort import TASK_MODEL_CAPABILITY, choose_effort
-from ma_broker.scheduling.task_scope import earlier_scope_overlap
+from ma_broker.scheduling.task_permission import (
+    ANSWERABLE, NO_REGISTRATION, WORKER_OUTDATED, is_outdated, put_level,
+)
+from ma_broker.scheduling.task_scope import (
+    earlier_scope_overlap, may_write, source_allowed_paths, source_forbidden_paths, source_scope_error,
+)
+from ma_broker.scheduling.balance import out_of_balance
 from ma_broker.scheduling.shared_accounts import merge_shared_accounts
 from ma_broker.scheduling.verification import (
     DIRECT_EXEC_CAPABILITY,
@@ -174,12 +181,13 @@ class DispatchMixin:
                 )
             previous = conn.execute("SELECT * FROM worker_nodes WHERE node_id = ?", (node_id,)).fetchone()
             registration = dict(registration)
-            resend_programs = self._carry_verification_programs(
-                registration, self.storage.loads(previous["registration_json"], {}) if previous else None,
-            )
+            last_registration = self.storage.loads(previous["registration_json"], {}) if previous else None
+            resend_programs = self._carry_verification_programs(registration, last_registration)
+            self._take_balances_in_tx(conn, node_id, registration, last_registration, events)
             announce_online = (
                 previous is None
                 or previous["status"] != "ONLINE"
+                or node_id not in self._nodes_online  # told as gone; a task's heartbeat may have come before this
                 or now_ts - previous["last_seen_at"] > _WORKER_STALE_AFTER_SEC
                 or _executor_fingerprint(self.storage.loads(previous["registration_json"]))
                 != _executor_fingerprint(registration)
@@ -226,6 +234,7 @@ class DispatchMixin:
                     )
                 )
         self._broadcast_events(events)
+        self._nodes_online.add(node_id)
         result = {"registered": True, "node_id": node_id, "cleanup_worktree_paths": cleanup_paths}
         if resend_programs:
             result["resend_verification_programs"] = True
@@ -233,7 +242,9 @@ class DispatchMixin:
 
     def list_workers(
         self, include_offline: bool = False, *, stale_after_sec: float = _WORKER_STALE_AFTER_SEC,
+        project_id: str | None = None,
     ) -> list[dict[str, Any]]:
+        """With `project_id`, each executor carries its `ceiling` in that project; without one there is none to name."""
         rows = self.storage.query_all(
             "SELECT w.*, a.retired_at, EXISTS(SELECT 1 FROM leases l WHERE l.node_id = w.node_id AND l.status = 'ACTIVE')"
             " AS has_active_lease FROM worker_nodes w LEFT JOIN node_admin a ON a.node_id = w.node_id"
@@ -264,7 +275,11 @@ class DispatchMixin:
                     for ex in executors
                 ]
             executors = [
-                {**ex, **shared.get((r["node_id"], ex.get("agent_id")), {})} for ex in executors
+                {
+                    **ex, **shared.get((r["node_id"], ex.get("agent_id")), {}),
+                    **({"ceiling": self.agent_ceiling(ex.get("agent_id"), project_id)} if project_id else {}),
+                }
+                for ex in executors
             ]
             out.append({**reg, "executors": executors, "node_status": effective_status, "last_seen_at": last_seen})
         return out
@@ -297,6 +312,7 @@ class DispatchMixin:
         - Paused executors wait for an operator to resume them.
         - An executor whose last account probe shows a used-up quota window that has not reset is skipped (B18):
           claiming only produces a usage-limit failure per task. A window without a reset time does not block.
+          The same holds for an account paid by use that is empty (`scheduling/balance.py`).
         """
         admin = conn.execute(
             "SELECT executors_managed, retired_at FROM node_admin WHERE node_id = ?", (node_id,),
@@ -327,15 +343,12 @@ class DispatchMixin:
             return executor_ids
         registration = self.storage.loads(row["registration_json"], {})
         shared = self._shared_accounts(conn)
-        exhausted = {
-            str(executor.get("agent_id"))
-            for executor in registration.get("executors") or []
-            if account_exhausted(
-                (shared.get((node_id, str(executor.get("agent_id"))), {}).get("account") or executor.get("account") or {})
-                .get("windows") or [],
-                now_ts,
-            )
-        }
+        exhausted = set()
+        for executor in registration.get("executors") or []:
+            agent_id = str(executor.get("agent_id"))
+            account = shared.get((node_id, agent_id), {}).get("account") or executor.get("account") or {}
+            if account_exhausted(account.get("windows") or [], now_ts) or out_of_balance(account, now_ts):
+                exhausted.add(agent_id)
         return [executor_id for executor_id in executor_ids if executor_id not in exhausted]
 
     def _executor_free_slots_in_tx(self, conn, node_id: str, executor_ids: list[str]) -> dict[str, int]:
@@ -414,7 +427,8 @@ class DispatchMixin:
             row["task_id"]: row
             for row in conn.execute(
                 f"""
-                SELECT task_id, project_id, created_at, rowid AS submission_rowid, spec_json
+                SELECT task_id, project_id, target_agent, permission_granted, created_at, rowid AS submission_rowid,
+                       spec_json
                 FROM tasks
                 WHERE task_id IN ({placeholders}) AND status = 'QUEUED'
                 """,
@@ -423,6 +437,7 @@ class DispatchMixin:
         }
         reasons: dict[str, dict[str, Any] | None] = {}
         check_agents: dict[str, tuple[str, frozenset[str], bool]] = {}
+        specs: dict[str, dict[str, Any]] = {}
         prepares: dict[str, bool] = {}
         for task in pending:
             tid = task["task_id"]
@@ -437,20 +452,17 @@ class DispatchMixin:
             if queued_row is None:
                 reasons[tid] = None
                 continue
-            spec = self.storage.loads(queued_row["spec_json"])
-            scope = spec.get("scope")
-            if isinstance(scope, dict):
-                overlap = earlier_scope_overlap(conn, queued_row, spec)
-                if overlap:
-                    reasons[tid] = {
-                        "reason": "scope_overlap",
-                        "other_task_id": overlap["other_task_id"],
-                        "other_run_id": overlap["other_run_id"],
-                        "patterns": overlap["patterns"][:5],
-                    }
-                    continue
+            specs[tid] = spec = self.storage.loads(queued_row["spec_json"])
+            overlap = earlier_scope_overlap(conn, queued_row, spec) if isinstance(spec.get("scope"), dict) else None
             not_before = task["not_before"]
-            if not_before is not None and float(not_before) > now_ts:
+            if overlap:
+                reasons[tid] = {
+                    "reason": "scope_overlap",
+                    "other_task_id": overlap["other_task_id"],
+                    "other_run_id": overlap["other_run_id"],
+                    "patterns": overlap["patterns"][:5],
+                }
+            elif not_before is not None and float(not_before) > now_ts:
                 not_before_iso = _ts_to_utc_iso(float(not_before))
                 last_evt = conn.execute(
                     """
@@ -507,15 +519,21 @@ class DispatchMixin:
         ):
             pauses.setdefault(row["agent_id"], {})[row["node_id"]] = row["paused_reason"]
 
+        node_capabilities: dict[str, list[str]] = {}
         online_nodes: list[tuple[str, bool, str, bool, bool, dict[str, dict[str, Any]]]] = []
+        # Every machine an agent is known on, online or not, each with its Worker's capabilities.
+        known_executors: dict[str, list[tuple[dict[str, Any], list[str]]]] = {}
         shared = self._shared_accounts(conn)
         for r in node_rows:
             if r["retired_at"]:
                 continue
+            reg = self.storage.loads(r["registration_json"], {}) or {}
+            for ex in reg.get("executors") or []:
+                known_executors.setdefault(str(ex.get("agent_id")), []).append((ex, reg.get("worker_capabilities", [])))
             last_seen = float(r["last_seen_at"] or 0.0)
             if r["status"] != "ONLINE" or (now_ts - last_seen) > _WORKER_STALE_AFTER_SEC:
                 continue
-            reg = self.storage.loads(r["registration_json"], {}) or {}
+            node_capabilities[r["node_id"]] = reg.get("worker_capabilities", [])
             execs = {
                 str(ex["agent_id"]): {**ex, **shared.get((r["node_id"], str(ex["agent_id"])), {})}
                 for ex in reg.get("executors") or [] if ex.get("agent_id")
@@ -528,6 +546,7 @@ class DispatchMixin:
             )
 
         agent_reasons: dict[tuple[str, frozenset[str]], dict[str, Any] | None] = {}
+        agent_executors: dict[tuple[str, frozenset[str]], list[tuple[dict[str, Any], list[str]]]] = {}
         for requirement in agent_requirements:
             agent_id, direct_hosts, needs_prepare = requirement
             eligible: list[tuple[str, dict[str, Any], bool]] = []
@@ -548,6 +567,10 @@ class DispatchMixin:
             compatible = [(node, ex) for node, ex, supports_checks in eligible if supports_checks]
             agent_pauses = pauses.get(agent_id, {})
             available = [(node, ex) for node, ex in compatible if node not in agent_pauses]
+            agent_executors[requirement] = [
+                (ex, node_capabilities[node])
+                for node, ex in available or compatible or [(node, ex) for node, ex, _ in eligible]
+            ] or known_executors.get(agent_id, [])
             if not available and (compatible or not eligible) and agent_pauses:
                 node_id = compatible[0][0] if compatible else next(iter(agent_pauses))
                 detail = agent_pauses[node_id]
@@ -570,6 +593,8 @@ class DispatchMixin:
             exhausted_resets: list[tuple[float, str]] = []
             non_exhausted_nodes: list[str] = []
             for node_id, ex in available:
+                if out_of_balance(ex.get("account"), now_ts):
+                    continue
                 reset_iso = account_exhausted_reset_at((ex.get("account") or {}).get("windows") or [], now_ts)
                 if reset_iso is not None:
                     reset_ts = _utc_timestamp(reset_iso)
@@ -581,6 +606,9 @@ class DispatchMixin:
             if not non_exhausted_nodes and exhausted_resets:
                 earliest_iso = min(exhausted_resets, key=lambda item: item[0])[1]
                 agent_reasons[requirement] = {"reason": "quota", "agent_id": agent_id, "resets_at": earliest_iso}
+                continue
+            if not non_exhausted_nodes:
+                agent_reasons[requirement] = {"reason": "balance", "agent_id": agent_id}
                 continue
 
             has_free_slot = any(
@@ -595,8 +623,26 @@ class DispatchMixin:
 
         for tid, requirement in check_agents.items():
             waiting = agent_reasons[requirement]
+            stored = queued_rows[tid]
+            _, wait = self._permission_gate_in_tx(
+                conn, specs[tid], agent_id=requirement[0], project_id=stored["project_id"],
+                executors=agent_executors[requirement],
+                # What the operator allowed holds for the agent they allowed it for, not for one asked about instead.
+                granted=stored["permission_granted"] if stored["target_agent"] == requirement[0] else None,
+            )
+            if wait and wait["cause"] not in ANSWERABLE and waiting and waiting["reason"] == "agent_offline":
+                wait = None  # nothing to ask, and its machine may come back changed
+            if wait and wait["cause"] == WORKER_OUTDATED:
+                reasons[tid] = {
+                    "reason": "worker_upgrade_required", "agent_id": requirement[0],
+                    "required_capability": PERMISSION_CAPABILITY, **wait,
+                }
+            elif wait:
+                reasons[tid] = {"reason": "permission", "agent_id": requirement[0], **wait}
             # A pause needs operator action even when the last failure also started a backoff.
-            if tid not in reasons or (waiting and waiting["reason"].startswith("paused: ")):
+            elif tid not in reasons or (
+                waiting and waiting["reason"].startswith("paused: ") and reasons[tid]["reason"] != "scope_overlap"
+            ):
                 reasons[tid] = waiting
         return reasons
 
@@ -749,6 +795,38 @@ class DispatchMixin:
             payload={"kind": "invalid_verification", "field": error.path, "error": detail},
         ))
 
+    def _source_folders(self, project_id: str) -> list[str]:
+        """The folders of a project's code sources; [] when it has one source and so no such folders."""
+        return [item["folder"] for item in self.source_items(project_id)]
+
+    def _source_scope_error(self, project_id: str, spec: dict[str, Any], folders: list[str]) -> str | None:
+        if source_scope_error(spec, folders) is None:
+            return None
+        every = self.source_items(project_id, include_removed=True)
+        return source_scope_error(spec, folders, [item["folder"] for item in every if item["removed_at"]])
+
+    def _require_source_scope(self, project_id: str, specs: list[dict[str, Any]]) -> None:
+        """Refuse new tasks that could change nothing the project's sources hold."""
+        folders = self._source_folders(project_id)
+        for spec in specs if folders else ():
+            if error := self._source_scope_error(project_id, spec, folders):
+                raise PolicyViolationError(error)
+
+    def _hold_scope_without_source_in_tx(
+        self, conn: Connection, task: Row, error: str, now: str, events: list[dict[str, Any]],
+    ) -> None:
+        """Its sources changed while it waited. An empty `allowed_paths` would mean no limit to the Worker."""
+        conn.execute(
+            "UPDATE tasks SET status = 'NEEDS_DECISION', not_before = NULL, updated_at = ? WHERE task_id = ?",
+            (now, task["task_id"]),
+        )
+        events.append(self._emit_event(
+            conn=conn, event_type="task.needs_decision", severity="WARN",
+            project_id=task["project_id"], run_id=task["run_id"], task_id=task["task_id"],
+            attempt_no=task["attempt_no"], actor_kind="broker", actor_id="broker",
+            summary=error, payload={"kind": "scope_without_source", "error": error},
+        ))
+
     def claim_tasks(
         self,
         *,
@@ -756,7 +834,7 @@ class DispatchMixin:
         executor_ids: list[str],
         max_items: int = 1,
     ) -> list[dict[str, Any]]:
-        if not executor_ids or max_items <= 0:
+        if not executor_ids or max_items <= 0 or self.winding_down:
             return []
 
         now_ts = time.time()
@@ -775,6 +853,8 @@ class DispatchMixin:
             supports_prepare = PROJECT_PREPARE_CAPABILITY in registration.get("worker_capabilities", [])
             supports_model_choice = TASK_MODEL_CAPABILITY in registration.get("worker_capabilities", [])
             card_efforts = {ex["agent_id"]: ex.get("reasoning_effort") or "" for ex in registration.get("executors", [])}
+            capabilities = registration.get("worker_capabilities", [])
+            profiles = {ex["agent_id"]: ex for ex in registration.get("executors", [])}
             placeholders = ",".join("?" for _ in executor_ids)
             rows = conn.execute(
                 f"""
@@ -798,6 +878,7 @@ class DispatchMixin:
             free_slots = self._executor_free_slots_in_tx(conn, node_id, executor_ids)
             policies: dict[str, dict[str, Any]] = {}
             profiles_by_agent: dict[str, list[dict[str, Any]]] = {}
+            source_folders: dict[str, list[str]] = {}
 
             run_budget_usage: dict[str, int] = {}
             tripped_projects: set[str] = set()
@@ -817,6 +898,13 @@ class DispatchMixin:
                     self._note_policy_block_in_tx(conn, row, blocked, node_id, events)
                     continue
                 agent_id = row["target_agent"]
+                executor = profiles.get(agent_id, {}) if worker else NO_REGISTRATION
+                level, wait = self._permission_gate_in_tx(
+                    conn, spec, agent_id=agent_id, project_id=row["project_id"], granted=row["permission_granted"],
+                    executors=[(executor, capabilities)],
+                )
+                if wait:
+                    continue
                 if agent_id not in profiles_by_agent:
                     profiles_by_agent[agent_id] = self._verification_profiles_in_tx(conn, agent_id, node_id=node_id)
                 try:
@@ -833,6 +921,12 @@ class DispatchMixin:
                     continue
                 # F59: an older Worker would ignore the prepare commands and verify in its own environment.
                 if not supports_prepare and (self.storage.loads(row["config_json"]) or {}).get("prepare_commands"):
+                    continue
+                if row["project_id"] not in source_folders:
+                    source_folders[row["project_id"]] = self._source_folders(row["project_id"])
+                folders = source_folders[row["project_id"]]
+                if folders and (scope_error := self._source_scope_error(row["project_id"], spec, folders)):
+                    self._hold_scope_without_source_in_tx(conn, row, scope_error, now_iso, events)
                     continue
                 overlap = earlier_scope_overlap(conn, row, spec)
                 if overlap:
@@ -902,9 +996,22 @@ class DispatchMixin:
                 run_budget_usage[run_id] += 1
                 free_slots[row["target_agent"]] -= 1
 
+                amended = self._take_notes_along_in_tx(conn, row, spec, now_iso, events)  # stores the spec again
+                # Only what the Worker gets, from here on. It gets the level beside the spec, like the effort below; a
+                # task the ceiling lowered to `read` starts like any read-only one.
+                requested = level_of(spec)
+                put_level(spec, level)
+                del spec["permission_level"]
                 spec["base_commit"] = base_commit
                 retry = self.storage.loads(row["retry_context_json"])
                 task_context = self._apply_retry_context(spec, retry, node_id) if retry else {}
+                if amended:
+                    task_context["spec_amended"] = True  # a resumed session is sent the whole request again
+                if folders and may_write(spec):
+                    # Only what the Worker gets: the stored spec stays as it was, so the next claim sees the sources of then.
+                    pack = spec.setdefault("context_pack", {})
+                    pack["allowed_paths"] = source_allowed_paths(pack.get("allowed_paths") or [], folders)
+                    pack["forbidden_paths"] = [*(pack.get("forbidden_paths") or []), *source_forbidden_paths(folders)]
                 # The Worker gets the effort beside the spec: one that predates the field would refuse the spec.
                 model_choice = choose_effort(
                     spec.pop("reasoning_effort", ""), card_effort=card_efforts.get(row["target_agent"], ""),
@@ -915,6 +1022,14 @@ class DispatchMixin:
                         "UPDATE attempts SET model_choice_json = ? WHERE attempt_id = ?",
                         (self.storage.dumps(model_choice), attempt_id),
                     )
+                permission = {
+                    "level": level, "requested": requested, "gaps": gaps_of(executor, level),
+                    **({"not_applied": WORKER_OUTDATED} if is_outdated(executor, capabilities) else {}),
+                }
+                conn.execute(
+                    "UPDATE attempts SET permission_json = ? WHERE attempt_id = ?",
+                    (self.storage.dumps(permission), attempt_id),
+                )
                 # U5: the Agent's compiled topology from the policy as it is now, not as it was at dispatch, so a
                 # saved canvas reaches queued tasks too. The Worker writes it where the Agent's CLI reads it.
                 topology_block = ((policies[row["project_id"]].get("agent_prompts") or {}).get(row["target_agent"]) or "").strip()
@@ -935,7 +1050,9 @@ class DispatchMixin:
                         **({"task_context": task_context} if task_context else {}),
                         **({"topology_block": topology_block} if topology_block else {}),
                         **({"task_language": task_language} if task_language else {}),
+                        **({"source_folders": folders} if folders else {}),  # older Workers ignore it
                         **({"model_choice": model_choice} if model_choice and "not_applied" not in model_choice else {}),
+                        **({"permission": {"level": level}} if "not_applied" not in permission else {}),
                     }
                 )
                 events.append(

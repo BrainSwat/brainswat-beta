@@ -13,7 +13,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 import httpx
-from helpers import sample_project_cfg, sample_task
+from helpers import mock_executor, sample_project_cfg, sample_task
 
 from ma_brain.handoff_policy import build_compact_snapshot
 from ma_broker.scheduler import BrokerScheduler
@@ -106,6 +106,9 @@ class WorkspaceDiffStatsTests(unittest.TestCase):
         snap1 = asyncio.run(tracker.snapshot())
         snap2 = asyncio.run(tracker.snapshot())
         self.assertEqual(snap1["last_output_at"], snap2["last_output_at"], "idle heartbeats keep last_output_at")
+        self.assertNotIn("fix_round", snap2, "its checks have not sent it back")
+        tracker.fix_round = 1
+        self.assertEqual(asyncio.run(tracker.snapshot())["fix_round"], 1)
 
 
 class WorkerHeartbeatPayloadTests(unittest.TestCase):
@@ -164,7 +167,7 @@ class BrokerProgressTests(unittest.TestCase):
         self.run_id = self.sched.create_or_update_run(project_id=PID, goal="progress")["run_id"]
         self.sched.register_worker({
             "schema_version": "1.0", "node_id": "node-1", "host_os": "linux",
-            "reported_at": utc_now_iso(), "executors": [],
+            "reported_at": utc_now_iso(), "executors": [mock_executor()],
         })
         self.sched.submit_task_dag(
             project_id=PID, run_id=self.run_id,
@@ -244,7 +247,7 @@ class BrokerProgressTests(unittest.TestCase):
     def test_sanitises_types_lengths_and_unknown_fields(self) -> None:
         self.sched.heartbeat_task(task_id="t1", lease_id=self.c1["lease_id"], progress={
             "started_at": "not a time",
-            "files_changed": "3", "additions": True, "deletions": -1,
+            "files_changed": "3", "additions": True, "deletions": -1, "fix_round": 2,
             "last_action": "x" * 1000,
             "last_output_at": utc_now_iso(),
             "transcript": "full log that must not be stored",
@@ -252,7 +255,7 @@ class BrokerProgressTests(unittest.TestCase):
         stored = json.loads(self.storage.query_one(
             "SELECT progress_json FROM leases WHERE lease_id = ?", (self.c1["lease_id"],),
         )["progress_json"])
-        self.assertEqual(set(stored), {"last_action", "last_output_at"})
+        self.assertEqual(set(stored), {"last_action", "last_output_at", "fix_round"})
         self.assertEqual(len(stored["last_action"]), 160)
         self.assertIsNone(sanitize_progress("junk"))
         self.assertIsNone(sanitize_progress({"unknown": 1}))
@@ -303,7 +306,7 @@ class LiveTaskDetailProgressTests(unittest.TestCase):
                 run_id = sched.create_or_update_run(project_id=PID, goal="detail")["run_id"]
                 sched.register_worker({
                     "schema_version": "1.0", "node_id": "node-1", "host_os": "linux",
-                    "reported_at": utc_now_iso(), "executors": [],
+                    "reported_at": utc_now_iso(), "executors": [mock_executor()],
                 })
                 sched.submit_task_dag(
                     project_id=PID, run_id=run_id,

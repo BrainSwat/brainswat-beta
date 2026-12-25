@@ -1,0 +1,13 @@
+/* The lines between cards, to be clicked, and drawn from the handle of a card to another one. */
+#hits{position:absolute;z-index:-1;overflow:visible;width:1px;height:1px;pointer-events:none}#hits path{fill:none}
+#hits .touch{stroke:transparent;stroke-width:calc(14px/var(--k));pointer-events:stroke;cursor:pointer;outline:0}
+#hits .glow{stroke:color-mix(in srgb,var(--ink) 26%,transparent);stroke-width:calc(4px*var(--thick,1));stroke-linecap:round;opacity:0;transition:opacity var(--quick)}#hits :is(.touch:hover,.touch[aria-expanded=true])+.glow{opacity:1}#hits .touch:focus-visible+.glow{opacity:1;stroke:var(--focus);stroke-width:calc(7px*var(--thick,1))}
+.knot{position:absolute;width:1px;height:1px;pointer-events:none}
+.float .edge+.edge{margin-top:12px;padding-top:12px;border-top:1px solid var(--line)}.float .edge .dial{margin-top:12px}.edge label.o:first-of-type{margin-top:6px}.edge .acts{margin-top:8px}.float .edge>.h+.acts>.h{margin:0}
+/* the handle: at the edge of the card the pointer is over, the selected one and the one the keyboard is in */
+.card>.pull{position:absolute;right:0;top:50%;z-index:2;width:22px;height:22px;min-height:0;padding:0;border-radius:50%;translate:50% -50%;scale:var(--big,1);background:var(--surface);color:var(--ink2);box-shadow:var(--mark);cursor:crosshair;opacity:0;pointer-events:none;transition:opacity var(--quick),background var(--quick)}
+[data-far="2"] .card>.pull{translate:100% -50%}.pull svg.i{width:12px;height:12px}.card>.pull::after{content:"";position:absolute;inset:-6px;border-radius:50%}.card>.pull:hover,.card>.pull.on{background:var(--ink);color:var(--surface)}
+#world:not(.pulling)>.card:is(:hover,.sel,:focus-visible,:has(:focus-visible),:has(>.on))>.pull,.card>.pull.on{opacity:1;pointer-events:auto}
+/* on its way: what it can be tied to stands out, the rest steps back */
+#pull{position:absolute;z-index:4;overflow:visible;width:1px;height:1px;pointer-events:none}#pull path{fill:none;stroke:var(--ink2);stroke-width:calc(2px*var(--thick,1));stroke-linecap:round;stroke-dasharray:5 6}#pull.fits path{stroke:var(--ink);stroke-dasharray:none}#pull circle{fill:var(--ink2)}#pull.fits circle{display:none}
+.card[data-join]{transition:box-shadow var(--quick),translate var(--quick) var(--ease),opacity var(--quick)}.card[data-join=no]{opacity:.38}.card[data-join=yes]{translate:0 -2px;box-shadow:0 0 0 1.5px color-mix(in srgb,var(--ink3) 60%,transparent),0 8px 24px -8px var(--line2)}.card[data-over]:not([data-join=no]){box-shadow:0 0 0 2px var(--ink)}

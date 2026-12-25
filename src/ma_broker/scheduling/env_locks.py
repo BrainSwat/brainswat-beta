@@ -12,6 +12,9 @@ else runs on that Env, and everything else waits for it).
   command ends, however it ends. Waiting is bounded by the caller's `wait_sec`; a caller that gives up deletes its row.
 - Every row is leased (invariant 6): a row past `expires_at`, or whose task lease is no longer ACTIVE, is reclaimed
   in the next acquire on that Env and by the watchdog (`reap_env_locks`).
+- A hold under which a relayed command runs (`relay_diag`, `env_calls.py`) stays until that command has ended or is
+  certain not to run, also when it is released or its task lease ends before that: the command is on another computer,
+  which learns of neither. That time is bounded, since every relayed command is.
 - Each call is tied to an ACTIVE task lease; the route checks a token derived from that lease (`env_lock_token`).
 """
 
@@ -31,6 +34,9 @@ ENV_LOCK_TTL_SEC = 120.0
 # A waiter polls every few seconds; one that stops polling (crashed, or its tool call was abandoned) drops out fast.
 ENV_LOCK_WAIT_TTL_SEC = 30.0
 ENV_LOCK_MODES = ("shared", "exclusive")
+_RELAYING = (
+    "EXISTS (SELECT 1 FROM node_diagnostics d WHERE d.diag_id = env_locks.relay_diag AND d.finished_at IS NULL)"
+)
 
 
 def _holder_view(row: Any) -> dict[str, Any]:
@@ -74,8 +80,11 @@ class EnvLocksMixin:
 
     @staticmethod
     def _prune_env_locks_in_tx(conn: Connection, now_ts: float, env_id: str | None = None) -> int:
-        """Delete rows past their lease or whose task lease is gone or no longer ACTIVE."""
-        where = "(expires_at < ? OR NOT EXISTS (SELECT 1 FROM leases l WHERE l.lease_id = env_locks.lease_id AND l.status = 'ACTIVE'))"
+        """Delete rows past their lease or whose task lease is gone or no longer ACTIVE, but for a relayed command."""
+        where = (
+            "(expires_at < ? OR NOT EXISTS (SELECT 1 FROM leases l WHERE l.lease_id = env_locks.lease_id AND l.status = 'ACTIVE'))"
+            f" AND NOT {_RELAYING}"
+        )
         params: list[Any] = [now_ts]
         if env_id is not None:
             where += " AND env_id = ?"
@@ -163,12 +172,15 @@ class EnvLocksMixin:
         return {"held": bool(updated), "expires_at": now + ENV_LOCK_TTL_SEC if updated else None}
 
     def release_env_lock(self, *, hold_id: str, lease_id: str) -> dict[str, Any]:
-        """Drop a held or waiting row. Releasing a row that is already gone is not an error."""
+        """Drop a held or waiting row. Releasing a row that is already gone is not an error. While a relayed command
+        runs under it, it only expires: it goes when that command is over."""
         with self.storage.transaction() as conn:
             conn.execute("BEGIN IMMEDIATE")
             removed = conn.execute(
-                "DELETE FROM env_locks WHERE hold_id = ? AND lease_id = ?", (hold_id, lease_id),
+                f"DELETE FROM env_locks WHERE hold_id = ? AND lease_id = ? AND NOT {_RELAYING}", (hold_id, lease_id),
             ).rowcount
+            if not removed:
+                conn.execute("UPDATE env_locks SET expires_at = 0 WHERE hold_id = ? AND lease_id = ?", (hold_id, lease_id))
         return {"released": bool(removed)}
 
     def reap_env_locks(self, *, now_ts: float | None = None) -> int:
@@ -182,8 +194,8 @@ class EnvLocksMixin:
         """Each Env's live lock state for Studio: who holds it (task, agent, mode, since) and how many wait."""
         now = time.time() if now_ts is None else now_ts
         rows = self.storage.query_all(
-            "SELECT e.* FROM env_locks e JOIN leases l ON l.lease_id = e.lease_id AND l.status = 'ACTIVE'"
-            " WHERE e.expires_at >= ? ORDER BY e.seq",
+            "SELECT env_locks.* FROM env_locks LEFT JOIN leases l ON l.lease_id = env_locks.lease_id AND l.status = 'ACTIVE'"
+            f" WHERE (l.lease_id IS NOT NULL AND env_locks.expires_at >= ?) OR {_RELAYING} ORDER BY env_locks.seq",
             (now,),
         )
         out: dict[str, dict[str, Any]] = {}

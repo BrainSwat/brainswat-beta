@@ -16,7 +16,7 @@ from typing import Any
 DEFAULT_STALL_WARN_SEC = 600
 LAST_ACTION_MAX_CHARS = 160
 _TIMESTAMP_MAX_CHARS = 40
-_COUNT_FIELDS = ("files_changed", "additions", "deletions")
+_COUNT_FIELDS = ("files_changed", "additions", "deletions", "fix_round")
 _TIME_FIELDS = ("started_at", "last_output_at")
 _COUNT_MAX = 10**9
 _VERIFICATION_FIELDS = {"name", "index", "total", "started_at", "tail"}

@@ -12,7 +12,7 @@ import json
 import httpx
 import pytest
 
-from helpers import make_report, sample_project_cfg, sample_task
+from helpers import NO_GAPS, make_report, sample_project_cfg, sample_task
 from ma_brain import mcp_server
 from ma_brain.mcp_server import BrokerBrainClient, create_mcp_server
 from ma_core.config import BrokerConfig, utc_now_iso
@@ -47,6 +47,7 @@ async def live(tmp_path, monkeypatch):
             "agent_id": AGENT,
             "executor_type": "mock",
             "adapter_mode": "mock",
+            "permission_gaps": NO_GAPS,
             "health": "READY",
             "capabilities": [],
             "max_concurrency": 1,

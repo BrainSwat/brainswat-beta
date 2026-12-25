@@ -21,10 +21,20 @@ const AGENT_ICON_GLYPHS = {
     cls: "agent-icon-agy",
     svg: '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polygon points="8 2.5 13 12.5 8 10 3 12.5"/></svg>',
   },
+  dsh: {
+    label: "DeepSeek Harness",
+    cls: "agent-icon-dsh",
+    svg: '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2.5 5.3c1.8-1.7 3.7-1.7 5.5 0s3.7 1.7 5.5 0"/><path d="M8 8.2v5.3M5.7 11.3 8 13.6l2.3-2.3"/></svg>',
+  },
   opencode: {
     label: "OpenCode",
     cls: "agent-icon-opencode",
     svg: '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="3" width="10" height="10" rx="2"/><rect x="6" y="6" width="4" height="4" rx="0.8" fill="currentColor" stroke="none"/></svg>',
+  },
+  workbuddy: {
+    label: "WorkBuddy",
+    cls: "agent-icon-workbuddy",
+    svg: '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="5.4" cy="5" r="1.8"/><circle cx="10.6" cy="5" r="1.8"/><path d="M2.2 12.5c0-2.3 1.3-3.7 3.2-3.7 1.1 0 2 .5 2.6 1.3.6-.8 1.5-1.3 2.6-1.3 1.9 0 3.2 1.4 3.2 3.7"/></svg>',
   },
   acp: {
     label: "ACP",
@@ -78,9 +88,11 @@ function _agentIconEsc(value) {
     .replace(/'/g, "&#39;");
 }
 
-function _mentionsOpenCode(source) {
+/** Whether an ACP agent's names or command contain one of the words. */
+function _mentions(source, ...words) {
+  const has = (text) => words.some((word) => String(text).toLowerCase().includes(word));
   if (!source) return false;
-  if (typeof source === "string") return source.toLowerCase().includes("opencode");
+  if (typeof source === "string") return has(source);
   if (typeof source !== "object") return false;
   const parts = [
     source.id,
@@ -96,16 +108,16 @@ function _mentionsOpenCode(source) {
     source.provider?.binary,
     source.provider?.model_hint,
   ];
-  return parts.some((p) => p && String(p).toLowerCase().includes("opencode"));
+  return parts.some((p) => p && has(p));
 }
 
 function _normalizeAgentIconKey(type, opts = {}) {
   const raw = String(type || "").trim().toLowerCase();
-  if (raw === "opencode") return "opencode";
+  if (raw === "opencode" || raw === "workbuddy") return raw;
   if (raw === "acp") {
-    if (_mentionsOpenCode(opts.hint) || _mentionsOpenCode(opts.agent) || _mentionsOpenCode(opts.liveWorker)) {
-      return "opencode";
-    }
+    const sources = [opts.hint, opts.agent, opts.liveWorker];
+    if (sources.some((source) => _mentions(source, "opencode"))) return "opencode";
+    if (sources.some((source) => _mentions(source, "workbuddy", "codebuddy"))) return "workbuddy";
     return "acp";
   }
   if (raw && Object.prototype.hasOwnProperty.call(AGENT_ICON_GLYPHS, raw)) {
@@ -116,7 +128,7 @@ function _normalizeAgentIconKey(type, opts = {}) {
 
 function _resolveAgentIconLabel(key, rawType, opts = {}) {
   if (opts && opts.label) return String(opts.label);
-  if (key === "opencode") return "OpenCode";
+  if (key === "opencode" || key === "workbuddy") return AGENT_ICON_GLYPHS[key].label;
   const labels = typeof AGENT_PRODUCT_LABELS !== "undefined" && AGENT_PRODUCT_LABELS ? AGENT_PRODUCT_LABELS : null;
   if (labels && key && labels[key]) return labels[key];
   if (labels && rawType && labels[rawType]) return labels[rawType];

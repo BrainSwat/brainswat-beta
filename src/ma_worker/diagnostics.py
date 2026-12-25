@@ -12,6 +12,8 @@ import subprocess
 import sys
 import tempfile
 import time
+from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -29,16 +31,19 @@ from ma_worker.adapters.custom_cli_adapter import CustomCliAdapter
 from ma_worker.brain_provision import BRAIN_ID_PATTERN, provision_brain, remove_brain_registration
 from ma_worker.brain_supervisor import supervise_brain
 from ma_worker.brain_turns import AGY_TURN_NOTE, TurnTranscript, code_prompt, review_prompt, run_brain_turn
+from ma_worker.cli_install import InstallSteps
 from ma_worker.discovery import discover_host_tools, probe_host_environment
 from ma_worker.env_lock import write_env_lock_context
-from ma_worker.env_mcp import probe_env_from_worker
+from ma_worker.env_mcp import env_out_of_reach, probe_env_from_worker
 from ma_worker.env_probe import codex_sandbox_reads_commits, codex_sandbox_reads_file
+from ma_worker.env_remote import RELAY_START_SEC, relay_command_sec
 from ma_worker.harness import _missing_verification_programs
 from ma_worker.workspace_git import remove_instruction_block, write_instruction_file
 
 
 # F55: how often a running Brain turn's latest steps go to the Broker (Studio refreshes every few seconds too).
 TURN_PROGRESS_INTERVAL_SEC = 3.0
+INSTALL_PROGRESS_INTERVAL_SEC = 1.0
 # B149: the code a turn reads and reviews is prepared first, out of the turn's own time limit; all of it together.
 TURN_REVIEW_FETCH_SEC = 300
 _COMMIT = re.compile(r"[0-9a-f]{40}(?:[0-9a-f]{24})?")
@@ -53,6 +58,15 @@ class DiagnosticResult:
 
 class _CodeReadyUnconfirmed(RuntimeError):
     """The Broker may still allow dispatch for a copy the Brain will not receive."""
+
+
+async def _on_a_thread_of_its_own(work: Callable[[], dict[str, Any]]) -> dict[str, Any]:
+    """Relayed commands take minutes: on the loop's shared threads a few of them would hold up git and everything else."""
+    pool = ThreadPoolExecutor(1, thread_name_prefix="env")
+    try:
+        return await asyncio.get_running_loop().run_in_executor(pool, work)
+    finally:
+        pool.shutdown(wait=False)
 
 
 class WorkerDiagnostics:
@@ -115,7 +129,7 @@ class WorkerDiagnostics:
         except (OSError, ValueError):
             return False
         agent_envs = policy.get("agent_envs") if isinstance(policy, dict) else None
-        return isinstance(agent_envs, dict) and bool(agent_envs.get(agent_id))
+        return isinstance(agent_envs, dict) and any(not env_out_of_reach(env, policy) for env in agent_envs.get(agent_id) or [])
 
     def _env_mcp_for_agent(
         self, agent_id: str, *, worktree: Path | None = None, lock_context: Path | None = None,
@@ -228,6 +242,7 @@ class WorkerDiagnostics:
             how = {
                 CodexCliAdapter.__name__: "`-c mcp_servers.ma-env.*` overrides",
                 "AcpAdapter": "the ACP session's `mcpServers`",
+                "DshAdapter": "the run's overlay file",
             }.get(kind, "`--mcp-config` file")
             checks.append({
                 "name": f"{kind}_ma_env",
@@ -289,6 +304,8 @@ class WorkerDiagnostics:
 
     def _sync_env_policy_and_mcp(self, env_policy: dict[str, Any]) -> None:
         enriched = {**env_policy, "broker_url": self.config.broker_url}
+        if not self.home:  # the other computer's entrance relays nothing for a paired one (`ma_core/tailnet_gate.py`)
+            enriched["relay"] = False
         digest = hashlib.sha256(json.dumps(enriched, sort_keys=True, ensure_ascii=False).encode("utf-8")).hexdigest()
         if digest != self._last_env_policy_hash:
             self.env_policy_path.parent.mkdir(parents=True, exist_ok=True)
@@ -352,7 +369,7 @@ class WorkerDiagnostics:
         checks = result.checks
         logs = result.logs
         t0 = time.perf_counter()
-        async with httpx.AsyncClient(base_url=self.config.broker_url, transport=self._transport, timeout=8.0, trust_env=False) as client:
+        async with self._broker_client(8.0) as client:
             h_resp = await client.get("/api/health")
             rtt_ms = round((time.perf_counter() - t0) * 1000.0, 2)
         broker_ok = h_resp.status_code == 200
@@ -498,7 +515,7 @@ class WorkerDiagnostics:
                                     **transcript.fields(finished=True))
                 result.checks.append({"name": "brain_turn", "passed": False, "detail": str(exc)})
                 return False
-            reporter = asyncio.create_task(self._report_turn_progress(diag["diag_id"], transcript))
+            reporter = asyncio.create_task(self._report_progress(diag["diag_id"], transcript))
             try:
                 state = await run_brain_turn(
                     payload, adapter, local_root=self.config.local_root, broker_url=self.config.broker_url,
@@ -639,9 +656,7 @@ class WorkerDiagnostics:
 
     async def _report_turn_ready(self, diag_id: str, ready: dict[str, Any]) -> None:
         """Tell the Broker, before the CLI starts, what this turn really has. Raises httpx.HTTPError."""
-        async with httpx.AsyncClient(
-            base_url=self.config.broker_url, transport=self._transport, timeout=10.0, trust_env=False,
-        ) as client:
+        async with self._broker_client(10.0) as client:
             response = await self._post_signed(
                 client, f"/api/v1/worker/diagnostics/{diag_id}/progress", ready, accepted_status=(404, 409),
             )
@@ -717,22 +732,22 @@ class WorkerDiagnostics:
             except (TimeoutError, OSError, subprocess.SubprocessError) as exc:
                 print(f"[ma-worker] Could not write the review file of {item['task_id']}: {type(exc).__name__}", flush=True)
 
-    async def _report_turn_progress(self, diag_id: str, transcript: TurnTranscript) -> None:
-        """F55: send the running turn's latest steps every few seconds, when they changed. Best effort: a refusal
-        (404 from an older Broker, 409 once the turn is over, any other 4xx but 408 and 429) stops the reports;
-        other failures retry next time."""
+    async def _report_progress(
+        self, diag_id: str, source: TurnTranscript | InstallSteps, interval_sec: float | None = None,
+    ) -> None:
+        """F55: send a running turn's latest steps, or an installation's, every few seconds, when they changed. Best
+        effort: a refusal (404 from an older Broker, 409 once the turn is over, any other 4xx but 408 and 429) stops the
+        reports; other failures retry next time."""
         sent = 0
         path = f"/api/v1/worker/diagnostics/{diag_id}/progress"
-        async with httpx.AsyncClient(
-            base_url=self.config.broker_url, transport=self._transport, timeout=10.0, trust_env=False,
-        ) as client:
+        async with self._broker_client(10.0) as client:
             while True:
-                await asyncio.sleep(TURN_PROGRESS_INTERVAL_SEC)
-                version = transcript.version
+                await asyncio.sleep(interval_sec or TURN_PROGRESS_INTERVAL_SEC)
+                version = source.version
                 if version == sent:
                     continue
                 try:
-                    response = await self._post_signed(client, path, transcript.live(), accepted_status=(404, 409))
+                    response = await self._post_signed(client, path, source.live(), accepted_status=(404, 409))
                 except httpx.HTTPError:
                     continue
                 if 400 <= response.status_code < 500 and response.status_code not in (408, 429):
@@ -790,7 +805,7 @@ class WorkerDiagnostics:
         checks = result.checks
         logs = result.logs
         env_payload = (diag.get("payload") or {}).get("env") or {}
-        probe_res = await asyncio.to_thread(probe_env_from_worker, env_payload)
+        probe_res = await _on_a_thread_of_its_own(lambda: probe_env_from_worker(env_payload))
         passed = bool(probe_res.get("ok"))
         checks.append(
             {
@@ -810,13 +825,21 @@ class WorkerDiagnostics:
 
         pl = diag.get("payload") or {}
         env_payload = pl.get("env") or {}
-        exec_res = await asyncio.to_thread(
-            execute_on_env_from_worker,
-            env_payload,
-            str(pl.get("command") or ""),
-            permission=str(pl.get("permission") or "inspect-only"),
-            timeout_sec=int(pl.get("timeout_sec") or 30),
-        )
+
+        def run() -> dict[str, Any]:
+            # The Broker counts from when it handed the command out, which was after `asked_at`. One that starts too late
+            # (a slow connection, a busy Worker) could still run when nobody holds the Env's lock for it any more.
+            if time.monotonic() - diag.get("asked_at", time.monotonic()) > RELAY_START_SEC:
+                return {
+                    "ok": False, "env_id": env_payload.get("id") or "", "ran": "no",
+                    "error": f"The command was not run: it reached node '{self.config.node_id}' too late.",
+                }
+            return execute_on_env_from_worker(
+                env_payload, str(pl.get("command") or ""), permission=str(pl.get("permission") or "inspect-only"),
+                timeout_sec=relay_command_sec(pl.get("timeout_sec")),
+            )
+
+        exec_res = await _on_a_thread_of_its_own(run)
         passed = bool(exec_res.get("ok"))
         checks.append(
             {

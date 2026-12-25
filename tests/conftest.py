@@ -8,6 +8,7 @@ from pathlib import Path
 
 import pytest
 
+from ma_worker import balance, private_node
 from ma_worker.workspace_git import without_git_credential_helpers
 
 # B75: every git child process of the test session must be non-interactive. Tests start throwaway brokers on
@@ -25,6 +26,17 @@ os.environ["GIT_TERMINAL_PROMPT"] = "0"
 os.environ["GCM_INTERACTIVE"] = "never"
 # Never inherit a task's env lock context; tests must not read the caller's current task lock.
 os.environ.pop("MA_ENV_LOCK_CONTEXT", None)
+# Adapters under test read the developer's own CLI settings. Without this, a developer whose Claude Code or DeepSeek
+# Harness is signed in to DeepSeek would send the real key there with every probe. Nothing listens on this port.
+balance.API_ORIGIN = balance.PLATFORM_ORIGIN = "http://127.0.0.1:9"
+# No test downloads a Node.js.
+private_node.DIST = "http://127.0.0.1:9/dist"
+
+
+@pytest.fixture(autouse=True)
+def _no_private_node(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A Worker that a test starts says where its own Node.js would be; the next test begins without."""
+    monkeypatch.setattr(private_node, "_home", None)
 
 
 def pytest_configure(config: pytest.Config) -> None:

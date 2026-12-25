@@ -94,6 +94,19 @@ function modelSyncErrorHtml(agentId) {
     <button type="button" id="btn-retry-model-sync" class="btn btn-secondary btn-xs">${esc(t("inspAgent.modelSendRetry"))}</button></div>` : "";
 }
 
+/** An ACP agent offers other effort levels per model; after a change, wait for its Worker to read them. */
+async function showAcpEffortsWhenRead(agentId, nodeId, model) {
+  for (let tick = 0; tick < 15; tick += 1) {
+    await new Promise((resolve) => setTimeout(resolve, 1500));
+    if (appState.selection?.id !== agentId) return;
+    await refreshLiveSnapshot({ silent: true });
+    const worker = (appState.live.workers || []).find((w) => w.agent_id === agentId && w.node_id === nodeId);
+    if (!worker || (worker.model_hint || "") !== model || !Array.isArray(worker.effort_levels)) continue;
+    if (appState.selection?.id === agentId) renderInspector();
+    return;
+  }
+}
+
 function renderAgentInspector(titleEl, bodyEl, agent, placed, canvas) {
   titleEl.textContent = `Agent · ${agent.name}`;
   const effSt = getEffectiveAgentStatus(agent);
@@ -147,8 +160,12 @@ function renderAgentInspector(titleEl, bodyEl, agent, placed, canvas) {
           })
         : rawCurModel;
     const savedEffort = (agent.provider?.reasoning_effort ?? liveBrainWorker?.reasoning_effort ?? "").trim();
-    const curEffort = effectiveEffort(providerType, savedEffort);
-    const invalidEffort = providerType !== "acp" && savedEffort && !curEffort;
+    const isAcp = providerType === "acp";
+    const acpLevels = isAcp ? acpEffortLevels(liveBrainWorker, curModel) : null;
+    const curEffort = effectiveEffort(providerType, savedEffort, acpLevels);
+    const invalidEffort = !isAcp && savedEffort && !curEffort;
+    const acpEffortNote = !isAcp ? "" : !acpLevels ? t("inspAgent.effortNotRead") : !acpLevels.length ? t("inspAgent.effortNone")
+      : savedEffort && !curEffort ? t("inspAgent.effortNotOffered", { effort: savedEffort }) : "";
     const unlistedModel = Boolean(curModel) && !mergedModels.includes(curModel);
     const isCustomModel = allowsCustomModel && unlistedModel;
     const invalidModel = !allowsCustomModel && unlistedModel;
@@ -175,14 +192,14 @@ function renderAgentInspector(titleEl, bodyEl, agent, placed, canvas) {
         </div>
         <div class="form-group">
           <label class="form-label" for="inp-reasoning-effort">${esc(t("inspAgent.effortLabel"))}</label>
-          <select id="inp-reasoning-effort" class="select"${invalidEffort ? ' aria-invalid="true" aria-describedby="effort-error" style="color:var(--danger-ink)"' : ""}>
+          ${isAcp && !acpLevels?.length ? "" : `<select id="inp-reasoning-effort" class="select"${invalidEffort ? ' aria-invalid="true" aria-describedby="effort-error" style="color:var(--danger-ink)"' : ""}>
             ${invalidEffort ? `<option value="${esc(savedEffort)}" selected disabled>${esc(savedEffort)}</option>` : ""}
-            ${effortOptionsFor(providerType).map(
+            ${effortOptionsFor(providerType, acpLevels).map(
               (o) => `<option value="${o.value}" ${!invalidEffort && curEffort === o.value ? "selected" : ""}>${esc(o.label)}</option>`
             ).join("")}
-          </select>
+          </select>`}
           ${invalidEffort ? `<div id="effort-error" class="text-xs" style="color:var(--danger-ink)">${esc(t("inspAgent.effortUnavailable", { cli: productLabel, effort: savedEffort }))}</div>` : ""}
-          ${providerType === "acp" ? `<div class="muted text-xs">${esc(t("inspAgent.effortAcp"))}</div>` : ""}
+          ${acpEffortNote ? `<div id="acp-effort-note" class="muted text-xs">${esc(acpEffortNote)}</div>` : ""}
         </div>
       </div>
     `;
@@ -549,11 +566,14 @@ function renderAgentInspector(titleEl, bodyEl, agent, placed, canvas) {
       });
       await saveNow();
       if (!quiet) {
+        const acpLevels = providerType === "acp" ? acpEffortLevels(liveBrainWorker, payload.model_hint) : null;
+        const effortPending = providerType === "acp" && !acpLevels && payload.reasoning_effort;
         showToast(
           t("inspAgent.hotSyncModelToast", {
             agent: liveBrainWorker.agent_id,
             model: payload.model_hint || t("inspAgent.defaultVal"),
-            effort: effectiveEffort(providerType, payload.reasoning_effort) || t("inspAgent.defaultVal"),
+            effort: effortPending ? t("inspAgent.effortPending", { effort: payload.reasoning_effort })
+              : effectiveEffort(providerType, payload.reasoning_effort, acpLevels) || t("inspAgent.defaultVal"),
           }),
           "success"
         );
@@ -592,6 +612,7 @@ function renderAgentInspector(titleEl, bodyEl, agent, placed, canvas) {
         w.available_models = Array.isArray(models.available_models) ? models.available_models : [];
         w.default_model = models.default_model || "";
         w.models_detail = models.models_detail || "";
+        if (Array.isArray(models.effort_levels)) w.effort_levels = models.effort_levels;
       }
       showToast(
         models.models_detail
@@ -614,6 +635,11 @@ function renderAgentInspector(titleEl, bodyEl, agent, placed, canvas) {
     select.querySelector("option:disabled")?.remove();
   }
 
+  const sendModel = async () => {
+    if (!(await syncModelToLiveWorker({ quiet: false })) || providerType !== "acp") return;
+    renderInspector();
+    showAcpEffortsWhenRead(liveBrainWorker.agent_id, liveBrainWorker.node_id, (agent.provider?.model_hint || "").trim());
+  };
   document.getElementById("sel-model-hint")?.addEventListener("change", async (e) => {
     const val = e.target.value;
     const customInp = document.getElementById("inp-model-custom");
@@ -628,14 +654,10 @@ function renderAgentInspector(titleEl, bodyEl, agent, placed, canvas) {
     agent.provider.model_hint = val;
     scheduleSave();
     renderCanvas();
-    if (liveBrainWorker?.node_id) {
-      await syncModelToLiveWorker({ quiet: false });
-    }
+    if (liveBrainWorker?.node_id) await sendModel();
   });
   document.getElementById("inp-model-custom")?.addEventListener("change", async () => {
-    if (liveBrainWorker?.node_id) {
-      await syncModelToLiveWorker({ quiet: false });
-    }
+    if (liveBrainWorker?.node_id) await sendModel();
   });
   document.getElementById("inp-reasoning-effort")?.addEventListener("change", async (e) => {
     agent.provider = agent.provider || { type: "custom_cli" };

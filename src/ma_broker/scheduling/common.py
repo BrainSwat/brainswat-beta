@@ -7,6 +7,7 @@ from sqlite3 import Connection
 from typing import Any
 
 from ma_broker.storage import BrokerStorage
+from ma_core.instruction_files import cli_name
 from ma_core.messages import tr
 
 
@@ -19,9 +20,19 @@ def validate_autonomy(autonomy: str) -> None:
         raise ValueError("autonomy must be 'suggest', 'semi', or 'full'")
 
 
+def acp_program(config: dict[str, Any]) -> str:
+    """The program an ACP agent is started with, from its settings on the node (`codebuddy`); "" for other agents."""
+    return cli_name((config.get("command") or [""])[0]) if config.get("executor_type") == "acp" else ""
+
+
 def decode_task_escalation(task: dict[str, Any]) -> None:
     task["needs_operator"] = bool(task["needs_operator"])
     task["escalation_reasons"] = BrokerStorage.loads(task.pop("escalation_reasons_json"))
+
+
+# Before the digest of a token (`brains.token_hash`) whose Brain has stood down. It must stay known as ended: on loopback, a
+# token nobody knows is not a Brain's, and the caller would be taken for the operator.
+TOKEN_ENDED = "ended:"
 
 
 class PolicyViolationError(PermissionError):
@@ -74,6 +85,8 @@ def event_decision_fields(evt: dict[str, Any], *, message_text_limit: int = 2000
         }
     if event_type == "run.dag_rejected":
         return {"run_id": evt["run_id"], "feedback": payload["feedback"][:2000]}
+    if event_type == "task.needs_decision" and (needs := (payload.get("digest") or {}).get("needs_permission")):
+        return {"needs_permission": needs}
     if event_type == "executor.paused":
         return {key: payload[key] for key in ("node_id", "agent_id", "category", "detail") if key in payload}
     return {}

@@ -210,6 +210,12 @@
       "default": "queue",
       "description": "F30：新任务的改动范围与其他批次未完成任务重叠时，queue 照常提交并在领取时排队等待，reject 拒绝提交。同一批次内的重叠总是排队。"
     },
+    "quota_policy": {
+      "type": "string",
+      "enum": ["ask", "move", "wait"],
+      "default": "ask",
+      "description": "任务所派的 Agent 额度用完时：ask 提醒操作者选择改派或等待，move 自动改派给空闲的 Agent，wait 一直等到重置且不提醒。没有改派时，重置后都会自动继续。"
+    },
     "cross_review": {
       "type": "object",
       "additionalProperties": false,

@@ -35,6 +35,10 @@ class LandJobs:
             job = self._jobs.get(project_id)
             return dict(job) if job else None
 
+    def running(self) -> int:
+        with self._lock:
+            return sum(job["status"] == "running" for job in self._jobs.values())
+
     def start(self, project_id: str, runner: Runner) -> dict[str, Any]:
         """Start `runner(job_id, progress)` on a thread; LandJobBusy if this project already has a running job."""
         with self._lock:

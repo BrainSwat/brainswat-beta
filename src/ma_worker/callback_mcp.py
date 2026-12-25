@@ -12,6 +12,7 @@ from typing import Any
 from mcp.server.mcpserver import MCPServer
 
 from ma_core.config import WorkerConfig, default_local_root, utc_now_iso
+from ma_worker.adapters.base import permission_request
 
 VALID_EXECUTOR_STATUSES = ("SUCCESS", "FAILED_EXECUTOR", "BLOCKED_NEEDS_DECISION")
 
@@ -40,10 +41,17 @@ def write_executor_summary(
     produced_artifacts: list[dict[str, Any]] | None = None,
     notes_for_orchestrator: str = "",
     details: str = "",
+    needs_permission: dict[str, str] | None = None,
 ) -> dict[str, Any]:
     """Validate and atomically write the structured executor summary JSON the Worker reads after a run."""
     if executor_status not in VALID_EXECUTOR_STATUSES:
         raise ValueError(f"executor_status must be one of {VALID_EXECUTOR_STATUSES}, got {executor_status!r}")
+    asked = permission_request({"needs_permission": needs_permission, "summary": summary})
+    if needs_permission and (asked is None or executor_status != "BLOCKED_NEEDS_DECISION"):
+        raise ValueError(
+            "needs_permission names the level edit, edit_net or full and a reason, with executor_status "
+            "BLOCKED_NEEDS_DECISION"
+        )
 
     target = validate_summary_path(output_summary_path, artifacts_root)
     target.parent.mkdir(parents=True, exist_ok=True)
@@ -72,6 +80,7 @@ def write_executor_summary(
         "notes_for_orchestrator": str(notes_for_orchestrator or "")[:1500],
         "submitted_at": utc_now_iso(),
         **({"details": str(details)[:20_000]} if details else {}),
+        **({"needs_permission": asked} if asked else {}),
     }
     encoded = json.dumps(payload, ensure_ascii=False, indent=2)
     tmp_path = target.with_suffix(".tmp")
@@ -109,6 +118,7 @@ def create_callback_mcp_server(artifacts_root: Path | None = None) -> MCPServer:
         produced_artifacts: list[dict[str, Any]] | None = None,
         notes_for_orchestrator: str = "",
         details: str = "",
+        needs_permission: dict[str, str] | None = None,
     ) -> dict[str, Any]:
         return write_executor_summary(
             output_summary_path=output_summary_path,
@@ -120,6 +130,7 @@ def create_callback_mcp_server(artifacts_root: Path | None = None) -> MCPServer:
             produced_artifacts=produced_artifacts,
             notes_for_orchestrator=notes_for_orchestrator,
             details=details,
+            needs_permission=needs_permission,
         )
 
     return mcp

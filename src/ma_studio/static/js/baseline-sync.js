@@ -62,7 +62,10 @@ function syncSentence(plan) {
   let does;
   if (plan.kind === "local_git") does = t(plan.behind == null ? "sync.does.local_git_unknown" : "sync.does.local_git", params);
   else if (plan.kind === "upstream") does = t(plan.behind == null ? "sync.does.upstream_unknown" : "sync.does.upstream", params);
-  else if (plan.kind === "local_folder") does = t("sync.does.local_folder", params);
+  else if (plan.kind === "several") {
+    const moved = (plan.sources || []).filter((place) => place.changed).map((place) => place.folder);
+    does = t(moved.length ? "sync.does.several" : "sync.does.several_unknown", { ...params, places: moved.join(", ") });
+  } else if (plan.kind === "local_folder") does = t("sync.does.local_folder", params);
   else does = t(plan.kind === "node_folder" ? "sync.does.node_folder" : "sync.does.node_git", { ...params, node: d.node_id });
   // Enabled with the number hidden: why it is not known (a failed check, or a node that cannot be asked now).
   if ((plan.reason_code === "check_failed" || plan.reason_code === "node") && plan.reason) does += ` ${t("sync.unknownCount", { reason: plan.reason })}`;

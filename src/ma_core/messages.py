@@ -26,6 +26,50 @@ _lang: contextvars.ContextVar[str] = contextvars.ContextVar("bswat_lang", defaul
 
 # key: (Chinese, English). Placeholders use str.format names and must be the same in both languages.
 MESSAGES: dict[str, tuple[str, str]] = {
+    # --- Automatic team (ma_core/serve_routes/live_team.py) ---
+    "team.no_node": ("本机的 Worker 还没有就绪，请稍后再试", "This machine's Worker is not ready yet; try again shortly"),
+    "team.no_agents": (
+        "这台电脑上没有可用的 Agent。请先安装并登录至少一个：Claude Code、Codex、AGY 或 DeepSeek Harness",
+        "This computer has no usable Agent. Install and sign in to at least one: Claude Code, Codex, AGY or DeepSeek Harness",
+    ),
+    "team.busy": ("正在为这个项目组队", "A team is already being set up for this project"),
+    "team.agents_offline": (
+        "等不到这些 Agent 上线：{agents}", "These Agents did not come online: {agents}",
+    ),
+    "team.planner_failed": ("规划者 {agent} 没有接通：{reason}", "The orchestrator {agent} could not be connected: {reason}"),
+    "team.last_planner": ("它是唯一的规划者。先让另一个 Agent 来规划", "It is the only orchestrator. Let another Agent plan first"),
+    "team.planner_has_runs": (
+        "{agent} 还有没做完的批次。等它做完或停止后再改", "{agent} still has unfinished work. Wait for it, or stop it, first",
+    ),
+    "team.planner_elsewhere": (
+        "它所在的电脑是用连接命令接入的，不能在这里让它规划。让那台电脑加入这台电脑，它就可以",
+        "Its computer was connected with a command, so it cannot be made the orchestrator here. It can once that computer "
+        "joins this one",
+    ),
+    "team.planner_offline": (
+        "它所在的电脑现在没有连接。等那台电脑连上再试", "Its computer is not connected now. Try again once it is",
+    ),
+    "team.planner_signed_out": (
+        "它还没有登录。先在它所在的电脑上登录", "It is not signed in. Sign in on its own computer first",
+    ),
+    "team.cannot_plan": (
+        "它不能规划。能规划的有 Claude Code、Codex、AGY 和 DeepSeek Harness",
+        "It cannot plan. Claude Code, Codex, AGY and DeepSeek Harness can",
+    ),
+    "team.cannot_plan_elsewhere": (
+        "它在另一台电脑上，不能为这台电脑规划。那台电脑上能规划的有 Claude Code、Codex 和 DeepSeek Harness",
+        "It is on another computer and cannot plan for this one. Claude Code, Codex and DeepSeek Harness on that computer can",
+    ),
+    "team.timeout": ("等待超时", "timed out"),
+    "team.copy_same": ("不能照搬自己的团队", "A project cannot take over its own team"),
+    "team.copy_missing": ("找不到要照搬的项目", "The project to copy from was not found"),
+    "team.copy_no_team": (
+        "「{project}」没有可以照搬的团队：它还没有团队，或者里面的 Agent 都不在了",
+        "“{project}” has no team to take over: it has none yet, or none of its agents exists any more",
+    ),
+    "team.copy_has_team": (
+        "这个项目已经有团队了，没有改动它", "This project already has a team; nothing was changed",
+    ),
     # --- Landing on main (ma_git/land_main.py, ma_core/land_jobs.py) ---
     "land.marker.merge": ("合并 merge", "merge"),
     "land.marker.cherry_pick": ("拣选 cherry-pick", "cherry-pick"),
@@ -90,9 +134,9 @@ MESSAGES: dict[str, tuple[str, str]] = {
     ),
     "land.already_running": ("合入 {branch} 的作业正在运行。", "Landing to {branch} is already running."),
     "land.no_verification": (
-        "项目没有可用的验收命令，无法在合入 {branch} 前跑完整验收。请先在项目卡片顶部填写「合入前验收命令」或「默认验收命令」。",
-        "Landing to {branch} requires verification. The project has no landing, default, or post-merge verification "
-        "commands: set them at the top of the project card.",
+        "项目还没有验收命令，合入 {branch} 前没有东西能检查它。先在项目的设置里填「验收命令」。",
+        "The project has no check command, so nothing would test the result before it goes into {branch}. "
+        "Name one in the project's settings first.",
     ),
     # --- Where a project's code lives (serve_routes/live_runs.py) ---
     "source.node_dir": (
@@ -102,6 +146,39 @@ MESSAGES: dict[str, tuple[str, str]] = {
     "source.not_local": (
         "项目的代码不是从 Broker 所在机器上的目录导入的。{hint}",
         "The project's code was not imported from a directory on the Broker's machine. {hint}",
+    ),
+    "import.no_commits": (
+        "这个 Git 仓库还没有提交，先提交一次。",
+        "This Git repository has no commits yet. Commit once first.",
+    ),
+    "import.detached": (
+        "这个 Git 仓库现在不在任何分支上，先切到一个分支。",
+        "This Git repository is not on a branch. Check out a branch first.",
+    ),
+    "import.timeout": (
+        "读取代码用了超过 {minutes} 分钟，已停止。如果文件夹在网络盘上，先复制到本机再打开。",
+        "Reading the code took more than {minutes} minutes and was stopped. If the folder is on a network drive, copy "
+        "it to this computer first.",
+    ),
+    "import.no_folder": (
+        "这台电脑上没有这个文件夹：{path}",
+        "This computer has no such folder: {path}",
+    ),
+    "import.too_wide": (
+        "这是主目录或者整个磁盘，不能当成一个项目。选里面放代码的那个文件夹。",
+        "This is a home folder or a whole drive, not one project. Choose the folder inside it that holds the code.",
+    ),
+    "import.keys": (
+        "这个文件夹里有密钥文件：{names}",
+        "This folder holds key files: {names}",
+    ),
+    "import.several": (
+        "这个文件夹里有 {count} 个 Git 仓库。",
+        "This folder holds {count} Git repositories.",
+    ),
+    "import.folder_slow": (
+        "这个位置没有回应，可能是断开的网络盘。",
+        "This place does not answer. It may be a disconnected network drive.",
     ),
     "source.plain_files": (
         "项目的代码来自 {path} 里的普通文件（不是 git 仓库），没有分支可{action}。",
@@ -139,11 +216,39 @@ MESSAGES: dict[str, tuple[str, str]] = {
         "服务进程没有图形界面（DISPLAY 未设置），无法弹出终端",
         "The server process has no graphical display (DISPLAY is not set), so it cannot open a terminal",
     ),
+    "terminal.no_resume": (
+        "这种 Agent（{type}）的会话不能在终端里接着用", "A session of this kind of agent ({type}) cannot be continued in a terminal",
+    ),
     "terminal.none": ("没有找到可用的终端程序", "No terminal program was found"),
     "terminal.unsupported": ("{system} 上还不支持弹出终端", "Opening a terminal is not supported on {system} yet"),
     # --- Dispatch and run actions (serve_routes/live_runs.py, ma_broker/scheduling/) ---
     "dispatch.no_verification": (
         "没有验证命令，Harness 无法判定是否通过", "No verification commands: the Harness cannot decide whether the task passed",
+    ),
+    "task_note.empty": ("请写下要对它说的话", "Write what you want to say to it"),
+    "task_note.too_long": ("太长了，最多 {limit} 个字符", "Too long: at most {limit} characters"),
+    "task_note.no_room": (
+        "这个任务的说明已经写满了。等它做完再说，或者开一个新任务。",
+        "This task's request is full. Say it when the agent has finished, or start a new task.",
+    ),
+    "task_note.not_working": (
+        "它刚做完这一轮，这句话还没有发出。看一眼结果，再发一次。",
+        "It has just finished, so this was not sent. Look at the result, then send it again.",
+    ),
+    "task_note.passed_on": ("这句话已经发给它了，不能撤回", "It has already been passed on, so it cannot be taken back"),
+    "dispatch.direct_empty": ("请写下要它做什么", "Say what it should do"),
+    "dispatch.direct_too_long": ("太长了，最多 {limit} 个字符", "Too long: at most {limit} characters"),
+    "dispatch.direct_no_checks": (
+        "这个项目没有验收命令，做完后没有检查。请先设置验收命令，或确认不经检查也可以。",
+        "This project has no check commands, so nothing would test the work. Set them first, or confirm that it may go "
+        "without checks.",
+    ),
+    "dispatch.agent_not_chosen": (
+        "这个对话的设置里没有选 {agent}", "The settings of this conversation leave {agent} out",
+    ),
+    "dispatch.agent_not_on_canvas": (
+        "{agent} 不在这个项目当前的画布上，或者没有连线让它修改这个项目",
+        "{agent} is not on this project's current canvas, or no line there lets it change the project",
     ),
     "dispatch.title_short": ("任务标题至少要 3 个字符", "Task title must be at least 3 characters"),
     "dispatch.no_agent": ("没有选择执行的 Agent（target_agent）", "Missing target_agent"),
@@ -313,6 +418,11 @@ MESSAGES: dict[str, tuple[str, str]] = {
     "brain.turn_timeout": (
         "托管轮次超时未回报，租约已回收", "The managed turn timed out without a report; its lease was reclaimed",
     ),
+    "brain.stood_down": ("已不再规划", "It no longer orchestrates"),
+    "brain.token_ended": (
+        "它已不再规划。在它的卡片上重新打开「也当规划者」", "It no longer orchestrates. Switch “Orchestrates too” on again on its card",
+    ),
+    "brain.handed_over": ("它离线时，对话交给了别的规划者", "Its conversation went to another orchestrator while it was offline"),
     "brain.worker_restarted": (
         "Worker 重启，这一轮被中断，租约已释放", "The Worker restarted and interrupted this turn; its lease was released",
     ),
@@ -321,7 +431,13 @@ MESSAGES: dict[str, tuple[str, str]] = {
         "{failures} turns failed in a row and the circuit breaker is open; switch managed mode on again to resume. "
         "Last failure: {detail}",
     ),
+    "brain.turn_sign_in": (
+        "登录或 API Key 没有被接受，已停下。重新登录后再继续：{detail}",
+        "Its sign-in or API key was not accepted, so it stopped. Sign in again, then let it go on: {detail}",
+    ),
+    "brain.retry_operator": ("已叫醒，再试一次", "Woken; trying once more"),
     "brain.retry_model": ("模型已更换，再试一次", "The model was changed; trying once more"),
+    "brain.retry_balance": ("账户又有余额了，再试一次", "The account has a balance again; trying once more"),
     "brain.turn_failed": (
         "第 {failures} 次失败（{limit} 次熔断）：{detail}", "Failure {failures} (the breaker opens at {limit}): {detail}",
     ),
@@ -339,9 +455,36 @@ MESSAGES: dict[str, tuple[str, str]] = {
         "旧副本删不掉，里面的内容不可用；{reason}",
         "an old copy could not be deleted, and its content must not be used; {reason}",
     ),
-    # --- Phone notifications (ma_broker/scheduling/operator_notify.py) ---
+    # --- Tasks of a project with several code sources (scheduling/task_scope.py, review.py) ---
+    "scope.no_source": (
+        "任务 '{task_id}' 的范围（{paths}）不在任何一个代码来源里。这个项目的文件夹有：{folders}。请让路径以其中一个开头，例如 '{example}'",
+        "The scope of task '{task_id}' ({paths}) lies in none of the project's code sources. Its folders are: {folders}. "
+        "Start the paths with one of them, for example '{example}'",
+    ),
+    "scope.source_removed": (
+        "任务 '{task_id}' 的范围（{paths}）属于已经移出这个项目的代码来源：{removed}。现在的文件夹有：{folders}。"
+        "请把那个来源加回来，或者另发一个新任务",
+        "The scope of task '{task_id}' ({paths}) belongs to a code source that was removed from this project: {removed}. "
+        "Its folders now are: {folders}. Add that source again, or start a new task",
+    ),
+    "review.outside_sources": (
+        "不能验收任务 '{task_id}'：它改了 {count} 个不在任何代码来源里的文件（{files}），这些文件没有地方可以交付。"
+        "请打回，让它把改动放进这些文件夹之一，或删掉这些文件：{folders}",
+        "Task '{task_id}' cannot be accepted: files it changed outside every code source: {count} ({files}). They could be "
+        "delivered nowhere. Reject it and ask for the changes inside one of these folders, or for those files to be removed: "
+        "{folders}",
+    ),
+    "review.sources_unreadable": (
+        "不能验收任务 '{task_id}'：读不到它的分支 {branch}，无法确认改动都在代码来源里。请重试这个任务",
+        "Task '{task_id}' cannot be accepted: its branch {branch} could not be read, so nothing shows that its changes lie "
+        "inside the code sources. Retry the task",
+    ),
+    # --- Notifications on the phone and in Windows (ma_broker/scheduling/operator_notify.py) ---
     "notify.title": ("BrainSwat：{count} 条新消息", "BrainSwat: {count} new"),
     "notify.more": ("还有 {count} 条，打开 Studio 查看", "{count} more in Studio"),
+    "notify.desktop_title": ("{count} 条新消息", "{count} updates"),
+    "notify.desktop_title_in": ("{project}：{count} 条新消息", "{project}: {count} updates"),
+    "notify.desktop_more": ("还有 {count} 条", "{count} more"),
     "notify.test_title": ("BrainSwat：测试消息", "BrainSwat: test message"),
     "notify.test_line": ("收到这条就说明通知已接通", "If you can read this, notifications work"),
     "notify.awaiting_approval": ("计划等你批准：{subject}", "A plan waits for your approval: {subject}"),
@@ -351,6 +494,7 @@ MESSAGES: dict[str, tuple[str, str]] = {
         "waiting now: {waiting})",
     ),
     "notify.review": ("等你验收：{subject}", "Waits for your review: {subject}"),
+    "notify.permission": ("等你同意权限：{subject}", "Waits for your permission: {subject}"),
     "notify.needs_decision": ("等你决定：{subject}", "Needs your decision: {subject}"),
     "notify.merge_conflict": ("合并冲突：{subject}", "Merge conflict: {subject}"),
     "notify.failed_exhausted": ("任务失败，不再重试：{subject}", "Task failed, no retries left: {subject}"),
@@ -395,6 +539,10 @@ MESSAGES: dict[str, tuple[str, str]] = {
     "memory.duplicate": ("这一层已经有一条内容相同的笔记。", "Another note in this layer already says this."),
     "memory.same_layer": ("这条笔记已经在那一层了。", "The note is in that layer already."),
     "memory.no_suggestion": ("这条笔记没有待处理的建议。", "This note has no open suggestion."),
+    "batch.no_base": (
+        "没有记下这个项目的代码是从哪个版本来的，所以列不出这一批的改动。",
+        "The version this project's code came from is not recorded, so the changes of this batch cannot be listed.",
+    ),
     "sync.no_source": ("项目没有可同步的来源。", "The project has no source to sync from."),
     "sync.no_code": ("项目 '{project_id}' 还没有代码", "Project '{project_id}' has no code yet"),
     "sync.busy": ("项目 '{project_id}' 正在同步", "Project '{project_id}' is already syncing"),
@@ -432,11 +580,49 @@ MESSAGES: dict[str, tuple[str, str]] = {
         "Run bswat serve in an ordinary PowerShell terminal on this machine, or run this yourself: {command}",
     ),
     "terminal.started": ("已启动终端尝试连接：{command}", "Started a terminal to connect: {command}"),
+    # --- A project's folder in the file manager (serve_routes/live_folder.py) ---
+    "sign_in.elsewhere": (
+        "只能在运行 BrainSwat 的那台电脑上，用它的浏览器登录", "Signing in works only in a browser on the computer that runs BrainSwat",
+    ),
+    "sign_in.hidden_desktop": (
+        "BrainSwat 运行在看不到的后台桌面上，打不开登录页。请在终端里登录",
+        "BrainSwat runs on a hidden background desktop, so it cannot open the sign-in page. Sign in from a terminal",
+    ),
+    "sign_in.no_browser": ("这台电脑上没有能打开的浏览器", "No browser can be opened on this computer"),
+    "folder.none": ("这个项目没有对应的本机文件夹", "This project has no folder on this computer"),
+    "folder.other_computer": ("文件夹在另一台电脑上", "The folder is on another computer"),
+    "folder.remote_browser": (
+        "只能在运行 BrainSwat 的那台电脑上打开文件夹", "The folder can be opened only on the computer that runs BrainSwat",
+    ),
+    "folder.missing": ("找不到这个文件夹：{path}", "The folder is not there: {path}"),
+    "folder.no_file_manager": ("这台电脑上没有能打开的文件管理器", "No file manager can be opened on this computer"),
+    "folder.notepad": ("记事本", "Notepad"),
+    "folder.no_editor": ("这台电脑上没有找到 VS Code 或 Cursor", "Neither VS Code nor Cursor was found on this computer"),
+    "folder.no_file": (
+        "你的文件夹里没有 {path}。Agent 新写的文件，交付以后才会在那里。",
+        "{path} is not in your folder. A file an agent added gets there when it is delivered.",
+    ),
+    "folder.editor_failed": ("没能打开 {editor}：{error}", "Could not open {editor}: {error}"),
+    "folder.failed": ("没能打开文件管理器：{error}", "Could not open the file manager: {error}"),
+    # --- Choosing a folder in the system's own dialog (serve_routes/live_open_folder.py) ---
+    "folder_dialog.title": ("选择项目文件夹", "Choose the project's folder"),
+    "folder_dialog.choose": ("选这个文件夹", "Choose this folder"),
+    "folder_dialog.remote": (
+        "只能在运行 BrainSwat 的那台电脑上打开选文件夹的窗口",
+        "The window for choosing a folder opens only on the computer that runs BrainSwat",
+    ),
+    "folder_dialog.none": ("这台电脑没有能用的选文件夹窗口", "This computer has no window for choosing a folder"),
+    "folder_dialog.open": ("选文件夹的窗口已经打开了，在别的窗口后面找一下", "The window for choosing a folder is open already. Look behind the other windows"),
+    "folder_dialog.failed": ("没能打开选文件夹的窗口：{error}", "The window for choosing a folder did not open: {error}"),
     # --- Probes: agent cards (ma_studio/prober.py) and envs from a Worker (ma_worker/env_mcp.py) ---
     "probe.unhosted": ("没有 Worker 托管环境 '{env_id}'，请把它绑定到一个 Worker", "No Worker hosts env '{env_id}'; bind it to a Worker"),
     "probe.worker_timeout": (
-        "拨号超时：Worker `{node_id}` 未在 {seconds}s 内回报结果（请确认该 Worker 在线并已升级）",
-        "Dial timed out: Worker `{node_id}` did not report within {seconds}s (check that it is online and up to date)",
+        "现在没法检查：Worker `{node_id}` 在 {seconds} 秒内没有回答，请看看那台电脑是否在线",
+        "It could not be checked now: Worker `{node_id}` did not answer within {seconds} s. See whether its computer is online",
+    ),
+    "probe.worker_failed": (
+        "现在没法检查：Worker `{node_id}` 没能完成这次检查（{reason}）",
+        "It could not be checked now: Worker `{node_id}` could not carry out the check ({reason})",
     ),
     "probe.bad_port": ("无效端口: {port}", "Invalid port: {port}"),
     "probe.no_host": ("未配置主机地址", "No host address configured"),
@@ -484,9 +670,502 @@ MESSAGES: dict[str, tuple[str, str]] = {
     "probe.env.docker_error": ("Docker 探活异常: {error}", "Docker probe error: {error}"),
     "probe.env.no_host": ("未填写主机地址 / IP", "No host address or IP filled in"),
     "probe.env.ssh_ok": ("SSH 免密认证通过 ({via})", "SSH key authentication works ({via})"),
+    "probe.env.no_ssh": ("这台电脑上没有 ssh 程序", "This computer has no ssh program"),
+    "probe.env.login.denied": (
+        "能连上 {target}，但登录被拒绝：它不认这台电脑的密钥",
+        "{target} answers but refuses the login: it accepts none of this computer's keys",
+    ),
+    "probe.env.login.too_many_keys": (
+        "能连上 {target}，但登录被拒绝：试过的密钥太多，请在 ~/.ssh/config 里指定用哪一把",
+        "{target} answers but refuses the login after too many keys: name the one to use in ~/.ssh/config",
+    ),
+    "probe.env.login.key_permissions": (
+        "登录 {target} 失败：别的用户也能读私钥文件，所以 ssh 不用它",
+        "The login to {target} failed: other users can read the private key file, so ssh does not use it",
+    ),
+    "probe.env.login.host_key": (
+        "登录 {target} 失败：它的主机密钥和这台电脑在 ~/.ssh/known_hosts 里记下的不一样",
+        "The login to {target} failed: its host key is not the one this computer has noted in ~/.ssh/known_hosts",
+    ),
+    "probe.env.login.jump_denied": (
+        "连不上 {target}：中间那台服务器拒绝了登录", "{target} cannot be reached: the server in between refuses the login",
+    ),
+    "probe.env.login.unknown_name": ("连不上 {target}：找不到这个名字的地址", "{target} cannot be reached: the name has no address"),
+    "probe.env.login.refused": (
+        "连不上 {target}：它拒绝连接，那里可能没有运行 SSH 服务",
+        "{target} cannot be reached: it refuses the connection, so there may be no SSH server running",
+    ),
+    "probe.env.login.silent": ("连不上 {target}：它没有回答", "{target} cannot be reached: it does not answer"),
+    "probe.env.login.closed": (
+        "登录 {target} 失败：还没登录，连接就断了", "The login to {target} failed: the connection was closed before it",
+    ),
+    "probe.env.login.slow": ("登录 {target} 失败：10 秒内没有完成", "The login to {target} failed: it took longer than 10 s"),
+    "probe.env.login.no_shell": (
+        "能登录 {target}，但它没有执行测试命令", "{target} accepts the login but did not run the test command",
+    ),
+    "probe.env.login.other": ("登录 {target} 失败：{error}", "The login to {target} failed: {error}"),
+    # The next two are only sent by Workers older than 0.6.0.
     "probe.env.ssh_denied": ("⚠️ SSH 免密未通 ({target}: {error})", "⚠️ SSH key authentication failed ({target}: {error})"),
     "probe.env.ssh_error": ("⚠️ SSH 检测异常 ({error})", "⚠️ SSH check error ({error})"),
     "probe.env.unsupported": ("暂不支持的环境类型: {env_type}", "Unsupported environment type: {env_type}"),
+    # --- Several code sources in one project (scheduling/source_items.py, serve_routes/live_sources.py) ---
+    "folder.several": (
+        "这个项目的代码来自几个地方，没有单独一个文件夹", "This project's code comes from several places, not one folder",
+    ),
+    "project.archive_open_delivery": (
+        "这个项目还有没完成的交付，请先完成或取消它", "This project has an unfinished delivery; finish or cancel it first",
+    ),
+    "sources.one_only": (
+        "这个项目的代码来自几个地方，这个操作只适用于只有一个来源的项目",
+        "This project's code comes from several places; this works only for a project with one source",
+    ),
+    "sources.pr_per_source": (
+        "这个项目的代码来自几个地方，请分别设置每个来源的 PR",
+        "This project's code comes from several places; set up pull requests for each source",
+    ),
+    "sources.not_found": ("没有这个代码来源", "There is no such code source"),
+    "sources.folder_no_pr": (
+        "普通文件夹没有 PR：交付时直接写回文件", "A plain folder has no pull requests: delivery writes the files back",
+    ),
+    "sources.at_least_two": ("至少要有两个来源", "At least two sources are needed"),
+    "sources.last_one": ("不能移除最后一个来源", "The last source cannot be removed"),
+    "sources.delivery_open": (
+        "有一次交付还没完成，请先完成或取消它", "A delivery is not finished; finish or cancel it first",
+    ),
+    "sources.same_place": ("'{place}' 出现了两次", "'{place}' is listed twice"),
+    "sources.bad_place": (
+        "请填写文件夹的完整路径，或不带用户名和令牌的 Git 地址",
+        "Give a folder's full path, or a Git address without a user name or token",
+    ),
+    "sources.bad_branch": ("分支名不可用：{branch}", "This branch name cannot be used: {branch}"),
+    "sources.name_empty": ("请填写文件夹名", "Enter a folder name"),
+    "sources.name_long": ("文件夹名最多 {max} 个字符", "A folder name can have at most {max} characters"),
+    "sources.name_characters": (
+        "文件夹名里不能有这个字符：{character}", "A folder name cannot contain this character: {character}",
+    ),
+    "sources.name_edge": (
+        "文件夹名不能以空格或“-”开头，也不能以空格或“.”结尾",
+        "A folder name cannot start with a space or '-', or end with a space or '.'",
+    ),
+    "sources.name_reserved": (
+        "'{name}' 是系统或 Git 保留的名字，请换一个", "'{name}' is reserved by the system or by Git; choose another name",
+    ),
+    "sources.name_taken": (
+        "已经有叫 '{name}' 的文件夹（不分大小写）", "There is already a folder called '{name}' (upper and lower case count as the same)",
+    ),
+    "sources.why.nowhere": (
+        "代码是推送进来的，没有可以交付的地方", "The code was pushed here, so there is nowhere to deliver it to",
+    ),
+    "sources.why.no_record": ("还没有记录代码来自哪里", "Where the code came from is not recorded"),
+    "sources.why.land": ("检查通过后合入 {branch}", "Merged into {branch} once the checks pass"),
+    "sources.why.node_export": ("送回它所在的那台电脑", "Taken back to the computer it came from"),
+    "sources.why.write_back": ("普通文件夹：改动直接写回文件", "A plain folder: the changes are written back to its files"),
+    "sources.why.missing": ("找不到这个文件夹：{path}", "The folder is not there: {path}"),
+    "sources.why.now_git": (
+        "打开时是普通文件夹，现在是 Git 仓库了：{path}", "It was opened as a plain folder and is a Git repository now: {path}",
+    ),
+    "sources.why.pull_request": ("向 {repository} 提一个 PR", "Opens a pull request in {repository}"),
+    "sources.why.pr_off": ("这个来源关掉了 PR，改为写到新分支", "Pull requests are off for this source, so it gets a new branch"),
+    "sources.why.not_github": ("它不在 GitHub 上，所以写到新分支", "It is not on GitHub, so it gets a new branch"),
+    "sources.why.not_connected": ("还没有连接 GitHub，所以写到新分支", "GitHub is not connected, so it gets a new branch"),
+    "sources.why.no_credential": ("还没有 {host} 的登录或令牌", "There is no login or token for {host} yet"),
+    "sources.why.at_delivery": (
+        "交付时才能确定：如果 {repository} 已有本地分支的提交，就提 PR，否则写到本地新分支",
+        "Known only at delivery: a pull request if {repository} already has the local branch's commits, else a new local branch",
+    ),
+    # --- Permission levels (scheduling/task_permission.py) ---
+    "permission.full_needs_confirm": (
+        "这会让它不受限制地使用这台电脑，需要你再确认一次", "This lets the agent use this computer without limits; confirm it once more",
+    ),
+    "permission.which_project": (
+        "请说明是哪个项目（需要 project_id）：Agent 能做到哪一步，每个项目分别设置",
+        "Say which project (project_id is required): how much an agent may do is set for each project",
+    ),
+    "permission.unknown_project": ("没有项目 '{project_id}'", "There is no project '{project_id}'"),
+    "permission.not_waiting": ("这个任务已经不在等你同意了", "This task is not waiting for your permission any more"),
+    "permission.at_ceiling": (
+        "它要的没有超过这个 Agent 的上限，不需要调低", "The task asks for no more than this agent may do, so there is nothing to lower",
+    ),
+    "permission.stays_read_only": (
+        "这个任务只看不改，中途不能放宽。要改代码，请另派一个任务",
+        "This task only looks and changes nothing, and that cannot change midway. For work that changes files, start another task",
+    ),
+    "permission.stays_writable": (
+        "这个任务要改代码，中途不能变成只看不改", "This task changes files; it cannot become one that only looks midway",
+    ),
+    # --- Reading the places code comes from (scheduling/source_places.py, serve_routes/live_source_imports.py) ---
+    "places.of_folder": ("{folder}：{reason}", "{folder}: {reason}"),
+    "places.not_synced": ("什么都没有改。{reasons}", "Nothing was changed. {reasons}"),
+    "places.not_opened": ("项目没有打开，什么都没有留下。{reason}", "The project was not opened, and nothing of it was kept. {reason}"),
+    "places.stopped": ("BrainSwat 中途停了，请再打开一次。", "BrainSwat stopped in the middle. Open the project again."),
+    "places.too_slow": ("用了太久，已停止。", "It took too long and was stopped."),
+    "places.internal": ("出了意外的错误（{error}）。", "Something unexpected went wrong ({error})."),
+    "places.kept_moving": (
+        "同步时项目一直在变，什么都没有改。请再试一次。", "The project kept changing during the sync. Nothing was changed; try again.",
+    ),
+    "places.up_to_date": ("每个来源的最新代码都已经在项目里了。", "The project has the newest code of every source."),
+    "places.ask_host": ("同步时才会去看远端有没有新代码。", "The remote repository is asked for new code only when you sync."),
+    "places.name_needed": ("请给项目起个名字（最多 120 个字符）。", "Give the project a name (at most 120 characters)."),
+    "places.list_needed": ("请列出要打开的地方。", "List the places to open."),
+    "places.too_many": ("一个项目最多 {max} 个来源。", "A project can have at most {max} sources."),
+    "places.key_needed": ("缺少 idempotency_key。", "An idempotency_key is needed."),
+    "places.key_used": (
+        "这个 idempotency_key 已经用来打开过别的来源，请换一个。", "This idempotency_key was used to open other sources; take a new one.",
+    ),
+    "places.no_job": ("没有这个打开任务，或者它的记录已经清掉了。", "There is no such job, or its record is gone."),
+    "places.other_computer": (
+        "现在只能把 BrainSwat 所在这台电脑上的文件夹和 Git 地址放在一起打开，别的电脑上的还不行。",
+        "Only folders on the computer that runs BrainSwat and Git addresses can be opened together, not ones on another computer yet.",
+    ),
+    "places.unreadable": ("读不了这个地方：{error}", "This place cannot be read: {error}"),
+    "places.git_failed": ("Git 没有成功：{detail}", "Git failed: {detail}"),
+    "places.not_git": ("打开时是 Git 仓库，现在不是了：{path}", "It was opened as a Git repository and is none now: {path}"),
+    "places.no_branch": ("没有这个分支：{branch}", "There is no branch called {branch}"),
+    "places.empty": ("里面没有可以打开的文件。", "There are no files in it to open."),
+    "places.shallow": (
+        "这个仓库只有一部分历史（浅克隆）。先在里面运行 git fetch --unshallow。",
+        "This repository holds only a part of its history (a shallow clone). Run git fetch --unshallow in it first.",
+    ),
+    "places.partial": (
+        "这个仓库缺一部分内容（部分克隆），请换一份完整的克隆。",
+        "This repository does not hold all of its files (a partial clone). Use a full clone.",
+    ),
+    "places.sha256": ("这个仓库用的是 SHA-256 格式，暂时不支持。", "This repository uses the SHA-256 format, which is not supported yet."),
+    "places.replaced": (
+        "这个仓库用 git replace 或 grafts 改动过历史，和别处的副本对不上。请换一份正常的克隆。",
+        "This repository's history was altered with git replace or grafts, so it differs from other copies. Use an ordinary clone.",
+    ),
+    "places.own_data": (
+        "这个文件夹和 BrainSwat 自己的数据放在一起，不能打开。", "This folder overlaps BrainSwat's own data and cannot be opened.",
+    ),
+    "places.too_big": (
+        "文件太多或太大：{files} 个文件、{megabytes} MB，上限是 {max_files} 个、{max_megabytes} MB。把依赖和构建产物写进 .gitignore 再试。",
+        "Too many or too large files: {files} files, {megabytes} MB; the limit is {max_files} files and {max_megabytes} MB. "
+        "Add dependencies and build output to .gitignore and try again.",
+    ),
+    "places.rewritten": (
+        "它的 {branch} 分支的历史被改写了（强制推送），以前拿过的提交已经不在里面。把分支恢复，或者重新打开一个项目。",
+        "The history of its branch {branch} was rewritten (a forced push): commits taken before are gone from it. Restore the "
+        "branch, or open a new project.",
+    ),
+    "places.amended": (
+        "{branch} 分支改写过以前的提交：文件按现在的来，旧提交仍留在项目的历史里。",
+        "Earlier commits of {branch} were rewritten: its files are taken as they are now, and the old commits stay in the project's history.",
+    ),
+    "places.went_back": (
+        "{branch} 分支退回到了更早的提交，项目里保留较新的代码。", "{branch} went back to an earlier commit; the project keeps the newer code.",
+    ),
+    "places.uncommitted": (
+        "有 {count} 处改动还没提交，不会带进来。", "Changes that are not committed will not come along ({count}).",
+    ),
+    "places.submodules": (
+        "里面有 {count} 个子模块（{names}），它们的文件不会带进来。", "It has submodules ({count}: {names}); their files will not come along.",
+    ),
+    "places.lfs": (
+        "用了 Git LFS：大文件的内容不会带进来，只有指向它们的小文件。",
+        "It uses Git LFS: the large files themselves will not come along, only the small files that point to them.",
+    ),
+    "places.macros": (
+        "最外层的 .gitattributes 里定义了 [attr] 宏，放进子文件夹后不起作用。",
+        "Its top .gitattributes defines [attr] macros, which do not work once it lies in a folder.",
+    ),
+    "places.nested": (
+        "里面有 {count} 个 Git 仓库（{names}）。它们的文件会一起带进来，但没有历史；想保留历史，就把每个仓库单独加进来。",
+        "It holds Git repositories ({count}: {names}). Their files come along without history; to keep it, add each repository as a place of its own.",
+    ),
+    "places.keys": (
+        "里面有密钥文件（{names}）。它们会留在原处，不带进项目。",
+        "It holds key files ({names}). They stay where they are and out of the project.",
+    ),
+    "places.invalid_address": (
+        "请填写 https:// 开头的 Git 地址，或这台电脑上文件夹的完整路径。不支持 SSH 地址。",
+        "Give a Git address that starts with https://, or a folder's full path on this computer. SSH addresses are not supported.",
+    ),
+    "places.credential_in_address": (
+        "地址里不要带用户名和令牌，请另外连接账号或保存令牌。", "Leave the user name and token out of the address; connect an account or save a token instead.",
+    ),
+    "places.auth_required": (
+        "{host} 不让未登录的人看这个仓库：它是私有的（先连接账号或保存令牌），或者地址写错了。",
+        "{host} does not show this repository without a login: it is private (connect an account or save a token first), or the address is wrong.",
+    ),
+    "places.auth_failed": (
+        "{host} 拒绝了保存的令牌：它不对、过期了，或者没有这个仓库的权限。",
+        "{host} refused the saved token: it is wrong, expired, or has no access to this repository.",
+    ),
+    "places.login_no_access": (
+        "你在 {host} 的登录看不到这个仓库。把它加进允许访问的仓库，或者检查地址。",
+        "Your login at {host} cannot reach this repository. Add it to the repositories it may reach, or check the address.",
+    ),
+    "places.login_reconnect": ("你在 {host} 的登录过期了，请重新连接。", "Your login at {host} has expired. Connect it again."),
+    "places.not_found": ("这个地址没有仓库，或者你没有权限。", "There is no repository at this address, or you have no access to it."),
+    "places.this_address": ("这个地址", "This address"),
+    "places.unreachable": ("连不上 {host}。", "{host} could not be reached."),
+    "places.timeout": ("{host} 太久没有回应，已停止。", "{host} took too long to answer and was stopped."),
+    "places.empty_repository": ("这个仓库还没有任何提交。", "This repository has no commits yet."),
+    "places.branch_required": ("这个仓库没有默认分支，请写明用哪个分支。", "This repository names no default branch; say which branch to use."),
+    "places.protocol_rewritten": (
+        "这台电脑的 Git 设置（url.<地址>.insteadOf）把 {host} 改成了别的协议。请去掉那条设置。",
+        "This computer's Git settings (url.<base>.insteadOf) send {host} to another protocol. Remove that setting.",
+    ),
+    # --- The Node.js of the agents that come from npm (ma_worker/discovery.py, private_node.py) ---
+    "node.old": (
+        "{agent} 需要 Node.js {wanted}，这台电脑上的是 {found}。点它的「安装」，BrainSwat 会给它配一份自己的 Node.js",
+        "{agent} needs Node.js {wanted}; this computer has {found}. Press Install beside it: BrainSwat gets it a Node.js "
+        "of its own.",
+    ),
+    "node.missing": (
+        "{agent} 需要 Node.js {wanted}，这台电脑上没有。点它的「安装」，BrainSwat 会给它配一份自己的 Node.js",
+        "{agent} needs Node.js {wanted}, and this computer has none. Press Install beside it: BrainSwat gets it a Node.js "
+        "of its own.",
+    ),
+    "node.old_by_hand": (
+        "{agent} 需要 Node.js {wanted}，这台电脑上的是 {found}。请从 https://nodejs.org 更新 Node.js，再重启 BrainSwat",
+        "{agent} needs Node.js {wanted}; this computer has {found}. Update Node.js from https://nodejs.org, then "
+        "restart BrainSwat.",
+    ),
+    "node.missing_by_hand": (
+        "{agent} 需要 Node.js {wanted}，这台电脑上没有。请从 https://nodejs.org 安装，再重启 BrainSwat",
+        "{agent} needs Node.js {wanted}, and this computer has none. Install it from https://nodejs.org, then "
+        "restart BrainSwat.",
+    ),
+    "node.comes_along": (
+        "没有安装。安装时 BrainSwat 会给它配一份自己的 Node.js",
+        "Not installed. Installing it also gets it a Node.js of its own.",
+    ),
+    # --- DeepSeek Harness (ma_worker/adapters/dsh_adapter.py) ---
+    "dsh.login": (
+        "DeepSeek Harness 没有登录。请在运行它的电脑上执行 dsh web，在打开的网页里登录 DeepSeek 或保存 API Key",
+        "DeepSeek Harness is not signed in. On its computer, run `dsh web` and sign in to DeepSeek or save an API key on "
+        "the page it opens.",
+    ),
+    "dsh.login_refused": (
+        "DeepSeek 不接受现在的登录或 API Key。请在运行它的电脑上执行 dsh web，在打开的网页里重新登录或换一个 Key",
+        "DeepSeek refused the sign-in or API key. On its computer, run `dsh web` and sign in again or save a valid key on "
+        "the page it opens.",
+    ),
+    "dsh.balance": (
+        "DeepSeek 账户没有余额了。请到 https://platform.deepseek.com/top_up 充值，几分钟内会自己接着做；没有的话点「继续」",
+        "The DeepSeek account has no balance left. Top it up at https://platform.deepseek.com/top_up: work goes on by "
+        "itself within a few minutes. If it does not, press Resume.",
+    ),
+    "dsh.outdated": (
+        "DeepSeek 要求更新版本的 DeepSeek Harness。请在运行它的电脑上更新",
+        "DeepSeek asks for a newer DeepSeek Harness. Update it on its computer.",
+    ),
+    "dsh.sandbox": (
+        "DeepSeek Harness 在这台电脑上没有可用的沙箱，所以不执行任何命令。Linux 上请安装 bubblewrap，或者把它的权限设为「完全放开」",
+        "DeepSeek Harness has no working sandbox on this computer, so it runs no command at all. On Linux, install "
+        "bubblewrap; or set its permission to “No limits”.",
+    ),
+    "dsh.sandbox_planner": (
+        "DeepSeek Harness 在这台电脑上没有可用的沙箱，不能执行只读命令，所以不能规划。Linux 上请安装 bubblewrap，或者换一个 Agent 规划",
+        "DeepSeek Harness has no working sandbox on this computer, so it cannot run read-only commands and cannot plan. On "
+        "Linux, install bubblewrap; or let another agent plan.",
+    ),
+    "dsh.model": (
+        "DeepSeek Harness 不接受给它设的模型或思考强度：{reason}",
+        "DeepSeek Harness rejects the model or effort set for it: {reason}",
+    ),
+    "dsh.provider": ("DeepSeek 没有正常回应：{reason}", "DeepSeek did not answer properly: {reason}"),
+    "dsh.stopped": ("DeepSeek Harness 停下了：{reason}", "DeepSeek Harness stopped: {reason}"),
+    "dsh.no_result": (
+        "DeepSeek Harness 没有给出结果就结束了（退出码 {code}）", "DeepSeek Harness ended without a result (exit code {code}).",
+    ),
+    "dsh.env_file": (
+        "DeepSeek Harness 不在这个目录里启动：目录里的 .env 设了 {name}，它只接受启动它的环境来设这个变量",
+        "DeepSeek Harness does not start here: the .env file in this directory sets {name}, which it accepts only from "
+        "the environment it is started in.",
+    ),
+    "dsh.no_broker": (
+        "它的 BrainSwat 工具（ma-broker）没有启动，所以这一轮没有运行。请重新把它设为规划者",
+        "It could not start its BrainSwat tools (ma-broker), so the turn was not run. Activate it as the orchestrator again.",
+    ),
+    "dsh.new_session": (
+        "它原来的会话接不上了，这一轮用一个新会话", "Its session cannot be continued; this turn runs in a new one",
+    ),
+    "dsh.not_activated": (
+        "它在这台电脑上还不是规划者，请先把它设为规划者", "It is not activated as an orchestrator on this computer yet: activate it first.",
+    ),
+    "dsh.tools_down": (
+        "{server} 的工具没有启动，这一次用不了", "The tools of {server} did not start; this run goes without them.",
+    ),
+    # --- WorkBuddy (ma_worker/workbuddy.py) ---
+    "workbuddy.login": (
+        "WorkBuddy 没有登录，或者登录已经失效。请在运行它的电脑上打开终端，执行 codebuddy，选择站点，再在打开的网页里登录",
+        "WorkBuddy is not signed in, or its sign-in no longer works. On its computer, run `codebuddy` in a terminal, choose "
+        "a site and sign in on the page it opens.",
+    ),
+    "workbuddy.credit": (
+        "WorkBuddy 账户的 credits 用完了。请在 WorkBuddy 的网站上查看或补充，再继续",
+        "The WorkBuddy account has no credits left. Check or add credits on WorkBuddy's website, then go on.",
+    ),
+    "workbuddy.desktop_only": (
+        "这台电脑上有 WorkBuddy 桌面应用，但它自带的命令行不能接任务。请再安装 WorkBuddy 的命令行",
+        "The WorkBuddy desktop app is on this computer, but the command line inside it cannot take tasks. Install "
+        "WorkBuddy's own command line too.",
+    ),
+    # --- Pairing over Tailscale (serve_routes/live_tailnet.py) ---
+    "tailnet.off": ("请先启用 Tailscale 配对", "Switch on pairing over Tailscale first"),
+    "tailnet.userspace": (
+        "这台电脑上的 Tailscale 用的是 userspace 网络，分不清连接来自哪台电脑，所以不能启用",
+        "Tailscale on this computer uses userspace networking, which hides which computer a connection comes from, so "
+        "this cannot be switched on",
+    ),
+    "tailnet.request_over": (
+        "这个请求已经结束或已经处理过了。需要的话，在那台电脑上再点一次「加入」",
+        "This request has ended or was already answered. If needed, press Join on that computer again",
+    ),
+    "tailnet.not_joined": ("这台电脑没有加入它", "This computer has not joined it"),
+    "tailnet.join.gone": ("在你的 Tailscale 网络里找不到这台电脑了", "That computer is no longer in your Tailscale network"),
+    "tailnet.join.asking": ("正在请求加入一台电脑，请先等它结束或取消", "A request to join is already open; wait for it or cancel it first"),
+    "tailnet.join.already_joined": ("已经加入这台电脑了", "This computer has already joined it"),
+    "tailnet.join.other_user": ("只能加入用同一个 Tailscale 账号的电脑", "Only computers with the same Tailscale account can be joined"),
+    "tailnet.join.offline": ("那台电脑现在不在线", "That computer is offline now"),
+    "tailnet.update_there": (
+        "请在那台电脑上更新 BrainSwat", "Update BrainSwat on that computer",
+    ),
+    # --- Delivering to several code sources (scheduling/deliveries.py, serve_routes/live_deliveries.py) ---
+    "sources.why.not_there": (
+        "{repository} 的 {branch} 分支还没有本地的全部提交，所以写到本地新分支",
+        "{repository} does not have all commits of the local branch {branch} yet, so the work goes to a new local branch",
+    ),
+    "sources.why.no_access": (
+        "当前的 GitHub 登录访问不到 {repository}，所以写到本地新分支",
+        "The GitHub login cannot reach {repository}, so the work goes to a new local branch",
+    ),
+    "delivery.unchanged": ("没有改动", "Nothing changed"),
+    "delivery.not_several": (
+        "这个操作只适用于代码来自几个地方的项目", "This works only for a project whose code comes from several places",
+    ),
+    "delivery.not_found": ("没有这次交付", "There is no such delivery"),
+    "delivery.bad_key": ("请求里缺少有效的 idempotency_key", "The request needs a valid idempotency_key"),
+    "delivery.no_code": ("项目还没有代码", "The project has no code yet"),
+    "delivery.archived": ("项目已归档，请先恢复它", "The project is archived; restore it first"),
+    "delivery.work_open": (
+        "“{title}”还没做完，请等它完成或先取消它", "“{title}” is not finished; wait for it or cancel it first",
+    ),
+    "delivery.sync_open": (
+        "正在同步，请等它完成再交付", "A sync is running; deliver once it is done",
+    ),
+    "conversation.planner_in_batch": (
+        "这一批还没做完。做完或停止后，才能换规划者", "Its batch is not finished. Another orchestrator can take over once it is done or stopped",
+    ),
+    "conversation.planner_answering": (
+        "规划者正在回答，等它答完再换", "Its orchestrator is answering right now; change it afterwards",
+    ),
+    "delivery.sync_conflict": (
+        "最新代码和 Agent 的改动有冲突，先处理冲突", "The newest code conflicts with the agents' changes; settle that first",
+    ),
+    "delivery.no_checks": (
+        "没有设置检查命令，不能交付。请先在项目设置里填写",
+        "No check commands are set, so nothing can be delivered. Add them in the project's settings first",
+    ),
+    "delivery.missing_folder": (
+        "这些来源的文件在项目里已经全部没有了，不能交付：{folders}。请先恢复其中的文件",
+        "These sources have no files left in the project, so nothing can be delivered: {folders}. Restore their files first",
+    ),
+    "delivery.stray": (
+        "这些文件不属于任何一个来源，没有地方可以交付：{paths}。请把它们移进某个来源的文件夹，或删掉",
+        "These files belong to none of the sources, so there is nowhere to deliver them: {paths}. Move them into a source's folder or delete them",
+    ),
+    "delivery.same_repository": (
+        "“{one}”和“{other}”是同一个仓库：{repository}。一个仓库只能交付一次；可以关掉其中一个本地来源的 PR",
+        "“{one}” and “{other}” lead to the same repository: {repository}. One repository can be delivered to only once; "
+        "you can turn pull requests off for the local one",
+    ),
+    "delivery.nothing": ("没有需要交付的改动", "There is nothing to deliver"),
+    "delivery.source": ("{folder}：{reason}", "{folder}: {reason}"),
+    "delivery.stopping": (
+        "上一次交付还在收尾，请稍后再试", "The last delivery is still stopping; try again in a moment",
+    ),
+    "delivery.moved": (
+        "准备交付时项目又有了新的改动，请重新交付", "The project changed while the delivery was being prepared; deliver again",
+    ),
+    "delivery.unreadable": ("读取项目代码时出错", "The project's code could not be read"),
+    "delivery.warn_names": (
+        "每个 PR 里都会写出这次交付的其他仓库的名字和链接。如果其中有私有仓库，它的名字可能会出现在公开的 PR 里",
+        "Each pull request names and links the other repositories of this delivery. If one of them is private, its name "
+        "may show in a public pull request",
+    ),
+    "delivery.warn_mixed": (
+        "公开仓库的 PR 里会出现私有仓库的名字：{private}", "The pull requests in public repositories name these private ones: {private}",
+    ),
+    "delivery.warn_rewritten": (
+        "“{folder}”的历史被改写过，交付里仍会带着改写前的旧提交（文件内容是对的）",
+        "The history of “{folder}” was rewritten; the delivery still carries the old commits (the files are right)",
+    ),
+    "delivery.preparing": ("正在准备：查看每个来源", "Getting ready: looking at every source"),
+    "delivery.checking": ("正在运行检查", "Running the checks"),
+    "delivery.publishing": ("检查已通过，正在交付", "The checks passed; delivering"),
+    "delivery.delivered": ("已全部交付", "Everything is delivered"),
+    "delivery.partial": (
+        "已送出：{done}。还没有送完：{left}。可以重试剩下的部分", "Sent: {done}. Not finished: {left}. You can retry the rest",
+    ),
+    "delivery.partial_unknown": (
+        "不能确定是否已送到：{left}。请重试", "It is not certain whether this arrived: {left}. Try again",
+    ),
+    "delivery.cancelled": ("已取消，没有交付任何内容", "Cancelled; nothing was delivered"),
+    "delivery.cancelled_some": (
+        "已取消。已经送出的保持原样：{done}", "Cancelled. What was already sent stays as it is: {done}",
+    ),
+    "delivery.cancelled_unknown": (
+        "取消时正在送出，可能已经送到：{names}", "Being sent when it was cancelled, so it may have arrived: {names}",
+    ),
+    "delivery.nothing_sent": ("没有交付任何内容", "Nothing was delivered"),
+    "delivery.not_partial": ("这次交付没有可以重试的部分", "This delivery has nothing left to retry"),
+    "delivery.ended": ("这次交付已经结束", "This delivery has already ended"),
+    "delivery.look_failed": ("没能查看 {folder}：{reason}", "Could not look at {folder}: {reason}"),
+    "delivery.sources_moved": (
+        "这些地方有新的改动，还没拿进来：{folders}。请先拿最新代码，再交付",
+        "There are changes that have not been fetched yet: {folders}. Get the newest code first, then deliver",
+    ),
+    "delivery.source_moved": ("有新的改动，还没拿进来", "It has changes that have not been fetched yet"),
+    "delivery.no_computer": (
+        "没有在线的电脑可以运行检查", "No computer is online to run the checks",
+    ),
+    "delivery.check_failed": ("检查没有通过：{names}", "The checks did not pass: {names}"),
+    "delivery.check_empty": ("没有任何检查真正运行过", "None of the checks actually ran"),
+    "delivery.check_not_run": ("检查没能运行：{detail}", "The checks could not run: {detail}"),
+    "delivery.check_timeout": (
+        "{node} 没有在规定时间内给出检查结果", "{node} gave no check result in time",
+    ),
+    "delivery.timeout": ("用时太长，已停下", "It took too long and was stopped"),
+    "delivery.unexpected": ("出现了意外错误", "Something unexpected went wrong"),
+    "delivery.some_not_ready": ("这些来源还不能交付：{folders}", "These sources cannot be delivered to yet: {folders}"),
+    "delivery.no_login": (
+        "{host} 的登录或令牌不可用，请重新连接或换一个令牌", "The login or token for {host} does not work; connect again or set another token",
+    ),
+    "delivery.no_access": (
+        "{host} 的登录访问不到 {repository}，或没有写入权限", "The login for {host} cannot reach {repository} or may not write to it",
+    ),
+    "delivery.unreachable": ("连不上 {host}", "Could not reach {host}"),
+    "delivery.base_gone": ("{repository} 里已经没有分支 {branch}", "{repository} no longer has the branch {branch}"),
+    "delivery.git_failed": ("Git 出错：{detail}", "Git failed: {detail}"),
+    "delivery.github_failed": ("GitHub 没有接受：{detail}", "GitHub did not accept it: {detail}"),
+    "delivery.protected": (
+        "{branch} 是受保护的、正在跟随的或默认的分支，不会往里写", "{branch} is a protected, followed or default branch and is never written",
+    ),
+    "delivery.push_refused": ("对方拒绝了推送：{detail}", "The push was refused: {detail}"),
+    "delivery.foreign_commits": (
+        "分支 {branch} 上有别人加的提交，不会覆盖它们。请先把它们合入 {base} 再同步，或删掉这个分支",
+        "The branch {branch} has commits somebody else added, and they are never overwritten. Merge them into {base} and "
+        "sync, or delete that branch",
+    ),
+    "delivery.checked_out": (
+        "本地仓库正停在分支 {branch} 上，请先切换到别的分支", "The local repository has the branch {branch} checked out; switch to another branch first",
+    ),
+    "delivery.linked_branch": (
+        "本地仓库的分支 {branch} 指向另一个分支，不会往里写", "The local branch {branch} points at another branch and is never written",
+    ),
+    "delivery.folder_changed": (
+        "这些文件在上次同步之后被改过，不会覆盖它们：{paths}。请先拿最新代码，再交付",
+        "These files were changed since the last sync and are never overwritten: {paths}. Get the newest code first, then deliver",
+    ),
+    "delivery.folder_blocked": (
+        "这些不是项目的文件，却占着项目文件的位置：{paths}。请先移开",
+        "These are not the project's, but are in the way of its files: {paths}. Move them first",
+    ),
+    "delivery.write_failed": ("写回文件时出错", "Writing the files back failed"),
 }
 
 

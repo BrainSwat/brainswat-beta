@@ -617,7 +617,7 @@ class HttpApiIntegrationTests(unittest.TestCase):
                     self.assertEqual(health.status_code, 200)
                     self.assertTrue(health.json()["ok"])
 
-                    for path in ("/", "/index.html", "/js/core.js", "/js/bootstrap.js", "/styles.css"):
+                    for path in ("/index.html", "/js/core.js", "/js/bootstrap.js", "/styles.css"):
                         with self.subTest(path=path):
                             response = client.get(path)
                             self.assertEqual(response.status_code, 200)

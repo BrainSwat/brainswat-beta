@@ -6,8 +6,8 @@ questions during the run, so decide what you can and report what you cannot.
 
 ## 1. Boundaries
 
-- Work only in the worktree path given below. Do not touch other directories, other repositories or the network
-  unless the task says so.
+- Work only in the worktree path given below. Do not touch other directories or other repositories unless
+  the task says so, and use the network only for what the task needs.
 - Put temporary files (archives, downloads, scratch output) in `.ma-tmp/` at the worktree root: it is never
   committed. Anything else you leave in the worktree is, and too much of it blocks the push.
 - Read the objective, acceptance criteria, non-goals and context files first. Change only what the task needs:

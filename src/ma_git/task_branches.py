@@ -12,7 +12,9 @@ import subprocess
 from pathlib import Path
 from typing import Iterable
 
-_TASK_TAG = re.compile(r"^\[task:([^\]]+)\]")
+from ma_git.commit_text import TASK_TRAILER
+
+_TASK_TAG = re.compile(r"^\[task:([^\]]+)\]")  # how commits were marked before 0.6.0
 
 
 def _git(bare_repo: Path, *args: str) -> subprocess.CompletedProcess[str]:
@@ -23,9 +25,9 @@ def _git(bare_repo: Path, *args: str) -> subprocess.CompletedProcess[str]:
 
 
 def task_merge_commits(bare_repo: Path, integration_branch: str, task_ids: Iterable[str]) -> dict[str, str]:
-    """The newest commit reachable from the integration branch tagged `[task:<id>]`, for each wanted task.
+    """The newest commit reachable from the integration branch that is marked with the task, for each wanted task.
 
-    The integration merger writes that tag at the start of every merge or squash commit it makes. The whole history is
+    The integration merger marks every merge or squash commit it makes (`commit_text.py`). The whole history is
     searched, not just first parents: syncing the integration branch to `main` leaves earlier task merges on side
     branches, and such a commit's first parent is still the integration head it was merged onto.
     """
@@ -33,15 +35,16 @@ def task_merge_commits(bare_repo: Path, integration_branch: str, task_ids: Itera
     if not wanted:
         return {}
     ref = "refs/heads/" + integration_branch.removeprefix("refs/heads/")
-    log = _git(bare_repo, "log", "--format=%H %s", ref, "--")
+    log = _git(bare_repo, "log", f"--format=%H%x1f%(trailers:key={TASK_TRAILER},valueonly,separator=%x1f)%x1f%s", ref, "--")
     found: dict[str, str] = {}
     if log.returncode != 0:
         return found
-    for line in log.stdout.splitlines():
-        commit, _, subject = line.partition(" ")
-        match = _TASK_TAG.match(subject)
-        if match and match.group(1) in wanted and match.group(1) not in found:
-            found[match.group(1)] = commit
+    for line in log.stdout.rstrip("\n").split("\n"):
+        commit, task_id, *_, subject = line.split("\x1f")
+        if not task_id and (old := _TASK_TAG.match(subject)):
+            task_id = old.group(1)
+        if task_id in wanted:
+            found.setdefault(task_id, commit)
     return found
 
 

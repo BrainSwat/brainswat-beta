@@ -41,6 +41,7 @@ from sqlite3 import Connection
 from typing import Any
 
 from ma_broker.scheduling.common import ACTIONABLE_EVENT_TYPES, StateConflictError, event_decision_fields
+from ma_broker.scheduling.dispatch import _WORKER_STALE_AFTER_SEC
 from ma_broker.scheduling.events import matches_awaited_event
 from ma_broker.scheduling.lifecycle import OPEN_RUN_STATUSES
 from ma_broker.scheduling.task_scope import review_blocks_queued_in_tx
@@ -49,7 +50,7 @@ from ma_core.messages import columns, english, msg, received_json, text as messa
 from ma_core.usage import CONTEXT_DROP_RATIO, add_usage
 
 
-TURN_EXECUTORS = frozenset({"codex", "agy", "claude_code"})
+TURN_EXECUTORS = frozenset({"codex", "agy", "claude_code", "dsh"})
 BRAIN_TURN_TIMEOUT_SEC = 900
 # The lease outlives the Worker's own timeout by enough to report a killed turn before it is reclaimed.
 BRAIN_TURN_LEASE_GRACE_SEC = 120
@@ -89,6 +90,8 @@ CARRIED_MESSAGE_CHARS = 500  # at least; more when CARRIED_CONTEXT_CHARS leaves 
 CARRIED_REPORT_CHARS = 1500
 REVIEW_FETCH_CAPABILITY = "brain.review_fetch"
 CODE_COPY_CAPABILITY = "brain.code_copy"
+# The Worker of a computer that joined this one: it makes a folder of its own for a planner and knows the Broker's address.
+OWN_FOLDER_CAPABILITY = "brain.own_folder"
 # How many of a node's latest turns are searched for the commit a session last got.
 SESSION_TURNS_SEARCHED = 500
 # How a turn's prompt gives the Brain its instructions: the whole text ("inline"), a pointer to the tool that returns
@@ -98,6 +101,30 @@ _SUPERSEDES = (
     "replace any earlier copy in this conversation and any 'Multi-Agent Topology' block that an older version wrote "
     "into an instruction file (CLAUDE.local.md, AGENTS.md, GEMINI.md) in this directory"
 )
+# What a turn is told about words for the operator. After an event turn, whose prompt is all English, planners answered
+# in English and in this system's own terms (0.6.0 trial).
+OPERATOR_WORDS = (
+    "Everything you write to the operator (replies, reports, the last words of a turn) is in the language they write "
+    "in, unless your instructions name one for the project, and in plain words: what was done, what is open, what they "
+    "can do. No tool names, status codes or terms of this system such as DAG, Brain or self-approval."
+)
+# How often a planner speaks. After one task it had said twice that it handed it out, and the same result three times.
+WHEN_TO_SPEAK = (
+    "Speak at most twice for a batch: one or two sentences when you begin it, and its milestone report at the end, which "
+    "the operator reads in the conversation. In between, write only to answer them, or for a question, a risk or a "
+    "changed plan. They see every task live (handed out, at work, checked, accepted, merged): never write to say any of "
+    "that, and never tell the same result twice."
+)
+# The Brain's own acts that the conversation shows as cards.
+_SHOWN_ACTS = (
+    "task.created", "task.accepted", "task.rejected", "task.cancelled", "task.escalated", "run.milestone_report",
+)
+OWN_WORK_WAITS = (
+    "Only the operator may accept what your own agent did, and once its checks have passed it already stands in their "
+    "inbox. Review it and send it back when it is wrong. When it is right, leave it: do not call accept_and_merge_task "
+    "for it, and send no reply just to ask for that. What depends on it waits for them too, so keep tasks for your own "
+    "agent independent of each other where you can."
+)
 UNREAD_REVIEW_REASON = (
     "The change could not be fetched to the Brain's machine, so the Brain cannot have read it: the operator reviews it"
 )
@@ -105,6 +132,24 @@ UNREAD_REVIEW_REASON = (
 
 def _utc_minute(ts: float) -> str:
     return datetime.fromtimestamp(ts, timezone.utc).strftime("%Y-%m-%d %H:%M")
+
+
+_LIMIT_USED_UP = re.compile(r"hit your .{0,40}limit|usage limit|rate.?limit|quota|RESOURCE_EXHAUSTED|credit balance", re.I)
+
+
+def stopped_reason(brain: dict[str, Any]) -> dict[str, Any] | None:
+    """Why a Brain whose breaker is open stopped: the CLI's own words of the last failure, whether they name a used-up
+    limit, and whether its sign-in is what is wrong. None while it is not stopped."""
+    if not brain["managed"] or brain["driver_state"] != "CIRCUIT_OPEN":
+        return None
+    said: dict[str, Any] = {}
+    try:
+        said = json.loads(brain["driver_detail_i18n"])
+        last = said["params"]["detail"]
+    except (TypeError, ValueError, KeyError):
+        last = brain["driver_detail"] or ""
+    reason = re.sub(r"^\w+ exited with code -?\d+: ", "", message_text(last))
+    return {"reason": reason, "limit": bool(_LIMIT_USED_UP.search(reason)), "sign_in": said.get("key") == "brain.turn_sign_in"}
 
 
 def _turn_quota(raw: Any) -> tuple[str, float | None] | None:
@@ -152,17 +197,22 @@ def brain_turn_prompt(
     project_ids: list[str], events: list[dict[str, Any]], last_event_seq: int, *, wake: bool,
     conversation_id: str | None = None, chat: str | None = None, carried: str = "",
     instructions: str | None = None, instructions_delivery: str = "read", turn_project: str | None = None,
-    code_missing: dict[str, str] | None = None,
+    code_missing: dict[str, str] | None = None, direct: bool = False, own_work_waits: bool = False,
+    plan_waits: bool = False,
 ) -> str:
     """Build a managed turn prompt with pending event summaries, decision details, and the cursor.
 
     `turn_project`: the one project this turn is about (its conversation's, or the only project of its events), so
     the turn reads that project's snapshot and not every project's.
 
-    `chat` is set for a conversation without an open run: "full" when the turn may start a proposal itself (a
-    full-auto conversation, answering an operator message), otherwise "propose". `carried`: what a fresh session
-    needs to know of its conversation. `instructions_delivery`: "inline" (with the text in `instructions`), "tool",
-    "read" (this session has the current version) or "none" (no canvas has the Brain's Agent as a Brain).
+    `chat` is set for a conversation without an open run: "start" when the turn answers an operator message and so may
+    start a run itself, otherwise "propose"; and "running" when it answers one while a run is open. `plan_waits`: the
+    conversation is at the suggest level, so nothing the turn submits runs before the operator approves it.
+    `carried`: what a fresh session needs to know of its conversation. `instructions_delivery`: "inline" (with the
+    text in `instructions`), "tool", "read" (this session has the current version) or "none" (no canvas has the
+    Brain's Agent as a Brain).
+    `direct`: the operator dispatched the tasks of the conversation's open run, so the turn only reviews them.
+    `own_work_waits`: the Brain's own agent may do tasks of this turn, and the Brain may not accept them.
     `code_missing`: the projects whose code the Worker is not asked to prepare, and why. The Worker adds the others.
     """
     lines = ["BrainSwat managed Brain turn. You are the Brain here: work as your Brain instructions say."]
@@ -196,16 +246,30 @@ def brain_turn_prompt(
         lines.append(
             f"This turn belongs to operator conversation {conversation_id}; answer its messages with reply_to_operator."
         )
-        if chat == "full":
+        if chat == "start":
             lines.append(
-                "It has no running batch and is full-auto: answer, or set propose_run on your reply to start a run at "
-                "once, then submit its tasks in this turn."
+                "It has no running batch, and you decide what the message calls for. It asks for something to be done, "
+                "also when that is put as a question (\"can you add ...?\"): begin now. Look at the code you need, then say "
+                "in one or two sentences what you will do and set propose_run on that same reply. That starts a run at "
+                "once; submit its tasks in this turn. It wants to know something, thinks aloud or wants to talk something "
+                "over: answer, and start nothing. You cannot tell which: ask, and start nothing."
+            )
+        elif chat == "running":
+            lines.append(
+                "Its batch is still open. When the message asks for more, or for something else, say in one or two "
+                "sentences what you will do and change that batch's tasks (add, cancel, send back), without propose_run. "
+                "When it wants to know something, answer."
             )
         elif chat:
             lines.append(
                 "It has no running batch: do not start runs or add tasks; to start new work, set propose_run on your "
                 "reply and the operator starts it. Reviews, retrying a failed task of its last run, and recording a note "
                 "(remember_note) stay yours."
+            )
+        if plan_waits and chat in ("start", "running"):
+            lines.append(
+                "The operator approves the tasks you submit before any of them runs, so tell them what you suggest, not "
+                "that work has begun."
             )
     if carried:
         lines.append(carried)
@@ -230,26 +294,85 @@ def brain_turn_prompt(
         f"{first} Then act with the ma-broker tools (review, accept, reject, dispatch, reply_to_operator). Do not "
         "edit files.",
     ]
-    if not chat:  # B158: a turn with a run to drive; a conversation without one may not add tasks
+    if direct:
+        lines.append(
+            "The operator dispatched the tasks of the running batch directly to the agents. Review each against the "
+            "`request` in its report, which has everything the operator asked for, then accept it or send it back with feedback. Do not plan and do not add tasks; two are "
+            "allowed: a REVIEW task with review_of, and a fix after the batch's closing check failed."
+        )
+    elif chat in (None, "running"):  # B158: a turn with a run to drive; a conversation without one may not add tasks
         lines.append(
             "Before you end the turn, look at the whole run and not only at these events: when the snapshot's "
             "agents_now shows a free executor and the run has work that does not depend on what is running, dispatch "
             "it now."
         )
+    if own_work_waits:
+        lines.append(OWN_WORK_WAITS)
     lines += [
-        "When you accept the last open task of a run, write its milestone report in this turn and report to the operator "
-        "once: no further turn comes for a run that then completes without problems.",
+        "Write no milestone report for these tasks and do not call reply_to_operator to report them: the operator sees "
+        "each result. End the turn with one short line on what you decided." if direct else
+        "When you accept the last open task of a run, write its milestone report in this turn: no further turn comes for "
+        f"a run that then completes without problems. {WHEN_TO_SPEAK}",
+        OPERATOR_WORDS,
         f"Do not wait for new events: when you have acted, end this turn. The Broker wakes you for the next ones. "
         f"If you call await_events, pass after_event_seq={last_event_seq} and timeout_sec=0.",
         # F55: the turn's last words reach the chat too; after a sent reply they only repeated it (and stay in the
-        # session for every later turn to read).
-        "When you have told the operator the result with reply_to_operator in this turn, end with one short line "
-        "and do not repeat it.",
+        # session for every later turn to read), so they fold in with the steps (`_record_turn_reply_in_tx`).
+        "Once you have replied, reported or changed a task in this turn, its last words are only a note in the log: what "
+        "the operator must know goes into reply_to_operator, so end with one short line and do not repeat it.",
     ]
     return "\n".join(lines)
 
 
 class BrainTurnsMixin:
+    def running_turns(self) -> dict[str, dict[str, Any]]:
+        """What each Brain's running turn is about, for the workbench: its project (None when it is about several),
+        the kinds of events it was started for, and its latest step as its Worker reports it. One line, never a log.
+        A turn on a computer that is not there is left out: nobody knows whether it still runs."""
+        out: dict[str, dict[str, Any]] = {}
+        for row in self.storage.query_all(
+            "SELECT b.brain_id, b.turn_conversation_id, b.turn_steps_json, d.created_at,"
+            " json_extract(d.payload_json, '$.event_seqs') AS seqs"
+            " FROM brains b JOIN node_diagnostics d ON d.diag_id = b.lease_holder"
+            " JOIN worker_nodes w ON w.node_id = d.node_id"
+            " WHERE d.kind = 'brain_turn' AND w.status != 'OFFLINE' AND w.last_seen_at > ?",
+            (time.time() - _WORKER_STALE_AFTER_SEC,),
+        ):
+            seqs = self.storage.loads(row["seqs"], [])
+            events = self.storage.query_all(
+                f"SELECT DISTINCT event_type, project_id FROM events WHERE seq IN ({', '.join('?' for _ in seqs)})"
+                " ORDER BY event_type", tuple(seqs),
+            )
+            with self.storage.transaction() as conn:
+                project_id = self._turn_project_in_tx(conn, row["turn_conversation_id"], events)
+            steps = (shown_turn_steps(self.storage.loads(row["turn_steps_json"], None)) or {}).get("steps")
+            out[row["brain_id"]] = {
+                "project_id": project_id, "about": sorted({event["event_type"] for event in events}),
+                "started_at": row["created_at"], "step": steps[-1] if steps else None,
+            }
+        return out
+
+    def _turn_computer_there(self, diag_id: str) -> bool:
+        return self.storage.query_one(
+            "SELECT 1 FROM node_diagnostics d JOIN worker_nodes w ON w.node_id = d.node_id"
+            " WHERE d.diag_id = ? AND w.status != 'OFFLINE' AND w.last_seen_at > ?",
+            (diag_id, time.time() - _WORKER_STALE_AFTER_SEC),
+        ) is not None
+
+    def turns_at_rest(self) -> dict[str, float]:
+        """The Brains with an open batch and not one task in it that ended their last turn well and have nothing left to
+        read, with when that was: such a batch goes on only when the operator says something."""
+        with self.storage.transaction() as conn:
+            upto = int(conn.execute("SELECT COALESCE(MAX(seq), 0) FROM events").fetchone()[0])
+            return {
+                row["brain_id"]: row["turn_finished_at"] for row in conn.execute(
+                    "SELECT * FROM brains b WHERE managed = 1 AND turn_executor IS NOT NULL AND revoked_at IS NULL"
+                    " AND driver_state = 'IDLE' AND lease_holder IS NULL AND turn_wake = 0 AND turn_failures = 0"
+                    " AND turn_finished_at IS NOT NULL AND EXISTS (SELECT 1 FROM runs r WHERE r.owner_brain_id = b.brain_id"
+                    " AND r.status IN ('PLANNING', 'ACTIVE') AND NOT EXISTS (SELECT 1 FROM tasks t WHERE t.run_id = r.run_id))"
+                ).fetchall() if not self._brain_turn_backlog(conn, dict(row), upto)
+            }
+
     @staticmethod
     def _turn_project_in_tx(conn: Connection, conversation_id: str | None, shown: list[dict[str, Any]]) -> str | None:
         """The one project a turn is about: its conversation's, else the project all its events belong to."""
@@ -260,6 +383,16 @@ class BrainTurnsMixin:
             return row["project_id"] if row else None
         projects = {evt.get("project_id") for evt in shown} - {None, "_global"}
         return projects.pop() if len(projects) == 1 else None
+
+    def _own_work_waits_in_tx(self, conn: Connection, brain: dict[str, Any], project_ids: list[str]) -> bool:
+        """The Brain may not accept its own agent's work, and that agent may get some here or has some in review."""
+        if brain["allow_self_approve"] or brain["self_approve_after_review"]:
+            return False
+        agent_id = self._brain_agent_id(brain["brain_id"])
+        return any(agent_id in self._dispatch_targets(pid, brain["brain_id"]) for pid in project_ids) or conn.execute(
+            "SELECT 1 FROM tasks t JOIN runs r ON r.run_id = t.run_id WHERE r.owner_brain_id = ? AND t.target_agent = ?"
+            " AND t.status = 'IN_REVIEW' LIMIT 1", (brain["brain_id"], agent_id),
+        ).fetchone() is not None
 
     @cached_property
     def _turn_quota_refreshes(self) -> dict[str, _TurnQuotaRefresh]:
@@ -301,6 +434,8 @@ class BrainTurnsMixin:
         """Actionable events after the Brain's turn cursor that are addressed to it or concern a run it owns."""
         brain_id = brain["brain_id"]
         owners: dict[str, Any] = {}
+        threads: dict[str, str | None] = {}
+        planners: dict[str, str | None] = {}
         backlog: list[dict[str, Any]] = []
         for project_id in self.storage.loads(brain["project_ids_json"], []):
             rows = conn.execute(
@@ -322,8 +457,17 @@ class BrainTurnsMixin:
                         owners[run_id] = run["owner_brain_id"] if run else None
                     if owners[run_id] != brain_id:
                         continue
-                if evt["event_type"] == "run.completed" and self._completion_reported_in_tx(conn, evt, brain_id):
+                if evt["event_type"] == "run.completed" and (
+                    self._completion_reported_in_tx(conn, evt, brain_id)
+                    or evt.get("severity") == "SUCCESS" and self._direct_run_in_tx(conn, evt["run_id"])
+                ):
                     continue
+                if thread := self._event_conversation(conn, evt, threads):
+                    if thread not in planners:
+                        now = conn.execute("SELECT brain_id FROM conversations WHERE conversation_id = ?", (thread,)).fetchone()
+                        planners[thread] = now["brain_id"] if now else None
+                    if planners[thread] not in (None, brain_id):
+                        continue  # the operator gave the conversation to another planner, with what was unread
                 backlog.append(evt)
         backlog.sort(key=lambda evt: evt["seq"])
         return backlog
@@ -373,8 +517,9 @@ class BrainTurnsMixin:
             " LIMIT 1", (conversation_id, *OPEN_RUN_STATUSES),
         ).fetchone()
         rows = conn.execute(
-            "SELECT direction, text FROM brain_messages WHERE conversation_id = ? AND text != ''"
-            " ORDER BY created_at DESC, rowid DESC LIMIT ?", (conversation_id, CARRIED_MESSAGES),
+            "SELECT m.direction, m.text, m.brain_id = c.brain_id AS own FROM brain_messages m"
+            " JOIN conversations c ON c.conversation_id = m.conversation_id WHERE m.conversation_id = ? AND m.text != ''"
+            " ORDER BY m.created_at DESC, m.rowid DESC LIMIT ?", (conversation_id, CARRIED_MESSAGES),
         ).fetchall()
         report = conn.execute(
             "SELECT m.title, m.summary_md, m.run_id FROM milestone_reports m JOIN runs r ON r.run_id = m.run_id"
@@ -428,7 +573,8 @@ class BrainTurnsMixin:
             last_report = (f"## Last report\n{report['run_id']}: {report['title'][:200]}\n"
                            f"{report['summary_md'][:CARRIED_REPORT_CHARS]}")
         messages = [
-            ("Operator" if row["direction"] == "to_brain" else "You", " ".join(row["text"].split())) for row in rows
+            ("Operator" if row["direction"] == "to_brain" else "You" if row["own"] else "The planner before you",
+             " ".join(row["text"].split())) for row in rows
         ]
 
         # Select newest first, but show both histories in chronological order. Count headings and separators too.
@@ -475,6 +621,8 @@ class BrainTurnsMixin:
 
     def schedule_brain_turns(self, node_id: str | None = None, now_ts: float | None = None) -> list[dict[str, Any]]:
         """Reclaim expired turn leases and start due turns; return the started turn diagnostics."""
+        if self.winding_down:
+            return []
         with self.storage.transaction() as conn:
             conn.execute("BEGIN IMMEDIATE")
             started, events, quota_batches = self._schedule_brain_turns(
@@ -607,26 +755,29 @@ class BrainTurnsMixin:
                WHERE d.node_id = ? AND d.kind = 'brain_turn' AND d.status = 'RUNNING'""",
             (node_id,),
         ).fetchall()
-        summary = msg("brain.worker_restarted")
         for row in rows:
-            brain = dict(row)
-            diag_id = brain["lease_holder"]
-            conn.execute(
-                "UPDATE node_diagnostics SET status = 'FAILED', result_json = ?, finished_at = ? WHERE diag_id = ?",
-                (self.storage.dumps({"status": "FAILED", "summary": english(summary), "checks": []}), utc_now_iso(), diag_id),
-            )
-            events += self._finish_brain_turn(
-                conn, brain, diag_id, ok=False, detail=summary, session_id=None, upto=None, now_ts=now_ts,
-                counts=False,
-            )
+            events += self._drop_turn_in_tx(conn, dict(row), msg("brain.worker_restarted"), now_ts)
         return events
+
+    def _drop_turn_in_tx(
+        self, conn: Connection, brain: dict[str, Any], why: dict[str, Any], now_ts: float,
+    ) -> list[dict[str, Any]]:
+        """End the Brain's turn without its result. It is not a failure of the Brain."""
+        diag_id = brain["lease_holder"]
+        conn.execute(
+            "UPDATE node_diagnostics SET status = 'FAILED', result_json = ?, finished_at = ? WHERE diag_id = ?",
+            (self.storage.dumps({"status": "FAILED", "summary": english(why), "checks": []}), utc_now_iso(), diag_id),
+        )
+        return self._finish_brain_turn(
+            conn, brain, diag_id, ok=False, detail=why, session_id=None, upto=None, now_ts=now_ts, counts=False,
+        )
 
     def _start_brain_turn(
         self, conn: Connection, brain: dict[str, Any], shown: list[dict[str, Any]], cursor: int, now_ts: float,
         events: list[dict[str, Any]], *, conversation_id: str | None = None,
     ) -> dict[str, Any]:
         project_ids = self.storage.loads(brain["project_ids_json"], [])
-        carried = ""
+        carried, direct = "", False
         if conversation_id is not None:
             # F54: the conversation's own session, also when it starts a run; the Brain's session is left alone.
             row = conn.execute(
@@ -637,9 +788,10 @@ class BrainTurnsMixin:
             session_id = row["session_id"] if row else None
             read_hash = row["instructions_hash"] if row else None
             open_run = conn.execute(
-                f"SELECT 1 FROM runs WHERE conversation_id = ? AND status IN ({', '.join('?' for _ in OPEN_RUN_STATUSES)})"
+                f"SELECT run_id FROM runs WHERE conversation_id = ? AND status IN ({', '.join('?' for _ in OPEN_RUN_STATUSES)})"
                 " LIMIT 1", (conversation_id, *OPEN_RUN_STATUSES),
             ).fetchone()
+            direct = open_run is not None and self._direct_run_in_tx(conn, open_run["run_id"])
             if session_id and (row["context_tokens"] or 0) > SESSION_CONTEXT_LIMIT and not brain["turn_failures"] \
                     and any(evt["event_type"] == "run.planning_requested" for evt in shown):
                 session_id = None  # F72: the new session replaces the old one when the Worker reports it
@@ -652,9 +804,10 @@ class BrainTurnsMixin:
                 carried = self._carried_context_in_tx(conn, conversation_id, planning_goal=planning_goal)
             brain_session = brain["session_id"]
             asked = any(evt["event_type"] == "brain.message" for evt in shown)
-            chat = None if open_run else ("full" if asked and row and row["autonomy"] == "full" else "propose")
+            chat = ("running" if asked else None) if open_run else "start" if asked else "propose"
+            plan_waits = row is not None and row["autonomy"] == "suggest"
         else:
-            chat = None
+            chat, plan_waits = None, False
             session_id = brain["session_id"]
             if shown and shown[0]["event_type"] == "run.planning_requested" and not brain["turn_failures"]:
                 session_id = None  # B92: new batches start fresh. Retries continue the session the failed turn opened.
@@ -679,6 +832,7 @@ class BrainTurnsMixin:
         )
         activation = self._brain_activation(brain["brain_id"]) or {}
         settings = self.storage.loads(activation.get("payload_json"), {})
+        turn_project = self._turn_project_in_tx(conn, conversation_id, shown)
         payload = {
             "brain_id": brain["brain_id"], "cli": brain["turn_executor"], "workdir": brain["managed_workdir"],
             "session_id": session_id, "timeout_sec": BRAIN_TURN_TIMEOUT_SEC, "last_event_seq": cursor,
@@ -688,8 +842,9 @@ class BrainTurnsMixin:
             "prompt": brain_turn_prompt(
                 project_ids, shown, cursor, wake=bool(brain["turn_wake"]), conversation_id=conversation_id, chat=chat,
                 carried=carried, instructions=current["markdown"] if delivery == "inline" else None,
-                instructions_delivery=delivery, turn_project=self._turn_project_in_tx(conn, conversation_id, shown),
-                code_missing=code_missing,
+                instructions_delivery=delivery, turn_project=turn_project,
+                code_missing=code_missing, direct=direct, plan_waits=plan_waits,
+                own_work_waits=self._own_work_waits_in_tx(conn, brain, [turn_project] if turn_project else project_ids),
             ),
             # The projects whose code copy the Worker reported as ready. A turn without this field started before the
             # upgrade that added it.
@@ -846,30 +1001,39 @@ class BrainTurnsMixin:
             )
         return head in (payload.get("review_ready") or [])
 
-    def _retry_stopped_brains_in_tx(self, conn: Connection, node_id: str, agent_id: str) -> None:
-        """The operator gave the Agent another model: a Brain stopped by its breaker (often a used-up limit of the old
-        model) gets one more turn. A failure opens the breaker again, so this stays bounded (invariant 7). The Worker
-        applies the new configuration before it starts a turn handed out with it."""
+    def _retry_stopped_brains_in_tx(
+        self, conn: Connection, node_id: str, agent_id: str, *, why: dict[str, Any] | None = None, stopped_over: str = "",
+    ) -> None:
+        """The operator gave the Agent another model, or its account has a balance again (`why`; then only a Brain that
+        stopped over that): a Brain stopped by its breaker (often a used-up limit of the old model) gets one more turn. A failure
+        opens the breaker again, so this stays bounded (invariant 7). The Worker applies a new configuration before it
+        starts a turn handed out with it."""
         for brain in conn.execute(
             "SELECT brain_id FROM brains WHERE managed = 1 AND revoked_at IS NULL AND turn_executor IS NOT NULL"
             " AND (driver_state = 'CIRCUIT_OPEN' OR (driver_state = 'FAILED' AND quota_resume_at IS NOT NULL))"
-            " AND managed_node_id = ?", (node_id,),
+            " AND managed_node_id = ? AND instr(COALESCE(driver_detail, ''), ?) > 0", (node_id, stopped_over),
         ).fetchall():
             if self._brain_agent_id(brain["brain_id"]) == agent_id:
-                conn.execute(
-                    "UPDATE brains SET driver_state = 'IDLE', turn_failures = ?, driver_detail = ?, driver_detail_i18n = ?,"
-                    " driver_updated_at = ?, quota_detail = NULL, quota_resume_at = NULL WHERE brain_id = ?",
-                    (BRAIN_TURN_MAX_FAILURES - 1, *columns(msg("brain.retry_model")), utc_now_iso(), brain["brain_id"]),
-                )
+                self._one_more_turn_in_tx(conn, brain["brain_id"], why or msg("brain.retry_model"))
+
+    @staticmethod
+    def _one_more_turn_in_tx(conn: Connection, brain_id: str, detail: dict[str, Any]) -> None:
+        """Let a stopped Brain try once: what it left undone is still waiting, and a failure opens the breaker again."""
+        conn.execute(
+            "UPDATE brains SET driver_state = 'IDLE', turn_failures = ?, driver_detail = ?, driver_detail_i18n = ?,"
+            " driver_updated_at = ?, quota_detail = NULL, quota_resume_at = NULL WHERE brain_id = ?",
+            (BRAIN_TURN_MAX_FAILURES - 1, *columns(detail), utc_now_iso(), brain_id),
+        )
 
     def _finish_brain_turn(
         self, conn: Connection, brain: dict[str, Any], diag_id: str, *, ok: bool, detail: str | dict[str, Any],
         session_id: str | None, upto: int | None, now_ts: float, counts: bool = True,
-        quota: tuple[str, float | None] | None = None,
+        quota: tuple[str, float | None] | None = None, sign_in: bool = False,
     ) -> list[dict[str, Any]]:
         """Release the lease held by `diag_id` and record the outcome; a stale holder changes nothing. A failure
         that is not the Brain's (`counts=False`: its Worker restarted) leaves the consecutive-failure count alone.
-        `quota` (the provider's words, and when its limit lifts) makes the Brain wait for that time instead."""
+        `quota` (the provider's words, and when its limit lifts) makes the Brain wait for that time instead.
+        `sign_in`: the CLI's sign-in is missing or was refused. No later try can succeed, so the breaker opens at once."""
         if brain["lease_holder"] != diag_id:
             return []
         if session_id is not None and not _SESSION_ID.fullmatch(session_id):
@@ -886,7 +1050,8 @@ class BrainTurnsMixin:
                 resume_at = now_ts + QUOTA_RETRY_SEC[min(quota_waits, len(QUOTA_RETRY_SEC)) - 1]
             detail = msg("brain.turn_quota", at=_utc_minute(resume_at), detail=quota[0])
         failures = 0 if ok else brain["turn_failures"] + (1 if counts else 0)
-        if quota is not None and not ok and not waiting:
+        sign_in = sign_in and not ok and not waiting
+        if (quota is not None and not ok and not waiting) or sign_in:
             failures = max(failures, BRAIN_TURN_MAX_FAILURES)
         if not brain["managed"]:
             state = "STOPPED"
@@ -899,6 +1064,8 @@ class BrainTurnsMixin:
             shown: str | dict[str, Any] = msg("brain.idle")
         elif not counts:
             shown = detail
+        elif sign_in:
+            shown = msg("brain.turn_sign_in", detail=detail)
         elif state == "CIRCUIT_OPEN":
             shown = msg("brain.turn_circuit", failures=failures, detail=detail)
         else:
@@ -995,6 +1162,7 @@ class BrainTurnsMixin:
             detail=str(result.get("turn_detail") or result.get("summary") or "")[:300],
             session_id=session_id if isinstance(session_id, str) and session_id else None,
             upto=payload.get("last_event_seq"), now_ts=time.time(), quota=_turn_quota(result.get("quota")),
+            sign_in=result.get("sign_in") is True,
         )
         if compacted:  # after the finish, which records what this turn delivered as read
             if brain["turn_conversation_id"] is None:
@@ -1115,11 +1283,18 @@ class BrainTurnsMixin:
                     raise StateConflictError(f"Brain turn '{diag_id}' is over")
             if found:
                 return {"diag_id": diag_id, **{field: len(value) for field, value in found.items()}}
+            brain = conn.execute(
+                "SELECT b.turn_steps_json, c.project_id FROM brains b"
+                " LEFT JOIN conversations c ON c.conversation_id = b.turn_conversation_id WHERE b.lease_holder = ?", (diag_id,),
+            ).fetchone()
             updated = conn.execute(
                 "UPDATE brains SET turn_steps_json = ? WHERE lease_holder = ?", (self.storage.dumps(live), diag_id),
             ).rowcount
         if not updated:
             raise StateConflictError(f"Brain turn '{diag_id}' is over")
+        before = self.storage.loads(brain["turn_steps_json"], None) or {}
+        if (before.get("count"), before.get("steps")) != (live["count"], steps):
+            self._tell_pages("brain.steps", brain["project_id"])
         return {"diag_id": diag_id, "steps": len(steps)}
 
     def _record_turn_reply_in_tx(
@@ -1130,12 +1305,15 @@ class BrainTurnsMixin:
         The thread is the turn's conversation, else the one run its events were about, else the Brain's own thread of
         the project outside runs (the Brain chat panel). The reply asks for the operator's attention
         (unread, inbox) only when the turn handled an operator message and the Brain did not answer it with
-        `reply_to_operator` already (a notice does not count); then the reply's text and steps fold together.
+        `reply_to_operator` already (a notice does not count, unless it began a run). `after_reply` has the page fold
+        the text in with the steps: after such an answer, and, in a turn nobody asked for, when the conversation shows
+        already what the turn did or said. An operator message that got no other answer keeps the last words as its
+        answer.
         """
         payload = self.storage.loads(diag["payload_json"], {})
         seqs = [seq for seq in payload.get("event_seqs") or [] if type(seq) is int]
         shown = conn.execute(
-            f"SELECT event_type, project_id, run_id, event_json FROM events WHERE seq IN ({', '.join('?' for _ in seqs)})"
+            f"SELECT event_type, project_id, run_id, task_id, event_json FROM events WHERE seq IN ({', '.join('?' for _ in seqs)})"
             " ORDER BY seq", seqs,
         ).fetchall() if seqs else []
         run_ids = sorted({row["run_id"] for row in shown if row["run_id"]})
@@ -1163,9 +1341,15 @@ class BrainTurnsMixin:
         replied = type(mark) is int and conn.execute(
             "SELECT 1 FROM events e JOIN brain_messages m ON m.message_id = json_extract(e.event_json, '$.payload.message_id')"
             " WHERE e.seq > ? AND e.event_type = 'brain.reply' AND m.brain_id = ? AND m.project_id = ? AND m.kind = 'reply'"
-            " AND m.notify_only = 0 AND m.conversation_id IS ? AND (? IS NOT NULL OR m.run_id IS ?) LIMIT 1",
-            (mark, brain["brain_id"], project_id, conversation_id, conversation_id, run_id),
+            " AND (m.notify_only = 0 OR m.proposal_json IS NOT NULL OR ?) AND m.conversation_id IS ? AND (? IS NOT NULL OR m.run_id IS ?) LIMIT 1",
+            (mark, brain["brain_id"], project_id, not asked, conversation_id, conversation_id, run_id),
         ).fetchone() is not None
+        if type(mark) is int and not asked and not replied:
+            replied = conn.execute(
+                f"SELECT 1 FROM events WHERE seq > ? AND project_id = ? AND event_type IN ({', '.join('?' for _ in _SHOWN_ACTS)})"
+                " AND json_extract(event_json, '$.actor.id') = ? LIMIT 1",
+                (mark, project_id, *_SHOWN_ACTS, brain["brain_id"]),
+            ).fetchone() is not None or self._left_own_work_in_tx(conn, brain["brain_id"], shown)
         kept = _turn_steps(result.get("turn_steps"), result.get("turn_step_messages"), TURN_STEPS_KEPT)
         steps = kept["steps"]
         count = result.get("turn_step_count")
@@ -1184,6 +1368,15 @@ class BrainTurnsMixin:
             if steps or replied else None,
         })]
 
+    def _left_own_work_in_tx(self, conn: Connection, brain_id: str, shown: list[Any]) -> bool:
+        """The turn was only about finished work of the Brain's own agent, and left it for the operator as it is told to
+        (`OWN_WORK_WAITS`): that work stands in their inbox already."""
+        tasks = {row["task_id"] for row in shown if row["event_type"] == "task.submitted"}
+        return bool(tasks) and all(row["event_type"] == "task.submitted" for row in shown) and conn.execute(
+            f"SELECT COUNT(*) FROM tasks WHERE task_id IN ({', '.join('?' for _ in tasks)}) AND status = 'IN_REVIEW'"
+            " AND target_agent = ?", (*tasks, self._brain_agent_id(brain_id)),
+        ).fetchone()[0] == len(tasks)
+
     def _enable_turn_brain(
         self, conn: Connection, brain: dict[str, Any], *, enabled: bool, node_id: str | None, agent_id: str,
         executor_type: str | None, workdir: str | None, same_location: bool,
@@ -1201,28 +1394,21 @@ class BrainTurnsMixin:
         else:
             # (Re)starting closes the breaker. The first turn opens a new session unless one is recorded here.
             state = "TURN_RUNNING" if brain["lease_holder"] else "IDLE"
-            claude = executor_type == "claude_code"
-            wake = not claude
             cursor = brain["turn_seq"]
-            if claude and not brain["turn_executor"]:
-                # Include work queued after activation, even if it arrived before managed mode was enabled.
+            # One that the operator starts again looks around once. One that was only just made a planner does nothing
+            # until somebody asks it something, unless work waits for it already.
+            wake = bool(brain["turn_executor"])
+            if not wake:
+                # What came since its activation, or since what its own interactive session read, still wakes it.
                 created = conn.execute(
                     "SELECT COALESCE(MAX(seq), 0) FROM events WHERE project_id = '_global'"
                     " AND event_type = 'brain.created'"
                     " AND json_extract(event_json, '$.payload.brain_id') = ?", (brain["brain_id"],),
                 ).fetchone()[0]
                 cursor = max(cursor, brain["last_await_seq"] or created)
-                if brain["managed"] and brain["driver_diag_id"]:
-                    # A legacy await may have delivered a decision that its process had not yet handled.
-                    wake = self._brain_stall_pending(conn, brain, time.time()) is not None or conn.execute(
-                        "SELECT 1 FROM runs r JOIN tasks t ON t.run_id = r.run_id"
-                        " WHERE r.owner_brain_id = ? AND r.archived_at IS NULL AND t.archived_at IS NULL"
-                        " AND r.project_id IN (SELECT value FROM json_each(?))"
-                        " AND t.status IN ('IN_REVIEW', 'NEEDS_DECISION', 'MERGE_CONFLICT') LIMIT 1",
-                        (brain["brain_id"], brain["project_ids_json"]),
-                    ).fetchone() is not None
-            elif not claude and not cursor:
-                cursor = conn.execute("SELECT COALESCE(MAX(seq), 0) FROM events").fetchone()[0]
+                # That session may have ended before it handled what it read.
+                wake = bool(self.open_runs_of_brain(brain["brain_id"])) \
+                    or self._brain_stall_pending(conn, brain, time.time()) is not None
             if not same_location:
                 # CLI sessions live on the node in the working directory: the conversations' sessions go with it.
                 conn.execute("UPDATE conversations SET session_id = NULL WHERE brain_id = ?", (brain["brain_id"],))
@@ -1235,9 +1421,9 @@ class BrainTurnsMixin:
                    stalled_since = NULL, stall_woken_at = NULL, quota_detail = NULL, quota_resume_at = NULL,
                    turn_quota_waits = 0
                    WHERE brain_id = ?""",
-                (workdir, node_id, executor_type, state, *columns(msg("brain.idle" if claude else "brain.waiting_first_turn")),
+                (workdir, node_id, executor_type, state, *columns(msg("brain.waiting_first_turn" if wake else "brain.idle")),
                  now, wake, brain["session_id"] if same_location else None, cursor,
-                 claude and bool(brain["driver_diag_id"]), brain["brain_id"]),
+                 executor_type == "claude_code" and bool(brain["driver_diag_id"]), brain["brain_id"]),
             )
         return {
             "kind": "brain_turns", "brain_id": brain["brain_id"], "agent_id": agent_id, "node_id": node_id,

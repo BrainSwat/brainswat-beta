@@ -70,6 +70,11 @@
       "enum": ["low", "medium", "high", "xhigh", "max", "ultra"],
       "description": "F72：这个任务用的强度，只能比执行者卡片上的低，不低于卡片的值不起作用；省略就用卡片的。Brain 要在操作员允许后才能设。Broker 在认领时换算，不随 spec 发给 Worker。"
     },
+    "permission_level": {
+      "type": "string",
+      "enum": ["read", "edit", "edit_net", "full"],
+      "description": "这个任务的权限档：只读、改代码（不联网）、改代码并联网、完全放开。省略时按任务类型：审查、验证、调研为 read，其余为 edit_net（执行者卡片上限更低时按上限）。高于执行者卡片上限的要操作员同意。Broker 在认领时换算，不随 spec 发给 Worker。"
+    },
     "routing_rationale": {
       "type": "string",
       "maxLength": 400,

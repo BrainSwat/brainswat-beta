@@ -3,12 +3,15 @@
 from __future__ import annotations
 
 import json
-from collections.abc import Iterator
+import re
+from collections.abc import Iterable, Iterator
+from fnmatch import fnmatchcase
 from sqlite3 import Connection, Row
 from typing import Any
 
 from ma_core.messages import tr
 from ma_core.task_scope import overlapping_patterns
+from ma_git.worktree_manager import GLOBAL_FORBIDDEN_PATHS
 
 from ma_broker.scheduling.branch_cleanup import read_only_spec
 from ma_broker.scheduling.common import PolicyViolationError
@@ -223,3 +226,79 @@ def review_blocks_queued_in_tx(conn: Connection, task_ids: list[str]) -> bool:
         "SELECT spec_json FROM tasks WHERE status = 'QUEUED'"
         f" AND project_id IN (SELECT project_id FROM tasks WHERE task_id IN ({marks}))", task_ids)]
     return any(overlapping_patterns(wanted, held) for wanted in queued for held in submitted if wanted and held)
+
+
+# ------------------------------------------------------------------ several code sources: one top-level folder each
+
+
+def _within_folder(pattern: str, folder: str) -> list[str]:
+    """What an `allowed_paths` glob still allows inside `folder`: patterns that all start with it. For the Worker
+    (`_match_any_glob`) a `*` may cross "/", so `*.md` becomes `api/*.md`."""
+    pattern = pattern.replace("\\", "/").removeprefix("./")
+    tokens = re.findall(r"\[!?\]?[^\]]*\]|.", pattern, re.DOTALL)
+
+    def skipping(states: set[int]) -> set[int]:
+        """Also the positions reached when a `*` matches nothing (more)."""
+        reached = set(states)
+        for at in states:
+            while at < len(tokens) and tokens[at] == "*":
+                at += 1
+                reached.add(at)
+        return reached
+
+    states = {0}
+    for char in folder + "/":
+        states = {
+            at if tokens[at] == "*" else at + 1
+            for at in skipping(states) if at < len(tokens) and (tokens[at] == "*" or fnmatchcase(char, tokens[at]))
+        }
+    implied = {at for state in states for at in skipping({state}) - {state}}
+    return [f"{folder}/{''.join(tokens[at:])}" for at in sorted(states - implied) if at < len(tokens)]
+
+
+def source_allowed_paths(allowed: Iterable[str], folders: list[str]) -> list[str]:
+    """The task's `allowed_paths` limited to the source folders, never wider; [] when they leave nothing."""
+    allowed = list(allowed)
+    if not allowed:
+        return [f"{folder}/**" for folder in folders]
+    return list(dict.fromkeys(p for pattern in allowed for folder in folders for p in _within_folder(pattern, folder)))
+
+
+def source_forbidden_paths(folders: list[str]) -> list[str]:
+    """The paths no executor may change, as they are called in each source's folder."""
+    return [f"{folder}/{path}" for folder in folders for path in GLOBAL_FORBIDDEN_PATHS]
+
+
+def _reaches_into(pattern: str, folder: str) -> bool:
+    """Whether a scope pattern can match a file in `folder`."""
+    parts = [part for part in (pattern + "**" if pattern.endswith("/") else pattern).split("/") if part not in ("", ".")]
+    return bool(parts) and (parts[0] == "**" or (len(parts) > 1 and fnmatchcase(folder, parts[0])))
+
+
+def may_write(spec: dict[str, Any]) -> bool:
+    return spec.get("sandbox_mode") != "read-only"
+
+
+def source_scope_error(spec: dict[str, Any], folders: list[str], removed: Iterable[str] = ()) -> str | None:
+    """Why a task that may write cannot run in a project with these source folders, in words; None when it can.
+    `removed`: the folders of sources the project no longer has."""
+    if not may_write(spec):
+        return None
+    paths = (spec.get("scope") or {}).get("paths") or []
+    allowed = (spec.get("context_pack") or {}).get("allowed_paths") or []
+    if (not paths or any(_reaches_into(path, folder) for path in paths for folder in folders)) \
+            and source_allowed_paths(allowed, folders):
+        return None
+    declared = paths or allowed
+    gone = [folder for folder in dict.fromkeys(removed)
+            if folder not in folders and any(_reaches_into(path, folder) for path in declared)]
+    said = {"task_id": spec["task_id"], "paths": ", ".join(declared[:5]), "folders": ", ".join(folders)}
+    if gone:
+        return tr("scope.source_removed", removed=", ".join(gone), **said)
+    return tr("scope.no_source", example=f"{folders[0]}/**", **said)
+
+
+def files_outside_sources(paths: Iterable[str], folders: Iterable[str]) -> list[str]:
+    """The changed files that lie in no source folder. A file or link in the place of a folder is outside too."""
+    names = set(folders)
+    return [path for path in paths if "/" not in path or path.split("/", 1)[0] not in names]

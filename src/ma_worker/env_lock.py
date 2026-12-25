@@ -26,6 +26,7 @@ from typing import Any
 
 import httpx
 
+from ma_core.broker_tls import broker_tls
 from ma_core.secret_files import open_secret_file
 from ma_core.security import env_lock_token
 
@@ -34,7 +35,7 @@ ENV_LOCK_CONTEXT_DIR = "env_locks"
 ENV_LOCK_CONTEXT_MAX_AGE_SEC = 86400.0
 DEFAULT_WAIT_SEC = 1800
 MAX_WAIT_SEC = 7200
-# The longest command this Worker runs on an Env (a benchmark must fit under one hold); the Broker relay caps at 180.
+# The longest command this Worker runs on an Env (a benchmark must fit under one hold); a relayed one: `env_remote.py`.
 MAX_COMMAND_SEC = 1800
 _POLL_START_SEC = 0.5
 _POLL_MAX_SEC = 5.0
@@ -139,7 +140,7 @@ class EnvLockClient:
     async def _post(self, operation: str, body: dict[str, Any]) -> dict[str, Any]:
         url = f"{self.broker_url.rstrip('/')}/api/v1/worker/env-locks/{operation}"
         try:
-            async with httpx.AsyncClient(timeout=self.request_timeout_sec, trust_env=False, transport=self.transport) as client:
+            async with httpx.AsyncClient(timeout=self.request_timeout_sec, trust_env=False, verify=broker_tls(), transport=self.transport) as client:
                 resp = await client.post(url, json={**self._auth, **body})
         except httpx.HTTPError as exc:
             raise EnvLockUnreachable(f"Broker unreachable for the env lock ({operation}): {exc}") from exc
@@ -162,6 +163,11 @@ class EnvLockClient:
     async def release(self, hold_id: str) -> dict[str, Any]:
         return await self._post("release", {"hold_id": hold_id})
 
+    async def ask_env(self, operation: str, body: dict[str, Any], *, timeout_sec: float) -> httpx.Response:
+        """`probe` or `exec` on an Env another computer connects to, by the same token; the caller reads the answer."""
+        async with httpx.AsyncClient(timeout=timeout_sec, trust_env=False, verify=broker_tls(), transport=self.transport) as client:
+            return await client.post(f"{self.broker_url.rstrip('/')}/api/v1/worker/envs/{operation}", json={**body, **self._auth})
+
 
 @dataclass
 class EnvLockHold:
@@ -179,11 +185,12 @@ class EnvLockHold:
 
 @contextlib.asynccontextmanager
 async def env_lock(
-    client: EnvLockClient, env_id: str, *, exclusive: bool = False, wait_sec: int = DEFAULT_WAIT_SEC,
+    client: EnvLockClient, env_id: str, *, exclusive: bool = False, wait_sec: int = DEFAULT_WAIT_SEC, hold_id: str = "",
 ) -> AsyncIterator[EnvLockHold]:
-    """Hold `env_id`'s lock (shared, or exclusive) for the body; see the module docstring."""
+    """Hold `env_id`'s lock (shared, or exclusive) for the body; see the module docstring. `hold_id`: a new ID the
+    caller made up, when it has to name the hold."""
     mode = "exclusive" if exclusive else "shared"
-    hold_id = uuid.uuid4().hex
+    hold_id = hold_id or uuid.uuid4().hex
     started = client.clock()
     deadline = started + clamp_wait_sec(wait_sec)
     delay = _POLL_START_SEC
@@ -272,6 +279,7 @@ async def run_with_env_lock(
     *,
     exclusive: bool = False,
     wait_sec: int = DEFAULT_WAIT_SEC,
+    hold_id: str = "",
 ) -> dict[str, Any]:
     """Run `work` while holding the Env's lock and return its result plus `env_lock`, or the reason it did not run.
 
@@ -292,7 +300,7 @@ async def run_with_env_lock(
     async def locked() -> dict[str, Any]:
         nonlocal running
         try:
-            async with env_lock(client, env_id, exclusive=exclusive, wait_sec=wait_sec) as hold:
+            async with env_lock(client, env_id, exclusive=exclusive, wait_sec=wait_sec, hold_id=hold_id) as hold:
                 running = True
                 result = await work()
                 return {**result, "env_lock": hold.summary()}

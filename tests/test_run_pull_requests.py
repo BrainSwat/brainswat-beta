@@ -9,7 +9,7 @@ import threading
 import httpx
 import pytest
 
-from helpers import make_report, sample_project_cfg, sample_task
+from helpers import make_report, mock_executor, sample_project_cfg, sample_task
 from ma_core.config import BrokerConfig, utc_now_iso
 from ma_core.serve import create_unified_app
 from ma_git.worktree_manager import WorktreeManager
@@ -64,7 +64,7 @@ async def test_publish_completed_run(app, tmp_path, caplog):
     sched = app.state.scheduler
     sched.set_land_verification_commands("shop", [{"name": "full", "cmd": "pytest", "required": True}])
     sched.register_worker({"schema_version": "1.0", "node_id": "node-1", "host_os": "linux",
-                           "reported_at": utc_now_iso(), "executors": []})
+                           "reported_at": utc_now_iso(), "executors": [mock_executor()]})
     calls = []
     loop_thread = threading.get_ident()
 
@@ -137,7 +137,8 @@ async def test_restart_and_failure_bounds(app, tmp_path):
         conn.execute("UPDATE run_pull_requests SET status='PUBLISHING', attempts=1, updated_at='2000-01-01T00:00:00Z'")
     code = 200
     await sched.reap_pull_requests(**args)
-    assert calls == ["GET"] * 5 + ["PATCH"]
+    # The pull request was there; nothing in it says that we wrote its text, so it stays.
+    assert calls == ["GET"] * 5 and sched.get_pull_request("release")["status"] == "OPENED"
     assert sched.get_pull_request("release")["status"] == "OPENED"
     assert sched.list_events_since()[-1]["payload"]["updated"] is True
     assert sched.get_operator_inbox("shop")["total"] == 0

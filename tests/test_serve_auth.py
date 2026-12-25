@@ -6,6 +6,8 @@ mint pairing tokens, so off-localhost they must never be reachable without the o
 
 from __future__ import annotations
 
+import asyncio
+import gzip
 import io
 import os
 import stat
@@ -16,8 +18,10 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
+import pytest
 from fastapi.testclient import TestClient
 
+from ma_core.compression import CompressionMiddleware
 from ma_core.config import BrokerConfig
 from ma_core.operator_auth import COOKIE_NAME, LoginCodeStore, ensure_operator_secrets, is_loopback_bind
 from ma_core.security import resolve_secret_ref
@@ -121,6 +125,8 @@ class LanModeOperatorAuthTests(unittest.TestCase):
                 response = client.get(path, headers=auth)
                 self.assertEqual(response.status_code, 200)
                 self.assertEqual(response.headers["Cache-Control"], "no-cache")
+                if path != "/":  # a page this small is sent as it is
+                    self.assertEqual(response.headers["Content-Encoding"], "gzip")
                 unchanged = client.get(path, headers={**auth, "If-None-Match": response.headers["ETag"]})
                 self.assertEqual(unchanged.status_code, 304)
                 self.assertEqual(unchanged.headers["Cache-Control"], "no-cache")
@@ -328,6 +334,42 @@ class LocalModeOperatorAuthTests(unittest.TestCase):
                 app.state.storage.close()
 
 
+    def test_local_mode_refuses_what_another_web_page_sends(self) -> None:
+        """No sign-in guards local mode, and the pages of other sites run in the same browser."""
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        app = create_unified_app(_cfg(Path(tmp.name), "local"), start_local_worker=False)
+        self.addCleanup(app.state.storage.close)
+        ours = {"host": "127.0.0.1:8443"}
+        cases = [  # method, path, headers, allowed
+            ("GET", "/api/state", {}, True),  # a program
+            ("GET", "/api/state", {**ours, "sec-fetch-site": "same-origin", "sec-fetch-mode": "cors"}, True),
+            ("GET", "/api/state", {**ours, "sec-fetch-site": "none", "sec-fetch-mode": "navigate", "sec-fetch-dest": "document"}, True),
+            ("PUT", "/api/state", {**ours, "origin": "http://127.0.0.1:8443", "sec-fetch-site": "same-origin"}, True),
+            ("GET", "/api/state", {"host": "localhost:8443"}, True), ("GET", "/api/state", {"host": "[::1]:8443"}, True),
+            ("GET", "/api/state", {"host": "my-pc:8443"}, True), ("GET", "/api/state", {"host": "app.localhost:8443"}, True),
+            # another site, another port here, a page without an origin of its own
+            ("GET", "/api/live/folders", {**ours, "sec-fetch-site": "cross-site", "sec-fetch-mode": "no-cors"}, False),
+            ("GET", "/api/live/folders", {**ours, "sec-fetch-site": "cross-site", "sec-fetch-mode": "navigate", "sec-fetch-dest": "document"}, False),
+            ("GET", "/api/state", {**ours, "sec-fetch-site": "same-site", "sec-fetch-mode": "cors"}, False),
+            ("PUT", "/api/state", {**ours, "origin": "https://evil.example"}, False),
+            ("PUT", "/api/state", {**ours, "origin": "http://127.0.0.1:3000"}, False),
+            ("PUT", "/api/state", {**ours, "origin": "null"}, False),
+            # its name pointed at this computer: then it is its own origin
+            ("GET", "/api/state", {"host": "evil.example:8443"}, False),
+            ("PUT", "/api/state", {"host": "evil.example:8443", "origin": "http://evil.example:8443"}, False),
+            ("GET", "/api/v1/brain/projects", {"host": "evil.example:8443"}, False),
+            # a link from elsewhere opens Studio, and nothing puts it into a frame
+            ("GET", "/index.html", {**ours, "sec-fetch-site": "cross-site", "sec-fetch-mode": "navigate", "sec-fetch-dest": "document"}, True),
+            ("GET", "/index.html", {**ours, "sec-fetch-site": "cross-site", "sec-fetch-mode": "navigate", "sec-fetch-dest": "iframe"}, False),
+        ]
+        with TestClient(app, client=("127.0.0.1", 50000)) as client:
+            for method, path, headers, allowed in cases:
+                with self.subTest(method=method, path=path, headers=headers):
+                    response = client.request(method, path, headers=headers, **({"json": {}} if method == "PUT" else {}))
+                    self.assertEqual("another web page" not in response.text, allowed, response.text[:200])
+                    self.assertEqual(response.status_code == 403, not allowed)
+
 class WindowsSecretAclTests(unittest.TestCase):
     @unittest.skipUnless(os.name == "nt", "Windows ACLs")
     def test_windows_secret_acls_on_create_and_restart(self) -> None:
@@ -403,6 +445,40 @@ class LoopbackBindTests(unittest.TestCase):
             self.assertTrue(is_loopback_bind(host), host)
         for host in ("0.0.0.0", "", "::", "100.100.10.2", "192.168.1.5", "studio.example"):
             self.assertFalse(is_loopback_bind(host), host)
+
+
+@pytest.mark.parametrize("path, client, headers, packed", [
+    ("/api/live/snapshot", "10.0.0.9", {}, True),
+    ("/app/assets/index-abc.js", "10.0.0.9", {}, True),
+    ("/api/live/snapshot", "127.0.0.1", {}, False),  # the same computer
+    ("/api/live/snapshot", "127.0.0.1", {"x-forwarded-for": "10.0.0.9"}, True),  # through a proxy on it
+    ("/app/assets/index-abc.js", "10.0.0.9", {"range": "bytes=0-9"}, False),
+    ("/api/live/events", "10.0.0.9", {}, False),
+    ("/api/live/files/raw", "10.0.0.9", {}, False),
+    ("/api/v1/worker/stream", "10.0.0.9", {}, False),
+    ("/git/p.git/info/refs", "10.0.0.9", {}, False),
+])
+def test_only_pages_and_their_data_are_compressed_and_only_for_other_devices(path, client, headers, packed) -> None:
+    body = b'{"a": 1}' * 1000
+
+    async def inner(scope, receive, send) -> None:
+        await send({"type": "http.response.start", "status": 200, "headers": [
+            (b"content-type", b"application/json"), (b"content-length", str(len(body)).encode()), (b"etag", b'"v1"')]})
+        await send({"type": "http.response.body", "body": body})
+
+    sent: list[dict] = []
+
+    async def send(message) -> None:
+        sent.append(message)
+
+    raw = {"host": "127.0.0.1:8443", "accept-encoding": "gzip, br", **headers}
+    scope = {"type": "http", "method": "GET", "path": path, "client": (client, 5),
+             "headers": [(name.encode(), value.encode()) for name, value in raw.items()]}
+    asyncio.run(CompressionMiddleware(inner)(scope, None, send))
+    answer = dict(sent[0]["headers"])
+    assert (answer.get(b"content-encoding") == b"gzip", answer[b"etag"]) == (packed, b'W/"v1"' if packed else b'"v1"')
+    assert int(answer[b"content-length"]) == len(sent[1]["body"])
+    assert (gzip.decompress(sent[1]["body"]) if packed else sent[1]["body"]) == body
 
 
 if __name__ == "__main__":

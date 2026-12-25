@@ -299,6 +299,7 @@ def fetch_upstream(
 def push_commit(
     bare_repo: Path, *, remote: str, commit: str, branch: str, refuse_branches: Iterable[str],
     credential: Mapping[str, Any] | None = None, host: str | None = None, timeout: float = PUSH_TIMEOUT_SEC,
+    dry_run: bool = False,
 ) -> dict[str, Any]:
     """Push one commit to one branch of a repository BrainSwat does not own. `remote` is a normalized address
     (or a path) and `host` the host the credential belongs to.
@@ -306,7 +307,8 @@ def push_commit(
     Enforced here, for every caller: the target is a branch (never a tag) and none of `refuse_branches`, `main`
     or `master`; the source is a full, nonzero commit SHA, so the refspec can neither force (`+`) nor delete (an
     empty source); `--force` is never passed and tags are never followed. A push that is not a fast-forward of
-    the remote branch is rejected by git and reported as such.
+    the remote branch is rejected by git and reported as such. `dry_run`: everything but the transfer itself, so the
+    same refusals and outcomes ("pushed" then means that it would be).
 
     Returns `{"outcome": "pushed" | "up_to_date", "branch", "commit", "old_commit"}` or
     `{"outcome": "refused" | "push_rejected" | "auth_failed" | "not_found" | "error", "reason"}`; a failure of git
@@ -322,7 +324,8 @@ def push_commit(
     refspec = f"{commit}:refs/heads/{head}"
     args = [
         *_git_args(credential), "--git-dir", str(bare_repo), "-c", f"core.abbrev={len(commit)}",
-        "push", "--porcelain", "--no-follow-tags", "--recurse-submodules=no", "--no-verify", "--", remote, refspec,
+        "push", *(["--dry-run"] if dry_run else []), "--porcelain", "--no-follow-tags", "--recurse-submodules=no",
+        "--no-verify", "--", remote, refspec,
     ]
     try:
         process = run_remote(args, env=_git_env(host, credential), timeout=timeout)

@@ -1,4 +1,4 @@
-"""F35/B81: run one managed Brain turn with Codex, AGY or Claude Code.
+"""F35/B81: run one managed Brain turn with Codex, AGY, Claude Code or DeepSeek Harness.
 
 The Broker decides when a turn is due and holds the Brain lease (`ma_broker/scheduling/brain_turns.py`). This
 module only runs the turn: the CLI's official resume command, or a
@@ -18,15 +18,19 @@ import shutil
 from pathlib import Path, PureWindowsPath
 from typing import Any
 
+from ma_core.messages import english, msg
 from ma_core.usage import CONTEXT_DROP_RATIO
 from ma_worker.adapters.agy_adapter import AGY_BRAIN_ALLOW, PERMISSION_DENIED_MARKER, AgyCliOrSdkAdapter, AgyRoundUsage
-from ma_worker.adapters.base import ExecutionInvocation
+from ma_worker.adapters.base import CLI_AUTH_FAILURE, ENV_MCP_NAME, ExecutionInvocation
 from ma_worker.adapters.claude_code_adapter import ClaudeCodeCliAdapter, claude_result_usage
 from ma_worker.adapters.codex_adapter import CodexCliAdapter, codex_turn_usage, rollout_usage
 from ma_worker.adapters.custom_cli_adapter import CustomCliAdapter
+from ma_worker.adapters.dsh_adapter import SANDBOX_CODES, DshAdapter, DshRun, mcp_row
 from ma_worker.brain_provision import (
-    BRAIN_ID_PATTERN, SERVER_NAME, managed_codex_overrides, prepare_managed_claude_config,
+    BRAIN_ID_PATTERN, CODEX_TOOL_TIMEOUT_SEC, SERVER_NAME, always_loaded_claude_config, managed_codex_overrides,
+    managed_launch, prepare_managed_claude_config,
 )
+from ma_worker.claude_provider import run_env
 from ma_worker.brain_supervisor import CLAUDE_BRAIN_PERMISSIONS, quota_from_text
 from ma_worker.progress import summarize_action
 from ma_worker.win_job import spawn_managed_process
@@ -40,6 +44,9 @@ _TAIL_LINES = 5
 TURN_REPLY_LIMIT = 2000
 TURN_STEPS_KEPT = 40
 TURN_LIVE_STEPS = 5
+# Claude Code asks a service that answers 401 ten more times, for about three minutes. By this try, some four seconds
+# in, a sign-in it could renew by itself has been renewed.
+CLAUDE_REFUSED_TRIES = 4
 
 
 def review_git(git_dir: Path) -> str:
@@ -51,7 +58,8 @@ def review_git(git_dir: Path) -> str:
 AGY_TURN_NOTE = """
 This turn has no terminal: a command, any `git` command included, is refused, and the refusal stops the turn. The steps
 of your Brain instructions that run `git fetch`, `git diff` or another command do not apply here. Read with your file
-tools, in your working directory and in the directories named below; use the `ma-broker` tools for everything else."""
+tools, in your working directory and in the directories named below, but never inside a `.git` directory: that is refused
+the same way, and this text or the project snapshot names the commits. Use the `ma-broker` tools for everything else."""
 
 
 def review_prompt(
@@ -127,11 +135,13 @@ def code_prompt(
 
 def turn_command(
     adapter: Any, cli: str, invocation: ExecutionInvocation, prompt: str, *, claude_config: Path | None = None,
-    review_dirs: tuple[Path, ...] = (), codex_server: list[str] | None = None,
+    claude_server: Path | None = None, review_dirs: tuple[Path, ...] = (), codex_server: list[str] | None = None,
+    dsh_server: dict[str, Any] | None = None,
 ) -> tuple[list[str], bool]:
     """The adapter's own command for this turn and whether the prompt goes to stdin. `review_dirs`: what the Worker
     prepared for the turn to read; git directories for Claude Code, code copies and the review files for AGY.
-    `codex_server`: the Brain's `ma-broker` server as per-run Codex options."""
+    The Brain's `ma-broker` server for this turn: `claude_server` as a second MCP file, `codex_server` as per-run Codex
+    options, `dsh_server` as a row of the overlay DeepSeek Harness gets."""
     if cli == "codex" and isinstance(adapter, CodexCliAdapter):
         cmd = adapter.build_command(invocation)
         # Headless: the Brain's ma-broker tools must not wait for an approval nobody can give. Per run, like
@@ -140,7 +150,7 @@ def turn_command(
         # would be left, which it rejects. The operator chose the directory, which need not be a Git repository.
         at = 3 if cmd[2:3] == ["resume"] else 2
         cmd[at:at] = [
-            "--skip-git-repo-check", *(codex_server or []),
+            "--skip-git-repo-check", *(codex_server or []), *adapter.servers_off(ENV_MCP_NAME),
             "-c", f'mcp_servers.{SERVER_NAME}.default_tools_approval_mode="approve"',
         ]
         return cmd, True
@@ -151,6 +161,8 @@ def turn_command(
             add_dirs=review_dirs,
         )
         return cmd, False
+    if cli == "dsh" and isinstance(adapter, DshAdapter) and dsh_server is not None:
+        return adapter.build_planner_command(invocation, dsh_server), True
     if cli == "claude_code" and claude_config is not None:
         if isinstance(adapter, ClaudeCodeCliAdapter):
             binary = adapter.claude_bin
@@ -165,7 +177,7 @@ def turn_command(
         else:
             raise ValueError(f"Agent '{getattr(adapter, 'agent_id', '?')}' is not a Claude Code executor on this node")
         cmd = [shutil.which(binary) or binary, "-p", "--output-format", "stream-json", "--verbose",
-               "--mcp-config", str(claude_config), *CLAUDE_BRAIN_PERMISSIONS]
+               "--mcp-config", str(claude_config), *([str(claude_server)] if claude_server else []), *CLAUDE_BRAIN_PERMISSIONS]
         # One rule per repository and reading command: a bare `git --git-dir` rule would allow any git command.
         at = cmd.index("--allowedTools") + 2
         cmd[at:at] = [f"Bash({review_git(path)} {sub}:*)" for path in review_dirs for sub in ("diff", "log", "show")]
@@ -208,6 +220,13 @@ def _error_from(evt: dict[str, Any]) -> str | None:
     return None
 
 
+def _claude_refused(evt: dict[str, Any]) -> bool:
+    """Claude Code says in its stream that its sign-in or API key is missing or was not accepted, for good."""
+    if evt.get("type") == "system" and evt.get("subtype") == "api_retry":
+        return evt.get("error_status") == 401 and int(evt.get("attempt") or 0) >= CLAUDE_REFUSED_TRIES
+    return evt.get("type") == "assistant" and evt.get("error") == "authentication_failed"
+
+
 class TurnUsage:
     """F72: the tokens one turn used, and how large the session's context was at its last model request. Also the
     context at the turn's first request, and whether the CLI compacted the session during the turn (Claude Code says
@@ -224,19 +243,22 @@ class TurnUsage:
         self._first_context = 0
         self._compacted = False
 
+    def note_context(self, context: int) -> None:
+        """How much one model request read, for a CLI that reports each of them."""
+        if context:
+            self._compacted = self._compacted or context < self._context * CONTEXT_DROP_RATIO
+            self._first_context = self._first_context or context
+            self._context = context
+
     def note(self, evt: dict[str, Any]) -> None:
         if self.cli == "claude_code" and evt.get("type") == "system" and evt.get("subtype") == "compact_boundary":
             self._compacted = True
         elif self.cli == "claude_code" and evt.get("type") == "assistant" and not evt.get("parent_tool_use_id"):
             usage = (evt.get("message") or {}).get("usage") or {}
-            context = sum(
+            self.note_context(sum(
                 int(usage.get(key) or 0)
                 for key in ("input_tokens", "cache_read_input_tokens", "cache_creation_input_tokens")
-            )
-            if context:
-                self._compacted = self._compacted or context < self._context * CONTEXT_DROP_RATIO
-                self._first_context = self._first_context or context
-                self._context = context
+            ))
         elif self.cli == "claude_code" and evt.get("type") == "result":
             self.usage = claude_result_usage(evt)
             self.usage.pop("cost_usd", None)  # a resumed session's cost includes its earlier turns
@@ -445,6 +467,20 @@ def _observe_quota(adapter: Any, evt: dict[str, Any]) -> None:
         logger.warning("Ignoring an unreadable quota event from a Brain turn", exc_info=True)
 
 
+def _note_dsh_line(run: DshRun, line: str, transcript: TurnTranscript, usage: TurnUsage) -> None:
+    event, shown = run.read(line)
+    if event is None:
+        if SERVER_NAME not in run.servers_down:  # that one ends the turn
+            transcript.step(shown)
+    elif event.get("type") == "text":
+        transcript.say(str(event.get("text") or ""))
+    elif event.get("type") == "tool_result":
+        transcript.step(shown)
+    elif event.get("type") == "status":
+        usage.usage = run.usage
+        usage.note_context(run.context_tokens(event))
+
+
 async def run_brain_turn(
     payload: dict[str, Any], adapter: Any, *, local_root: Path, broker_url: str = "",
     transcript: TurnTranscript | None = None, review_dirs: tuple[Path, ...] = (),
@@ -483,28 +519,47 @@ async def run_brain_turn(
     )
     usage = TurnUsage(cli, session_id)
     try:
-        config = None
+        config = claude_server = None
         if cli == "claude_code" and isinstance(adapter, (ClaudeCodeCliAdapter, CustomCliAdapter)):
+            url = payload.get("broker_url") or broker_url
             config = prepare_managed_claude_config(
-                invocation.worktree_path, local_root=local_root, brain_id=brain_id,
-                broker_url=payload.get("broker_url") or broker_url,
+                invocation.worktree_path, local_root=local_root, brain_id=brain_id, broker_url=url,
+            )
+            claude_server = always_loaded_claude_config(
+                turn_dir / "claude-mcp.json", local_root=local_root, brain_id=brain_id, broker_url=url,
             )
         codex_server = managed_codex_overrides(
             local_root=local_root, brain_id=brain_id, broker_url=payload.get("broker_url") or broker_url,
         ) if cli == "codex" else None
+        dsh_server = None
+        if cli == "dsh":
+            launch = managed_launch(
+                local_root=local_root, brain_id=brain_id, broker_url=payload.get("broker_url") or broker_url,
+            )
+            if launch is None:
+                raise ValueError(english(msg("dsh.not_activated")))
+            dsh_server = mcp_row(SERVER_NAME, launch.command, launch.args, launch.env, CODEX_TOOL_TIMEOUT_SEC)
         cmd, use_stdin = turn_command(
-            adapter, cli, invocation, prompt, claude_config=config, review_dirs=review_dirs, codex_server=codex_server,
+            adapter, cli, invocation, prompt, claude_config=config, claude_server=claude_server, review_dirs=review_dirs,
+            codex_server=codex_server, dsh_server=dsh_server,
         )
         managed = await spawn_managed_process(
-            cmd, cwd=invocation.worktree_path, env={**os.environ, "MA_AGENT_ID": adapter.agent_id},
+            cmd, cwd=invocation.worktree_path, env={
+                # The user's Claude Code settings may switch its advisor on: half a minute more before the operator reads
+                # an answer (operator's decision, 2026-12-24). Set in BrainSwat's own environment, "0" keeps it.
+                **({"CLAUDE_CODE_DISABLE_ADVISOR_TOOL": "1"} if cli == "claude_code" else {}),
+                **adapter.own_env(), **(run_env() if cli == "claude_code" else {}),
+            },
             stdin_pipe=use_stdin,
         )
     except (ValueError, OSError) as exc:
         return result("FAILED", str(exc) if isinstance(exc, ValueError) else f"{cli} could not start: {exc}")
 
     error: str | None = None
+    refused = False
     claude_result = False
     denials = AgyDenials() if cli == "agy" else None
+    dsh = DshRun() if cli == "dsh" else None
     tail: list[str] = []
     try:
         if use_stdin:
@@ -516,6 +571,14 @@ async def run_brain_turn(
         async with asyncio.timeout(timeout):
             while raw := await managed.proc.stdout.readline():
                 line = raw.decode("utf-8", errors="replace").strip()
+                if dsh is not None:
+                    _note_dsh_line(dsh, line, transcript, usage)
+                    seen_session = dsh.session_id if SESSION_ID.fullmatch(dsh.session_id) else seen_session
+                    if SERVER_NAME in dsh.servers_down or (dsh.failure and dsh.failure.code in SANDBOX_CODES):
+                        # It would go on without its tools or its shell, and end as if it had done its work.
+                        await managed.terminate_tree()
+                        break
+                    continue
                 evt = None
                 if line.startswith("{"):
                     try:
@@ -529,6 +592,12 @@ async def run_brain_turn(
                     if denials:
                         denials.note(evt)
                     error = _error_from(evt) or error
+                    if cli == "claude_code" and _claude_refused(evt):
+                        refused = True
+                        if evt.get("type") == "system":
+                            error = "API Error: 401"
+                            await managed.terminate_tree()
+                            break
                     claude_result = claude_result or evt.get("type") == "result"
                     if evt.get("type") == "rate_limit_event":
                         _observe_quota(adapter, evt)
@@ -545,12 +614,36 @@ async def run_brain_turn(
         return result("FAILED", f"Brain turn I/O failed: {exc}")
     finally:
         await managed.reap()
+    if dsh is not None:
+        if SERVER_NAME in dsh.servers_down:
+            return result("FAILED", english(msg("dsh.no_broker")))
+        # Paid by use: a balance that is used up has no reset to wait for, so no `quota` goes with it.
+        if session_id and dsh.failure and not dsh.session_id:
+            # Its store no longer has the session, and every later turn would fail the same way. The new one has not read
+            # the Brain instructions: reported as compacted, it gets them with its next turn.
+            note = msg("dsh.new_session")
+            transcript.step(english(note), note)
+            fresh = await run_brain_turn(
+                {**payload, "session_id": ""}, adapter, local_root=local_root, broker_url=broker_url,
+                transcript=transcript, review_dirs=review_dirs,
+            )
+            return {**fresh, "context_compacted": True}
+        failure = dsh.ended(code)
+        if failure and failure.code in SANDBOX_CODES:
+            return result("FAILED", english(msg("dsh.sandbox_planner")))
+        if failure:
+            return {**result("FAILED", failure.detail), **({"sign_in": True} if failure.kind == "login" else {})}
+        return result("IDLE", "Brain turn finished")
     if code != 0 or error:
         detail = error or _last_words(tail) or "no output"
         # A used-up limit is reported apart from other failures: the Broker waits for its reset instead of counting it.
         # Raw output may hold the model's own words, so there only a short line of its own counts.
         quota = quota_from_text(error, synthetic=True) if error else next(filter(None, map(quota_from_text, reversed(tail))), None)
-        return {**result("FAILED", f"{cli} exited with code {code}: {detail}"), **({"quota": quota} if quota else {})}
+        # Nor does trying again help a sign-in that is missing or refused. The same care with raw output.
+        said = [error] if error else [line for line in tail if len(line) <= 300]
+        refused = refused or (cli != "claude_code" and not quota and any(map(CLI_AUTH_FAILURE.search, said)))
+        return {**result("FAILED", f"{cli} exited with code {code}: {detail}"), **({"quota": quota} if quota else {}),
+                **({"sign_in": True} if refused else {})}
     if cli == "claude_code" and not claude_result:
         return result("FAILED", "Claude turn exited without a result")
     if denials and denials.stopped_turn:

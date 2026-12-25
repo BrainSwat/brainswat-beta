@@ -122,6 +122,26 @@ def test_cli_version_is_short_and_cached(monkeypatch):
     assert discovery.discover_cli_version("unknown-cli") == ""
 
 
+def test_registering_again_does_not_start_every_cli_again_until_one_is_updated(tmp_path, monkeypatch):
+    program, started = tmp_path / "opencode", []
+    program.write_text("1.2.3")
+
+    def probe(path, *args, **kwargs):
+        started.append(path)
+        return program.read_text()
+
+    monkeypatch.setattr(discovery.shutil, "which", {"opencode": str(program)}.get)
+    monkeypatch.setattr(discovery, "_probe_version", probe)
+
+    def version():
+        return next(t["version"] for t in discovery.discover_host_tools(include_mock=False) if t["binary"] == "opencode")
+
+    assert [version(), version()] == ["1.2.3", "1.2.3"]
+    assert started == [str(program)]
+    program.write_text("1.2.40")  # by the user, in a terminal: the page must not go on offering the update
+    assert version() == "1.2.40"
+
+
 @pytest.mark.parametrize("legacy", [False, True])
 def test_live_executor_save_validates_reported_models_and_returns_version(tmp_path, legacy):
     cfg = BrokerConfig(data_dir=tmp_path)
@@ -179,3 +199,20 @@ def test_live_executor_save_validates_reported_models_and_returns_version(tmp_pa
         asyncio.run(exercise())
     finally:
         storage.close()
+
+
+def test_a_refresh_asks_the_cli_again_and_a_failed_one_keeps_the_list(monkeypatch):
+    answers = [(0, "model-a"), (0, "model-a\nmodel-b"), (1, "")]
+    monkeypatch.setattr(discovery, "_MODEL_CACHE", {})
+    monkeypatch.setattr(discovery.shutil, "which", lambda name: name)
+    monkeypatch.setattr(
+        discovery.subprocess, "run",
+        lambda *_a, **_k: SimpleNamespace(**dict(zip(("returncode", "stdout"), answers.pop(0)))),
+    )
+    assert discovery.discover_cli_models("agy") == discovery.discover_cli_models("agy") == ["model-a"]
+    discovery.expire_cli_models("codex")  # another CLI's list
+    assert discovery.discover_cli_models("agy") == ["model-a"]
+    for _ in range(2):
+        discovery.expire_cli_models("agy")
+        assert discovery.discover_cli_models("agy") == ["model-a", "model-b"]
+    assert answers == []

@@ -29,7 +29,12 @@ from ma_broker.scheduling.task_scope import (
     check_brain_guardrails_in_tx, cross_run_conflicts, dispatch_scope_overlaps, dispatch_scope_waits,
 )
 from ma_broker.scheduling.task_effort import EFFORT_GUIDANCE
+from ma_broker.scheduling.task_permission import PERMISSION_GUIDANCE, settle_level
 from ma_broker.scheduling.verification import validate_task_spec, validate_task_verification
+
+
+# What the run overview reads of an attempt's report.
+_REPORT_FIELDS = ("status", "summary", "verification_results", "hygiene_checks", "metrics", "git")
 
 
 def _run_view(run: Row | dict[str, Any]) -> dict[str, Any]:
@@ -55,12 +60,20 @@ class RunsMixin:
         conversation_id: str | None = None,
         from_message_id: str | None = None,
         self_start: bool = False,
+        direct: bool = False,
+        change_planner: bool = False,
     ) -> dict[str, Any]:
         """Create a run, or update an existing one's title and goal.
 
+        `direct`: the operator dispatches its tasks, so its Brain only reviews them and is not asked for a plan
+        (`dispatch_conversation_task`).
+
         F54: `from_message_id` starts a Brain proposal in its conversation; `self_start` is the Brain starting its own
-        proposal in a full-auto conversation (`_check_start_from_message_in_tx`). F61: a new run records the canvas
-        it starts on: its conversation's, else the canvas governing the project now. An update leaves it alone.
+        proposal while it answers an operator message (`_check_start_from_message_in_tx`). A new run without an
+        `autonomy` takes its conversation's. F61: a new run records the canvas it starts on: its conversation's, else
+        the canvas governing the project now. An update leaves it alone.
+
+        `change_planner`: the conversation goes to `planning_brain_id` first, in the same transaction.
         """
         if autonomy is not None:
             validate_autonomy(autonomy)
@@ -100,6 +113,9 @@ class RunsMixin:
                 )
             if branch in git_cfg.get("protected_branches", ["main", "master"]):
                 raise PolicyViolationError(f"Cannot base automated Run directly on protected branch '{branch}'")
+            if change_planner:
+                talk = self._require_conversation_in_tx(conn, conversation_id, open_only=True)
+                events += self._change_planner_in_tx(conn, talk, planning_brain_id)
             if planning_brain_id is not None:
                 self._require_active_brain_for_project(conn, planning_brain_id, project_id)
                 if existing and existing["owner_brain_id"] != planning_brain_id:
@@ -114,7 +130,8 @@ class RunsMixin:
                 INSERT INTO runs (run_id, project_id, title, goal, base_branch, base_commit, status, auto_merge_low_risk,
                                   started_at, owner_brain_id, autonomy, conversation_id, started_from_message_id,
                                   allowed_agents_json, verification_json, canvas_id)
-                VALUES (?, ?, ?, ?, ?, ?, 'ACTIVE', ?, ?, ?, COALESCE(?, 'semi'), ?, ?,
+                VALUES (?, ?, ?, ?, ?, ?, 'ACTIVE', ?, ?, ?,
+                        COALESCE(?, (SELECT autonomy FROM conversations WHERE conversation_id = ?), 'semi'), ?, ?,
                         (SELECT allowed_agents_json FROM conversations WHERE conversation_id = ?),
                         (SELECT verification_json FROM conversations WHERE conversation_id = ?),
                         COALESCE((SELECT canvas_id FROM conversations WHERE conversation_id = ?), ?))
@@ -125,8 +142,8 @@ class RunsMixin:
                     autonomy = COALESCE(?, runs.autonomy)
                 """,
                 (rid, project_id, title, goal, branch, base_commit, 1 if auto_merge_low_risk else 0, now,
-                 planning_brain_id or brain_id, autonomy, conversation_id, from_message_id, conversation_id,
-                 conversation_id, conversation_id, self._governing_canvas_in_tx(conn, project_id), autonomy),
+                 planning_brain_id or brain_id, autonomy, conversation_id, conversation_id, from_message_id,
+                 conversation_id, conversation_id, conversation_id, self._governing_canvas_in_tx(conn, project_id), autonomy),
             )
             events.append(
                 self._emit_event(
@@ -142,10 +159,11 @@ class RunsMixin:
                         "base_branch": branch, "base_commit": base_commit,
                         **({"conversation_id": conversation_id} if conversation_id else {}),
                         **({"from_message_id": from_message_id} if from_message_id else {}),
+                        **({"direct": True} if direct else {}),
                     },
                 )
             )
-            if planning_brain_id is not None and not existing:
+            if planning_brain_id is not None and not existing and not direct:
                 events.append(self._emit_run_planning_requested(
                     conn, project_id=project_id, run_id=rid, title=title, goal=goal, brain_id=planning_brain_id,
                     conversation_id=conversation_id,
@@ -455,6 +473,7 @@ class RunsMixin:
         )
         effort_choice = brain_id is None or self.get_brain_config(brain_id)["allow_effort_choice"]  # F72
         for raw_spec in tasks:
+            settle_level(raw_spec)
             fill_default_verification(raw_spec, defaults)
             if not effort_choice:
                 raw_spec.pop("reasoning_effort", None)
@@ -497,6 +516,7 @@ class RunsMixin:
                     f"task_id '{spec['task_id']}' already exists (project '{existing['project_id']}', "
                     f"run '{existing['run_id']}') with a different spec; task ids must be unique, pick a new one"
                 )
+        self._require_source_scope(project_id, new_specs)
         # Replays do not create work and must still succeed after a Worker's registration changes.
         for spec in new_specs:
             if spec["verification"]["commands"]:
@@ -514,9 +534,14 @@ class RunsMixin:
         tasks: list[dict[str, Any]],
         brain_id: str | None = None,
         retry_contexts: dict[str, dict[str, Any]] | None = None,
+        granted: bool = False,
+        accept_gaps: bool = False,
     ) -> dict[str, Any]:
         """Submit tasks to a run. `retry_contexts` (Broker-internal, B136): a task's starting context, stored in the
-        same transaction so no Worker can claim the task without it."""
+        same transaction so no Worker can claim the task without it.
+
+        `granted` and `accept_gaps` are the operator's own words, set by the routes only the operator uses: the
+        permission level a task names was picked by hand, and what its agent cannot hold was read and accepted."""
         proj = self.get_project(project_id)
         if not proj:
             raise ValueError(f"Project '{project_id}' not found")
@@ -560,6 +585,7 @@ class RunsMixin:
             self._check_turn_scope_in_tx(conn, brain_id, run_id)
             if brain_id is not None:
                 self._check_run_reopen_in_tx(conn, run_id, brain_id=brain_id)
+                self._check_direct_run_in_tx(conn, run_id, new_specs)
             self._require_turn_code_in_tx(conn, brain_id, project_id)
             if proj["config"].get("scope_overlap_policy") == "reject":
                 conflicts = cross_run_conflicts(dispatch_scope_overlaps(conn, project_id, new_specs), new_specs)
@@ -596,8 +622,8 @@ class RunsMixin:
                     """
                     INSERT INTO tasks (task_id, project_id, run_id, title, task_type, priority, target_agent, dispatcher,
                         routing_rationale, spec_json, status, dag_approval_required, plan_role, attempt_no, max_retries,
-                        base_commit, created_at, updated_at)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?)
+                        base_commit, permission_granted, created_at, updated_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?)
                     """,
                     (
                         tid,
@@ -615,10 +641,13 @@ class RunsMixin:
                         plan_role,
                         max_retries,
                         review_bases.get(tid) or spec.get("base_commit"),
+                        spec.get("permission_level") if granted else None,
                         now,
                         now,
                     ),
                 )
+                if accept_gaps:
+                    self._accept_dispatch_in_tx(conn, spec, project_id)
                 for dep in deps:
                     conn.execute(
                         "INSERT OR IGNORE INTO task_deps (task_id, depends_on_task_id) VALUES (?, ?)",
@@ -694,10 +723,12 @@ class RunsMixin:
                 " not_before, needs_operator, escalation_reasons_json,"
                 " json_extract(spec_json, '$.explore') AS explore, json_extract(spec_json, '$.base_from_task') AS base_from_task,"
                 " json_extract(spec_json, '$.reasoning_effort') AS reasoning_effort"
-                " FROM tasks WHERE run_id = ?" + ("" if include_archived else " AND archived_at IS NULL") + " ORDER BY created_at ASC",
+                " FROM tasks WHERE run_id = ?" + ("" if include_archived else " AND archived_at IS NULL")
+                + " ORDER BY created_at ASC, rowid",
                 (run["run_id"],),
             )
             self._attach_waiting_reasons(tasks)
+            self.attach_permissions(tasks)
             progress_by_task = self.active_task_progress(project_id=project_id)
             for task in tasks:
                 task.pop("not_before", None)
@@ -741,6 +772,8 @@ class RunsMixin:
             "topology_access": policy.get("agent_access", {}),
             "last_event_seq": last_evt["seq"] if last_evt else 0,
         }
+        if sources := self.source_items(project_id):
+            snapshot["sources"] = [{key: item[key] for key in ("folder", "kind", "branch")} for item in sources]
         if unreviewed:
             snapshot["auto_merged_unreviewed"] = [row["task_id"] for row in unreviewed]
         if brain_id is not None:
@@ -765,9 +798,16 @@ class RunsMixin:
             defaults = (own and self.storage.loads(own["verification_json"], None)) or (
                 proj["config"].get("default_verification_commands") or []
             )
+            several = bool(snapshot.get("sources"))
+
+            def shown(command: dict[str, Any]) -> str:
+                """With several sources the same command can stand for two folders: say in which one it runs."""
+                folder = command.get("cwd_relative") or "."
+                return f"{command['cmd']} (in {folder}/)" if several and folder != "." else command["cmd"]
+
             snapshot["checks"] = {
-                "task_default": [command["cmd"] for command in defaults],
-                "closing_check": [command["cmd"] for command in closing_check_commands(proj["config"])],
+                "task_default": [shown(command) for command in defaults],
+                "closing_check": [shown(command) for command in closing_check_commands(proj["config"])],
             }
             memory = self.memory_for_brain(project_id)  # F76
             if memory:
@@ -782,10 +822,32 @@ class RunsMixin:
                              **({"waiting": len(lock["waiting"])} if lock["waiting"] else {})}
                     for env_id, lock in self.env_lock_view().items() if env_id in policy["envs"]
                 }
+            snapshot["permission_levels"] = PERMISSION_GUIDANCE
+            if ceilings := self.other_ceilings(project_id, snapshot["dispatch_targets"]):
+                snapshot["max_permission"] = ceilings
+            if asks := self.levels_that_ask(project_id, snapshot["dispatch_targets"]):
+                snapshot["asks_first"] = asks
+            if not brain_config["self_approve_after_review"]:  # said only while it is on
+                brain_config.pop("self_approve_after_review")
             if brain_config.pop("allow_effort_choice"):  # F72: while it is off, the Brain is not told about it
                 snapshot["effort_choice"] = EFFORT_GUIDANCE
             snapshot.update(brain_config)
         return snapshot
+
+    def _attempt_reports(self, attempt_ids: list[str]) -> dict[str, dict[str, Any]]:
+        """The `_REPORT_FIELDS` of these attempts' reports. A report is written once, with the end of its attempt, and
+        never changes, so each is decoded once: a page that is open asks for all of a project's every few seconds."""
+        known = self._reports_read
+        unread = [attempt_id for attempt_id in attempt_ids if attempt_id not in known]
+        for start in range(0, len(unread), 400):
+            batch = unread[start:start + 400]
+            for row in self.storage.query_all(
+                f"SELECT attempt_id, report_json FROM attempts WHERE attempt_id IN ({', '.join('?' for _ in batch)})",
+                tuple(batch),
+            ):
+                report = self.storage.loads(row["report_json"], None) or {}
+                known[row["attempt_id"]] = {field: report.get(field) for field in _REPORT_FIELDS}
+        return {attempt_id: known[attempt_id] for attempt_id in attempt_ids if attempt_id in known}
 
     def get_project_runs_overview(
         self, project_id: str, *, event_limit: int = 50, include_archived: bool = False,
@@ -804,16 +866,19 @@ class RunsMixin:
         )
         raw_tasks = self.storage.query_all(
             """
-            SELECT task_id, run_id, title, task_type, priority, target_agent, routing_rationale,
-                   spec_json, status, attempt_no, max_retries, base_commit, current_lease_id,
-                   not_before, created_at, updated_at, archived_at, needs_operator, escalation_reasons_json
+            SELECT task_id, run_id, title, task_type, priority, target_agent, dispatcher, routing_rationale,
+                   status, attempt_no, max_retries, base_commit, current_lease_id,
+                   not_before, created_at, updated_at, archived_at, needs_operator, escalation_reasons_json,
+                   json_extract(spec_json, '$.sandbox_mode', '$.objective.summary', '$.explore', '$.reasoning_effort',
+                                '$.base_from_task') AS from_spec
             FROM tasks
             WHERE project_id = ?""" + hide + """
-            ORDER BY created_at ASC
+            ORDER BY created_at ASC, rowid
             """,
             (project_id,),
         )
         self._attach_waiting_reasons(raw_tasks)
+        self.attach_permissions(raw_tasks)
         dep_rows = self.storage.query_all(
             """
             SELECT d.task_id, d.depends_on_task_id
@@ -828,18 +893,29 @@ class RunsMixin:
             deps_by_task.setdefault(row["task_id"], []).append(row["depends_on_task_id"])
 
         attempt_rows = self.storage.query_all(
-            "SELECT task_id, attempt_no, status, report_json FROM attempts WHERE project_id = ? ORDER BY attempt_no DESC",
+            "SELECT attempt_id, task_id, attempt_no, status, report_json IS NOT NULL AS reported FROM attempts "
+            "WHERE project_id = ? ORDER BY attempt_no DESC",
             (project_id,),
         )
+        reports = self._attempt_reports([row["attempt_id"] for row in attempt_rows if row["reported"]])
         latest_attempt_by_task: dict[str, dict[str, Any]] = {}
         usage_by_task: dict[str, dict[str, Any]] = {}
+        attempt_now = {task["task_id"]: task["attempt_no"] for task in raw_tasks}
+        ended_before: dict[str, dict[str, Any]] = {}  # how the attempt before the current one ended
         for row in attempt_rows:
+            row["report"] = reports.get(row["attempt_id"])
+            if row["attempt_no"] < attempt_now.get(row["task_id"], 0) and row["task_id"] not in ended_before:
+                ended = row["report"] or {}
+                ended_before[row["task_id"]] = {
+                    "status": ended.get("status") or row["status"],
+                    "failed_checks": [str(check.get("name")) for check in ended.get("verification_results") or []
+                                      if not check.get("passed") and not check.get("skipped")][:5],
+                }
             if row["task_id"] not in latest_attempt_by_task:
                 latest_attempt_by_task[row["task_id"]] = row
-            if row.get("report_json"):
+            if row["report"]:
                 # F32: every attempt's executor usage counts toward its task and run.
-                metrics = self.storage.loads(row["report_json"]).get("metrics")
-                add_usage(usage_by_task.setdefault(row["task_id"], {}), metrics)
+                add_usage(usage_by_task.setdefault(row["task_id"], {}), row["report"].get("metrics"))
 
         active_leases = self.storage.query_all(
             """
@@ -864,36 +940,35 @@ class RunsMixin:
         for task in raw_tasks:
             task.pop("not_before", None)
             decode_task_escalation(task)
-            spec = self.storage.loads(task.pop("spec_json"))
+            sandbox_mode, objective, explore, effort, base_from_task = self.storage.loads(task.pop("from_spec"))
             latest_att = latest_attempt_by_task.get(task["task_id"])
-            report = (
-                self.storage.loads(latest_att["report_json"])
-                if latest_att and latest_att.get("report_json")
-                else None
-            )
-            git_info = report.get("git", {}) if report else {}
+            report = latest_att["report"] if latest_att else None
+            git_info = (report["git"] if report else None) or {}
             lease = lease_by_task.get(task["task_id"])
             task["depends_on"] = deps_by_task.get(task["task_id"], [])
-            task["sandbox_mode"] = spec.get("sandbox_mode")
-            task["objective_summary"] = spec.get("objective", {}).get("summary", "")
+            task["sandbox_mode"] = sandbox_mode
+            if not (report and report["summary"]):  # Studio shows it until the task has said itself what it did
+                task["objective_summary"] = objective or ""
             task["worktree_branch"] = git_info.get("branch") or (lease.get("worktree_branch") if lease else None)
             task["head_commit"] = git_info.get("head_commit")
-            if spec.get("explore"):  # F69: tried on its own branch, never merged
+            if explore:  # F69: tried on its own branch, never merged
                 task["explore"] = True
                 task["branch_deleted"] = (task["task_id"], task["worktree_branch"]) in deleted_branches
-            if spec.get("reasoning_effort"):  # F72
-                task["reasoning_effort"] = spec["reasoning_effort"]
-            if spec.get("base_from_task"):
-                task["base_from_task"] = spec["base_from_task"]
+            if effort:  # F72
+                task["reasoning_effort"] = effort
+            if base_from_task:
+                task["base_from_task"] = base_from_task
             task["stage"] = lease.get("stage") if lease else None
             if task["task_id"] in progress_by_task:
                 task["progress"] = progress_by_task[task["task_id"]]
             task["usage"] = usage_by_task.get(task["task_id"]) or {}
+            if task["task_id"] in ended_before:
+                task["previous_attempt"] = ended_before[task["task_id"]]
             task["verification"] = {
-                "report_status": report.get("status") if report else None,
-                "summary": report.get("summary") if report else None,
-                "results": report.get("verification_results", []) if report else [],
-                "hygiene": report.get("hygiene_checks") if report else None,
+                "report_status": report["status"] if report else None,
+                "summary": report["summary"] if report else None,
+                "results": (report["verification_results"] if report else None) or [],
+                "hygiene": report["hygiene_checks"] if report else None,
             }
             tasks_by_run.setdefault(task["run_id"], []).append(task)
 
@@ -920,6 +995,14 @@ class RunsMixin:
             run_dict["brain_usage"] = brain_usage_by_run.get(run["run_id"], {})
             runs_out.append(run_dict)
 
+        # An agent without a task here may still be at work for another project: "free" would be wrong.
+        elsewhere: dict[str, list[str]] = {}
+        for row in self.storage.query_all(
+            "SELECT DISTINCT target_agent, project_id FROM tasks WHERE status IN ('LEASED', 'RUNNING')"
+            " AND project_id != ? ORDER BY project_id", (project_id,),
+        ):
+            elsewhere.setdefault(row["target_agent"], []).append(row["project_id"])
+
         recent_rows = self.storage.query_all(
             "SELECT seq, event_json FROM event_stream WHERE project_id = ? ORDER BY seq DESC LIMIT ?",
             (project_id, event_limit),
@@ -938,4 +1021,5 @@ class RunsMixin:
             "runs": runs_out,
             "recent_events": recent_events,
             "last_event_seq": last_evt["seq"] if last_evt else 0,
+            "working_elsewhere": elsewhere,
         }

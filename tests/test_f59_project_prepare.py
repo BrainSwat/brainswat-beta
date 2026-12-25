@@ -11,7 +11,7 @@ from pathlib import Path
 from unittest.mock import AsyncMock, patch
 
 import pytest
-from helpers import sample_project_cfg, sample_task
+from helpers import NO_GAPS, sample_project_cfg, sample_task
 
 from ma_broker.scheduler import BrokerScheduler
 from ma_broker.storage import BrokerStorage
@@ -59,6 +59,7 @@ def register(broker, programs=None, *, capabilities=PREPARE_CAPS):
         "schema_version": "1.0", "node_id": NODE, "host_os": "linux", "reported_at": utc_now_iso(),
         "executors": [{
             "agent_id": WORKER, "executor_type": "mock", "adapter_mode": "mock", "health": "READY",
+            "permission_gaps": NO_GAPS,
             "capabilities": [], "max_concurrency": 5, "current_load": 0,
         }],
         "worker_capabilities": list(capabilities),

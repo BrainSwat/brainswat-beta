@@ -25,7 +25,7 @@ import uvicorn
 from helpers import DISCOVERED_EXECUTOR_CLIS
 
 from ma_core.config import BrokerConfig, WorkerConfig, load_paired_credentials
-from ma_core.serve import create_unified_app
+from ma_core.serve import create_unified_app, main as serve_main
 from ma_worker.daemon import WorkerDaemon, pair_with_broker
 from ma_worker.discovery import discover_host_tools, probe_host_environment
 
@@ -40,6 +40,14 @@ def hide_host_executor_clis(monkeypatch):
         return find(command, *args, **kwargs)
 
     monkeypatch.setattr(shutil, "which", which)
+
+
+@pytest.mark.parametrize("argv", [[], ["demo", "--no-browser"]])
+def test_a_computer_without_git_is_told_so_before_anything_starts(monkeypatch, capsys, tmp_path, argv):
+    monkeypatch.setattr(shutil, "which", lambda *args, **kwargs: None)
+    assert serve_main([*argv, "--data-dir", str(tmp_path / "data")]) == 2
+    assert "needs Git" in capsys.readouterr().err
+    assert not (tmp_path / "data").exists()
 
 
 def _free_port() -> int:
@@ -152,7 +160,7 @@ class UnifiedServeZeroConfigOnboardingTests(unittest.TestCase):
 
             try:
                 # 1. Unified single-port serves Studio UI + Live API + seeded project
-                status_code, html = op_call(f"{base_url}/")
+                status_code, html = op_call(f"{base_url}/index.html")
                 self.assertEqual(status_code, 200)
                 self.assertIn("node-hub-modal", html)
                 status_live = op_json(f"{base_url}/api/live/status")

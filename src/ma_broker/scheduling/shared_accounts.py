@@ -33,8 +33,11 @@ def merge_shared_accounts(
         if len(members) < 2:
             continue
         latest: dict[tuple[str, str], tuple[float, dict[str, Any]]] = {}
+        balance: dict[str, Any] | None = None  # `read_at` is always whole seconds in UTC, so text compares as time
         for member in members:
             account = executors[member].get("account") or {}
+            if account.get("balance") and account["balance"]["read_at"] > (balance or {}).get("read_at", ""):
+                balance = account["balance"]
             for window in account.get("windows") or []:
                 if _key(window) not in latest or _observed(account) > latest[_key(window)][0]:
                     latest[_key(window)] = (_observed(account), window)
@@ -43,9 +46,11 @@ def merge_shared_accounts(
                 "shares_account_with": sorted({agent for _, agent in members} - {member[1]}),
             }
             account = executors[member].get("account")
-            if account and account.get("windows"):
+            if account and (account.get("windows") or account.get("balance")):
                 # Only windows this executor has itself: another model group's quota is not what it runs on.
                 entry["account"] = {**account, "windows": [latest[_key(w)][1] for w in account["windows"]]}
+                if account.get("balance"):
+                    entry["account"]["balance"] = balance
             if entry["shares_account_with"]:
                 out[member] = entry
     return out

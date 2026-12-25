@@ -1,0 +1,9 @@
+BrainSwat for Windows brings these programs along, unchanged except for parts it does not use:
+
+Python 3.12, from python-build-standalone    Python Software Foundation License    https://www.python.org/
+Git for Windows (MinGit)                     GNU General Public License v2         https://gitforwindows.org/
+    Source code: https://github.com/git-for-windows/git/releases/tag/v2.56.1.windows.2
+Microsoft Edge WebView2 loader               BSD-style license                     https://aka.ms/webview
+
+The Python packages carry their licences in python\Lib\site-packages\*.dist-info. The window program is built with
+Tauri (MIT or Apache-2.0) and the Rust crates listed in desktop/Cargo.lock of the source code.

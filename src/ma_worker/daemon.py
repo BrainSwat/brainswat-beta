@@ -23,6 +23,7 @@ from urllib.parse import urlencode, urlsplit
 
 import httpx
 
+from ma_core.broker_tls import broker_tls
 from ma_core.config import (
     WorkerConfig,
     default_local_root,
@@ -30,11 +31,13 @@ from ma_core.config import (
     save_paired_credentials,
     utc_now_iso,
 )
-from ma_core.instruction_files import task_language_note
+from ma_core.instruction_files import cli_name, task_language_note
+from ma_core.permission_levels import EDIT, EDIT_NET, FULL, READ, rank
 from ma_core.schemas import validate_payload
 from ma_core.security import redact_secrets, resolve_secret_ref, sign_hmac_headers
 from ma_git.worktree_manager import HygieneResult
 from ma_network.tailscale_doctor import TailscaleComplianceError, check_tailscale_health
+from ma_worker import private_node
 from ma_worker.adapters.account import ExecutorAccount, account_result
 from ma_worker.adapters.agy_adapter import AgyCliOrSdkAdapter
 from ma_worker.adapters.base import (
@@ -46,10 +49,11 @@ from ma_worker.adapters.claude_code_adapter import ClaudeCodeCliAdapter
 from ma_worker.adapters.codex_adapter import CodexCliAdapter
 from ma_worker.adapters.acp_adapter import AcpAdapter
 from ma_worker.adapters.custom_cli_adapter import CustomCliAdapter
+from ma_worker.adapters.dsh_adapter import DshAdapter
 from ma_worker.adapters.mock_adapter import MockAdapter
 from ma_worker.brain_provision import protect_brain_tokens
-from ma_worker.cli_install import add_vendor_dirs_to_path, run_cli_install
-from ma_worker.diagnostics import DiagnosticResult, WorkerDiagnostics
+from ma_worker.cli_install import InstallSteps, add_vendor_dirs_to_path, run_cli_install
+from ma_worker.diagnostics import INSTALL_PROGRESS_INTERVAL_SEC, DiagnosticResult, WorkerDiagnostics
 from ma_worker.dir_import import (
     ImportRefused,
     export_to_node_directory,
@@ -61,16 +65,21 @@ from ma_worker.discovery import (
     _host_os_name,
     discover_host_tools,
     discover_verification_programs,
+    expire_cli_models,
     verification_programs_digest,
     worker_identity,
 )
+from ma_worker.env_mcp import _should_route_via_broker, env_out_of_reach
 from ma_worker.env_probe import probe_node_env
+from ma_worker.env_remote import RELAY_MAX_COMMAND_SEC
+from ma_worker.env_transfer import SSH_ENV_TYPES
 from ma_worker.harness import (
     VerificationHarness, VerificationRunOutcome, _preflight_issues, verification_env,
 )
 from ma_worker.progress import ExecutionProgress
 from ma_worker.project_prepare import PrepareOutcome, ProjectSetup, prepare_commands, project_env, run_prepare
 from ma_worker.self_upgrade import WorkerUpgrade
+from ma_worker.slots import Slots
 from ma_worker.workspace_git import (
     GitWorkspace, PreparedWorktree, UnresolvedMergeError, worktree_retention_sec, write_instruction_file,
 )
@@ -81,6 +90,11 @@ logger = logging.getLogger(__name__)
 
 BROKER_LOG_INTERVAL_SEC = 60.0
 REGISTER_RETRY_MAX_SEC = 60.0
+WORK_END_SEC = 10.0  # how long a stopping Worker waits for the processes of its cancelled work to end
+# The Broker's stream of signals: the first wait before it is opened again, and how long it may be silent (the Broker
+# sends a keep-alive every 15 seconds).
+SIGNAL_RETRY_SEC = 5.0
+SIGNAL_SILENCE_SEC = 45.0
 _MERGE_RESOLUTION_INSTRUCTION = (
     "Edit the conflicted files to remove every conflict marker; you do not need to run git add, "
     "the Worker stages resolved files."
@@ -142,7 +156,7 @@ _FINDING_SEVERITIES = ("CRITICAL", "HIGH", "MEDIUM", "LOW", "INFO")
 
 TEMPLATES_DIR = Path(__file__).resolve().parent / "templates"
 # The executor guide each product gets in front of every task; other executors get the Codex one (F40).
-ROLE_GUIDE_BY_EXECUTOR = {"agy": "AGY-WORKER-SKILL.md", "claude_code": "CLAUDE.md", "codex": "AGENTS.md"}
+ROLE_GUIDE_BY_EXECUTOR = {"agy": "AGY-WORKER-SKILL.md", "claude_code": "CLAUDE.md", "codex": "AGENTS.md", "dsh": "AGENTS.md"}
 READ_ONLY_TASK_TYPES = frozenset({"REVIEW", "VERIFY", "RESEARCH"})
 MAX_REPORT_DETAILS = 20_000
 
@@ -206,6 +220,83 @@ VERIFY_FIX_INTRO = (
 )
 
 
+_LEVEL_LIMITS = {
+    READ: "This run is read-only: look at whatever the task needs, and change no file.",
+    EDIT: "This run may write only in its worktree and its artifact directory, and its commands have no network.",
+    EDIT_NET: (
+        "This run may write only in its worktree and its artifact directory. Its commands have network: use it for what "
+        "the task needs, such as installing dependencies."
+    ),
+    FULL: (
+        "This run is not confined: its commands reach the whole machine and the network. Outside the worktree, change "
+        "only what the task names."
+    ),
+}
+_LEVEL_STOP = """
+Nobody can approve more while it runs: do not ask, and do not work around a limit.
+
+- A check of your own that a limit stops is no reason to stop: finish the task and name the check in `blockers`. The
+  Worker runs the verification commands itself, outside these limits.
+- Give a tool that must write a cache or settings elsewhere a directory in `.ma-tmp/`. If git refuses a commit, leave
+  the changes uncommitted: the Worker commits them.
+- When the task itself cannot be done within the limits, stop there. Leave what you have done in the worktree, since the
+  next attempt goes on from it, and write the exit summary with `"executor_status": "BLOCKED_NEEDS_DECISION"` and
+  `"needs_permission": {"level": "%s", "reason": "<one sentence: what is missing, and for what>"}`. %s"""
+_LEVEL_NEXT = {
+    EDIT: (EDIT_NET, "Name the\n  lowest level that is enough: `edit_net` adds network, `full` also writing anywhere."),
+    EDIT_NET: (FULL, "The level\n  `full` allows writing anywhere on this machine."),
+}
+
+
+def permission_note(level: str) -> str:
+    """The prompt's fixed section on what a run at this level may do; empty for a claim that names no level."""
+    if not level:
+        return ""
+    stop = _LEVEL_STOP % _LEVEL_NEXT[level] if level in _LEVEL_NEXT else ""
+    return f"## Permissions of This Run\n\n{_LEVEL_LIMITS[level]}{stop}"
+
+
+def _claim_level(claim_item: dict[str, Any]) -> str:
+    """The permission level a claim names, "" from an older Broker. A read-only task is `read`, whatever it names."""
+    level = str((claim_item.get("permission") or {}).get("level") or "")
+    return READ if level and claim_item["task_spec"]["sandbox_mode"] == "read-only" else level
+
+
+def _stopped_for_permission(summary: ExecutorOutputSummary, level: str) -> bool:
+    """Whether the executor stopped because its task needs a higher level than the run had."""
+    return (
+        level in _LEVEL_NEXT and summary.executor_status == "BLOCKED_NEEDS_DECISION"
+        and summary.needs_permission is not None and rank(summary.needs_permission["level"]) > rank(level)
+    )
+
+
+SOURCE_INSTRUCTION_FILES = ("AGENTS.md", "CLAUDE.md", "GEMINI.md")
+MAX_SOURCE_FOLDERS_LISTED = 30
+
+
+def _folder_names(folders: list[str]) -> str:
+    more = len(folders) - MAX_SOURCE_FOLDERS_LISTED
+    names = ", ".join(f"`{folder}/`" for folder in folders[:MAX_SOURCE_FOLDERS_LISTED])
+    return names + (f" and {more} more top-level folders" if more > 0 else "")
+
+
+def source_folders_note(folders: list[str], worktree: Path, *, read_only: bool) -> list[str]:
+    """The prompt's section on a project whose code comes from several places, one top-level folder each."""
+    lines = ["", "## Source Folders", f"This project puts several code sources side by side: {_folder_names(folders)}."]
+    if not read_only:
+        lines.append(
+            "Change files only inside these folders. A file anywhere else, also at the top of the worktree, belongs to no "
+            "source, cannot be delivered and makes the task fail: remove what your tools leave there."
+        )
+    found = [
+        f"- `{folder}/{name}`" for folder in folders[:MAX_SOURCE_FOLDERS_LISTED] for name in SOURCE_INSTRUCTION_FILES
+        if (worktree / folder / name).is_file()
+    ]
+    if found:
+        lines += ["Each folder has its own rules. Read a folder's files listed here before you change anything in it:", *found]
+    return lines
+
+
 def normalize_report_findings(raw: Any) -> list[dict[str, Any]]:
     """Fit executor-written review findings to task-report.schema.json.
 
@@ -243,6 +334,8 @@ def normalize_report_blockers(raw: Any) -> list[str]:
 
 
 ACCOUNT_REFRESH_SEC = 5 * 60
+SIGNED_OUT_REFRESH_SEC = 20  # somebody who has just signed in is looking at the card
+SIGNED_OUT = re.compile(r"\bnot (?:logged|signed) in\b", re.IGNORECASE)
 
 
 def build_adapters_from_config(cfg: WorkerConfig) -> dict[str, ExecutorAdapter]:
@@ -284,11 +377,20 @@ def build_adapters_from_config(cfg: WorkerConfig) -> dict[str, ExecutorAdapter]:
                 reasoning_effort=entry.get("reasoning_effort", ""),
                 max_concurrency=conc,
             )
+        elif etype == "dsh":
+            adapters[agent_id] = DshAdapter(
+                agent_id,
+                dsh_bin=entry.get("binary") or "dsh",
+                model_hint=entry.get("model_hint", ""),
+                reasoning_effort=entry.get("reasoning_effort", ""),
+                max_concurrency=conc,
+            )
         elif etype == "acp":
             adapters[agent_id] = AcpAdapter(
                 agent_id,
                 command=entry.get("command") or [],
                 model_hint=entry.get("model_hint", ""),
+                reasoning_effort=entry.get("reasoning_effort", ""),
                 capabilities=entry.get("capabilities"),
                 max_concurrency=conc,
                 instruction_file=entry.get("instruction_file"),
@@ -310,6 +412,16 @@ def build_adapters_from_config(cfg: WorkerConfig) -> dict[str, ExecutorAdapter]:
 
 
 WORKTREE_SWEEP_INTERVAL_SEC = 600.0
+
+
+def slot_name(adapter: ExecutorAdapter) -> str:
+    """The CLI an executor starts, whatever way it is configured: what `Slots` counts."""
+    if isinstance(adapter, AcpAdapter):
+        return cli_name(adapter.command[0]) if adapter.command else "acp"
+    if isinstance(adapter, CustomCliAdapter):
+        name = cli_name(adapter.program)
+        return "claude_code" if name == "claude" else name
+    return adapter.executor_type
 
 
 def _take_round_usage(handle: ExecutionHandle | None, total: dict[str, Any]) -> None:
@@ -349,15 +461,20 @@ class WorkerDaemon(WorkerDiagnostics):
         *,
         adapters: dict[str, ExecutorAdapter] | None = None,
         transport: httpx.AsyncBaseTransport | None = None,
+        slots: Slots | None = None,
     ) -> None:
         self.config = config
-        self.adapters = adapters or build_adapters_from_config(config)
+        self.slots = slots or Slots()  # shared with the Workers that work for other computers in this process
+        self._places: dict[str, str] = {}  # lease to the CLI whose place its task holds
+        self._loop: asyncio.AbstractEventLoop | None = None
+        self.adapters = adapters or self._build_adapters(config)
         self._transport = transport
         self.workspace = GitWorkspace(config, lambda: self._worker_token)
         self.harness = VerificationHarness(config.artifacts_dir)
         self._maintaining_cli: str | None = None
         self._background_diagnostics: set[str] = set()
         self._background_tasks: set[asyncio.Task[Any]] = set()
+        self._running_tasks: set[asyncio.Task[Any]] = set()
         self._startup_env_probe: str | None = None
         protect_paired_credentials(config.credentials_path)
         protect_brain_tokens(config.local_root)
@@ -386,6 +503,8 @@ class WorkerDaemon(WorkerDiagnostics):
         self._reported_leases: set[str] = set()
         self._last_worktree_sweep_ts = 0.0
         self._stop_event = asyncio.Event()
+        self._wake = asyncio.Event()  # poll now: a signal of the Broker, or a stop
+        self._signals: asyncio.Task[None] | None = None
         self._last_executor_config_hash: str | None = None
         self._last_env_policy_hash: str | None = None
         self._last_env_mcp_sig: str | None = None
@@ -403,6 +522,34 @@ class WorkerDaemon(WorkerDiagnostics):
         self._reregister_due = False
         self.restart_argv: list[str] | None = None  # Set only by the standalone Worker CLI.
         self._upgrade = WorkerUpgrade(self)
+
+    # What a Worker that works for another computer does its own way (`joined_worker.py`).
+
+    home = True  # the operator's own Worker: its numbers of places bind all of this process
+
+    def _build_adapters(self, config: WorkerConfig) -> dict[str, ExecutorAdapter]:
+        return build_adapters_from_config(config)
+
+    async def _discovered_tools(self) -> list[dict[str, Any]]:
+        return await asyncio.to_thread(discover_host_tools)
+
+    def _identity(self) -> dict[str, Any]:
+        return worker_identity()
+
+    def _refusal(self, diag: dict[str, Any]) -> tuple[str, str] | None:
+        """Why this Worker does not run a diagnostic, as a code and a text."""
+        return None
+
+    async def _prepare_process(self) -> None:
+        private_node.use(self.config.local_root)
+        await asyncio.to_thread(private_node.tidy)
+
+    def _goes_on(self) -> bool:
+        """Whether the rest of a pass has a point after the Broker was asked for its configuration."""
+        return not self._stop_event.is_set()
+
+    def _pause_sec(self) -> float:
+        return self.config.poll_interval_sec
 
     @property
     def worktree_mgr(self):
@@ -427,6 +574,11 @@ class WorkerDaemon(WorkerDiagnostics):
         self._broker_failures[key] = _BrokerFailure(reason, now)
         address = broker_origin(self.config.broker_url)
         print(f"[ma-worker] Broker {operation} failed at {address}: {reason}{suffix}", flush=True)
+
+    def _broker_client(self, timeout: float | httpx.Timeout = 15.0) -> httpx.AsyncClient:
+        return httpx.AsyncClient(
+            base_url=self.config.broker_url, transport=self._transport, timeout=timeout, trust_env=False, verify=broker_tls(),
+        )
 
     async def _broker_request(
         self, operation: str, request: Awaitable[httpx.Response], *, accepted_status: tuple[int, ...] = (),
@@ -498,6 +650,14 @@ class WorkerDaemon(WorkerDiagnostics):
             self._account_probes[adapter] = probe
         return probe
 
+    def signed_in(self, cli: str) -> None:
+        """A CLI of this computer was just signed in: look at it now instead of at the next turn. Any thread may call."""
+        expire_cli_models(cli)
+        for adapter in list(self.adapters.values()):
+            if cli == (cli_name(adapter.command[0]) if isinstance(adapter, AcpAdapter) else adapter.executor_type):
+                self._next_account_probe[adapter] = 0
+        self._reregister_due = True
+
     async def _refresh_account(self, adapter: ExecutorAdapter) -> ExecutorAccount | None:
         try:
             while self.adapters.get(adapter.agent_id) is adapter:
@@ -512,8 +672,18 @@ class WorkerDaemon(WorkerDiagnostics):
                 previous = self._accounts.get(adapter)
                 if account.get("error") and previous:
                     # Keep the last successful check and its data when a refresh fails.
-                    account = {**previous, "error": account["error"]}
+                    fresh, account = account, {**previous, "error": account["error"]}
+                    if "balance" in fresh:
+                        account["balance"] = fresh["balance"]
+                    elif SIGNED_OUT.search(account["error"]):
+                        account.pop("balance", None)  # nobody's any more
                 self._accounts[adapter] = account
+                if SIGNED_OUT.search(account.get("error") or ""):
+                    self._next_account_probe[adapter] = time.monotonic() + SIGNED_OUT_REFRESH_SEC
+                state = (account.get("balance") or {}).get("state")
+                if (previous or {}).get("error") != account.get("error") \
+                        or ((previous or {}).get("balance") or {}).get("state") != state:
+                    self._reregister_due = True
                 if adapter not in self._account_probe_pending:
                     return account
             return None
@@ -559,6 +729,8 @@ class WorkerDaemon(WorkerDiagnostics):
             self._queue_account_probe(adapter)
             self._queue_model_probe(adapter)
             profile = await adapter.probe()
+            if adapter.refused:
+                profile.health, profile.health_detail = "OFFLINE", adapter.refused
             profiles.append(profile)
             executor = profile.to_registration_dict()
             if adapter in self._accounts:
@@ -572,10 +744,10 @@ class WorkerDaemon(WorkerDiagnostics):
             "network_mode": self.config.network_mode,
             "reported_at": utc_now_iso(),
             "executors": executors,
-            "discovered_tools": await asyncio.to_thread(discover_host_tools),
+            "discovered_tools": await self._discovered_tools(),
             "active_worktrees": [],
             "active_lease_ids": sorted(self._active_lease_ids),
-            **worker_identity(),
+            **self._identity(),
         }
         programs = await self._verification_programs()
         programs_digest = None
@@ -585,7 +757,7 @@ class WorkerDaemon(WorkerDiagnostics):
             if programs_digest != self._programs_digest_sent:
                 reg["verification_programs"] = programs
         validate_payload("worker-profile.schema.json", reg)
-        async with httpx.AsyncClient(base_url=self.config.broker_url, transport=self._transport, timeout=15.0, trust_env=False) as client:
+        async with self._broker_client() as client:
             resp = await self._post_signed(client, "/api/v1/worker/register", reg)
             resp.raise_for_status()
             if not self._last_register_ts:
@@ -626,7 +798,7 @@ class WorkerDaemon(WorkerDiagnostics):
             e for e in enabled_entries
             if str(e.get("agent_id")) not in self.adapters or previous.get(str(e.get("agent_id"))) != e
         ]
-        new_adapters = build_adapters_from_config(
+        new_adapters = self._build_adapters(
             WorkerConfig(local_root=self.config.local_root, enabled_executors=changed_entries)
         )
         wanted = {str(e.get("agent_id")) for e in enabled_entries}
@@ -641,6 +813,8 @@ class WorkerDaemon(WorkerDiagnostics):
                 merged[agent_id] = existing  # changed while busy: finish first
                 draining.add(agent_id)
             elif new_adp is not None:
+                if existing is not None:
+                    new_adp.keep_models_of(existing)
                 merged[agent_id] = new_adp
         for agent_id, existing in self.adapters.items():
             if agent_id not in wanted and existing.current_load > 0:
@@ -660,6 +834,7 @@ class WorkerDaemon(WorkerDiagnostics):
         self.config.enabled_executors = [e for e in enabled_entries if str(e.get("agent_id")) not in draining]
         # Only a fully applied config is remembered; while adapters drain, the next sync converges it.
         self._last_executor_config_hash = None if draining else digest
+        self._offer_places()
         return changed
 
     async def sync_remote_config_and_diagnostics(self) -> list[dict[str, Any]]:
@@ -679,7 +854,7 @@ class WorkerDaemon(WorkerDiagnostics):
             # If that verdict did not reach the Broker it was kept; the same request must not start over below.
             upgrade_reported = not self._upgrade.result.exists()
         try:
-            async with httpx.AsyncClient(base_url=self.config.broker_url, transport=self._transport, timeout=15.0, trust_env=False) as client:
+            async with self._broker_client() as client:
                 query = {}
                 if self._startup_env_probe:
                     query["startup_env_probe"] = self._startup_env_probe
@@ -689,6 +864,7 @@ class WorkerDaemon(WorkerDiagnostics):
                 path = f"/api/v1/worker/config/{self.config.node_id}"
                 if query:
                     path += "?" + urlencode(query)
+                asked_at = time.monotonic()
                 resp = await self._get_signed(client, path)
                 if resp.status_code != 200:
                     return results
@@ -714,18 +890,29 @@ class WorkerDaemon(WorkerDiagnostics):
         if isinstance(env_policy, dict):
             self._sync_env_policy_and_mcp(env_policy)
 
+        cancelled = set(data.get("cancelled_leases") or [])
+        for task_id, handle in list(self._active_handles.items()):
+            if handle.invocation.lease_id in cancelled and not handle.cancelled:
+                stop = asyncio.create_task(self._cancel_active_execution(task_id, "Cancelled on the Broker"))
+                self._background_tasks.add(stop)  # ending a process tree can take seconds
+                stop.add_done_callback(self._background_tasks.discard)
+
         pending_diags = data.get("pending_diagnostics") or []
+        # Somebody waits for these, and they wait for nothing before them.
+        pending_diags.sort(key=lambda diag: diag.get("kind") not in ("exec_env", "probe_env"))
         for diag in pending_diags:
+            diag["asked_at"] = asked_at
             if diag.get("kind") == "upgrade_worker" and not upgrade_reported:
                 continue  # Retry delivering the existing verdict before accepting another upgrade.
             if diag.get("kind") == "upgrade_worker" and self._upgrade.queue_if_busy(diag):
                 continue
             kind = diag.get("kind")
-            if kind in (
+            if self._refusal(diag) is None and kind in (
                 "verify_merge", "brain_turn", "probe_node_env", "import_preview", "import_push", "export_to_node",
-                "sync_from_node", "refresh_models", "install_cli", "update_cli",
+                "sync_from_node", "refresh_account", "refresh_models", "install_cli", "update_cli", "exec_env", "probe_env",
             ):
-                # Keep syncing and claiming while long-running diagnostics execute.
+                # Keep syncing and claiming while long-running diagnostics execute. Reading an account starts its CLI,
+                # which can take many seconds: making an agent a planner waited behind the reading its card had asked for.
                 if diag["diag_id"] not in self._background_diagnostics:
                     if kind in ("install_cli", "update_cli"):
                         self._maintaining_cli = diag["payload"]["cli"]
@@ -747,7 +934,8 @@ class WorkerDaemon(WorkerDiagnostics):
             "brain_turn": "Brain turn", "verify_merge": "Merge check", "probe_node_env": "Node environment probe",
             "import_preview": "Import preview", "import_push": "Import push", "export_to_node": "Take-back to node",
             "install_cli": "CLI installation", "update_cli": "CLI update",
-            "sync_from_node": "Sync from node", "refresh_models": "Model refresh",
+            "sync_from_node": "Sync from node", "refresh_account": "Account reading", "refresh_models": "Model refresh",
+            "exec_env": "Relayed command", "probe_env": "Env check",
         }[diag["kind"]]
         print(f"[ma-worker] {label} {diag['diag_id']} started...", flush=True)
         try:
@@ -795,7 +983,14 @@ class WorkerDaemon(WorkerDiagnostics):
 
         try:
             handler = handlers.get(kind) if isinstance(kind, str) else None
-            if handler is None:
+            refusal = self._refusal(diag)
+            if refusal is not None:
+                passed = False
+                extra_result.update(refusal={"code": refusal[0], "reason": refusal[1]}, summary=f"refused: {refusal[1]}")
+                checks.append({"name": "refused", "passed": False, "detail": refusal[1]})
+                if kind == "brain_turn":  # the Broker takes a turn for over by its state
+                    extra_result.update(turn_state="FAILED", turn_detail=refusal[1], session_id=None)
+            elif handler is None:
                 passed = False
                 checks.append({"name": "kind", "passed": False, "detail": f"Unknown diagnostic kind: {kind}"})
             else:
@@ -845,7 +1040,17 @@ class WorkerDaemon(WorkerDiagnostics):
             if adapter.executor_type == cli and (adapter.current_load or self._inflight.get(agent_id)):
                 result.extra["summary"] = f"failed: {cli} executor {agent_id} is busy"
                 return False
-        passed, summary, tail = await asyncio.to_thread(run_cli_install, diag["kind"], cli)
+        if not self.slots.close(cli):
+            result.extra["summary"] = f"failed: {cli} is at work for another computer"
+            return False
+        steps = InstallSteps()
+        reporter = asyncio.create_task(self._report_progress(diag["diag_id"], steps, INSTALL_PROGRESS_INTERVAL_SEC))
+        try:
+            passed, summary, tail = await asyncio.to_thread(run_cli_install, diag["kind"], cli, steps)
+        finally:
+            self.slots.open(cli)
+            reporter.cancel()
+            await asyncio.gather(reporter, return_exceptions=True)
         result.extra["summary"] = summary
         result.logs.append(tail)
         self._reregister_due = True
@@ -972,6 +1177,7 @@ class WorkerDaemon(WorkerDiagnostics):
         if adapter is None:
             result.checks.append({"name": "models", "passed": False, "detail": "Executor unavailable on this node"})
             return False
+        expire_cli_models(adapter.executor_type)
         probe = self._queue_model_probe(adapter, force=True)
         if probe is not None:
             await asyncio.shield(probe)
@@ -983,6 +1189,7 @@ class WorkerDaemon(WorkerDiagnostics):
             "available_models": list(profile.available_models),
             "default_model": profile.default_model,
             "models_detail": detail,
+            "effort_levels": profile.effort_levels,
         }
         found = f"{len(profile.available_models)} models" if profile.available_models else "No model list"
         result.checks.append({"name": "models", "passed": not detail, "detail": detail or found})
@@ -992,7 +1199,7 @@ class WorkerDaemon(WorkerDiagnostics):
     async def _upload_diagnostic_result(self, diag_id: str, result_payload: dict[str, Any]) -> bool | None:
         """True once the Broker has the result, None when it does not know the diagnostic or refuses the result's
         content (HTTP 400/404: sending it again gets the same answer), False for every other failure."""
-        async with httpx.AsyncClient(base_url=self.config.broker_url, transport=self._transport, timeout=15.0, trust_env=False) as client:
+        async with self._broker_client() as client:
             for retry_delay in (1, 2, None):
                 try:
                     response = await self._post_signed(
@@ -1039,7 +1246,7 @@ class WorkerDaemon(WorkerDiagnostics):
         for file_path in sorted(self.config.spool_dir.glob("report-*.json")):
             try:
                 report = json.loads(file_path.read_text(encoding="utf-8"))
-                async with httpx.AsyncClient(base_url=self.config.broker_url, transport=self._transport, timeout=15.0, trust_env=False) as client:
+                async with self._broker_client() as client:
                     resp = await self._post_signed(
                         client, f"/api/v1/worker/tasks/{report['task_id']}/report", report, accepted_status=(409,),
                     )
@@ -1058,32 +1265,71 @@ class WorkerDaemon(WorkerDiagnostics):
             for agent_id, adp in self.adapters.items()
             if agent_id not in self._draining and adp.executor_type != self._maintaining_cli
         }
-        ready_executors = [agent_id for agent_id, n in free.items() if n > 0]
-        if not ready_executors:
+        by_cli: dict[str, list[str]] = {}
+        for agent_id, count in free.items():
+            if count > 0 and not self.adapters[agent_id].refused:
+                by_cli.setdefault(slot_name(self.adapters[agent_id]), []).append(agent_id)
+        if not by_cli:
             return []
-        async with httpx.AsyncClient(base_url=self.config.broker_url, transport=self._transport, timeout=15.0, trust_env=False) as client:
-            resp = await self._post_signed(
-                client,
-                "/api/v1/worker/claim",
-                {
-                    "node_id": self.config.node_id,
-                    "executor_ids": ready_executors,
-                    "max_items": sum(free[w] for w in ready_executors),
-                },
-            )
-            resp.raise_for_status()
-            tasks = [self._normalize_claim(item) for item in resp.json().get("tasks", [])]
-        for item in tasks:
-            self._active_lease_ids.add(item["lease_id"])
-            self._lease_tasks[item["lease_id"]] = str((item.get("task_spec") or {}).get("task_id") or "")
-            agent_id = self._claim_executor_id(item)
-            self._inflight[agent_id] = self._inflight.get(agent_id, 0) + 1
-        return tasks
+        self._offer_places()
+        # One request for all is enough while nobody else counts on the places. Otherwise one per CLI: the Broker is told
+        # one number for the whole request, and must not fill it with tasks of a CLI that has fewer places left.
+        claimed: list[dict[str, Any]] = []
+        for clis in [list(by_cli)] if self.slots.alone(self) else [[cli] for cli in by_cli]:
+            try:
+                claimed += await self._claim({cli: {a: free[a] for a in by_cli[cli]} for cli in clis})
+            except Exception:
+                if not claimed:
+                    raise
+                break  # logged already; what the other requests brought must be worked on
+        return claimed
+
+    def _offer_places(self) -> None:
+        places: dict[str, int] = {}
+        for agent_id, adapter in self.adapters.items():
+            if agent_id not in self._draining and not adapter.refused:
+                cli = slot_name(adapter)
+                places[cli] = places.get(cli, 0) + adapter.max_concurrency
+        self.slots.offer(self, places, self.wake, home=self.home)
+
+    async def _claim(self, free: dict[str, dict[str, int]]) -> list[dict[str, Any]]:
+        """Ask for tasks for the agents of some CLIs (CLI to agent to free runs), as many as there are places."""
+        reserved = {cli: self.slots.reserve(self, cli, sum(agents.values())) for cli, agents in free.items()}
+        try:
+            ready_executors = [agent_id for cli, agents in free.items() if reserved[cli] for agent_id in agents]
+            if not ready_executors:
+                return []
+            async with self._broker_client() as client:
+                resp = await self._post_signed(
+                    client,
+                    "/api/v1/worker/claim",
+                    {
+                        "node_id": self.config.node_id,
+                        "executor_ids": ready_executors,
+                        "max_items": sum(reserved.values()),
+                    },
+                )
+                resp.raise_for_status()
+                tasks = [self._normalize_claim(item) for item in resp.json().get("tasks", [])]
+            for item in tasks:
+                self._active_lease_ids.add(item["lease_id"])
+                self._lease_tasks[item["lease_id"]] = str((item.get("task_spec") or {}).get("task_id") or "")
+                agent_id = self._claim_executor_id(item)
+                self._inflight[agent_id] = self._inflight.get(agent_id, 0) + 1
+                adapter = self.adapters.get(agent_id)
+                cli = slot_name(adapter) if adapter is not None else ""
+                if reserved.get(cli):
+                    reserved[cli] -= 1
+                    self._places[item["lease_id"]] = cli
+            return tasks
+        finally:
+            for cli, count in reserved.items():
+                self.slots.give_back(self, cli, count)
 
     @staticmethod
     def _normalize_claim(claim_item: dict[str, Any]) -> dict[str, Any]:
-        if "task_spec" not in claim_item:
-            return claim_item
+        if "task_spec" in claim_item and _claim_level(claim_item) == READ:
+            claim_item["task_spec"]["sandbox_mode"] = "read-only"  # of the two, the lower one holds
         return claim_item
 
     @staticmethod
@@ -1099,8 +1345,10 @@ class WorkerDaemon(WorkerDiagnostics):
         artifact_dir: Path,
         output_summary_path: Path,
         topology_block: str | None = None,
+        permission_level: str = "",
         language_note: str = "",
         env_tools: bool = True,
+        source_folders: list[str] | None = None,
     ) -> Path:
         role_guide = executor_role_guide(executor_type, task_spec.get("task_type"))
 
@@ -1113,6 +1361,8 @@ class WorkerDaemon(WorkerDiagnostics):
         if topology_block:
             # A pure function of the canvas, so it can stay in the cached prefix (CLAUDE.md gotcha).
             lines += ["# Canvas Topology", "", topology_block, "", "---", ""]
+        if permission_level:
+            lines += [permission_note(permission_level), "", "---", ""]
         lines += [
             f"# Task Assignment: {task_spec['task_id']} — {task_spec['title']}",
             "",
@@ -1135,6 +1385,10 @@ class WorkerDaemon(WorkerDiagnostics):
             lines.extend(["", "### Allowed Paths", *[f"- `{p}`" for p in ctx["allowed_paths"]]])
         if ctx.get("forbidden_paths"):
             lines.extend(["", "### Forbidden Paths", *[f"- `{p}`" for p in ctx["forbidden_paths"]]])
+        if source_folders:
+            lines.extend(source_folders_note(
+                source_folders, worktree_path, read_only=task_spec["sandbox_mode"] == "read-only",
+            ))
         scope_paths = task_spec.get("scope", {}).get("paths", [])
         if scope_paths:
             lines.extend(["", "### Expected Change Scope", *[f"- `{p}`" for p in scope_paths]])
@@ -1170,11 +1424,23 @@ class WorkerDaemon(WorkerDiagnostics):
         if self.env_policy_path.is_file():
             try:
                 ep = json.loads(self.env_policy_path.read_text(encoding="utf-8"))
-                my_envs = (ep.get("agent_envs") or {}).get(task_spec.get("target_agent"), [])
+                granted = (ep.get("agent_envs") or {}).get(task_spec.get("target_agent"), [])
+                my_envs = [e for e in granted if not env_out_of_reach(e, ep)]
+                relayed = [e for e in my_envs if _should_route_via_broker(e, str(ep.get("node_id") or ""))]
                 names = [
-                    f"- `{e.get('id')}` (**{e.get('name')}**, `{e.get('env_type')}`, host=`{e.get('host') or 'local'}`, permission=`{e.get('permission')}`)"
+                    f"- `{e.get('id')}` (**{e.get('name')}**, `{e.get('env_type')}`, host=`{e.get('host') or 'local'}`, permission=`{e.get('permission')}`"
+                    + (f"; relayed: at most {RELAY_MAX_COMMAND_SEC} s per command, no file transfer)" if e in relayed else ")")
                     for e in my_envs
                 ]
+                if len(my_envs) < len(granted):
+                    lines.extend([
+                        "",
+                        "## Environments you cannot use from here",
+                        "Your canvas lists these Envs, but they belong to another computer and you work on a paired one, from "
+                        "which they cannot be used. Do not try to reach them another way. If the task needs one, say so in "
+                        "`blockers`: the task has to go to an agent on the computer that connects to it.",
+                        *(f"- `{e.get('id')}` (**{e.get('name')}**)" for e in granted if e not in my_envs),
+                    ])
                 if my_envs and not env_tools:
                     lines.extend([
                         "",
@@ -1189,12 +1455,15 @@ class WorkerDaemon(WorkerDiagnostics):
                         "",
                         "## Authorized Remote Environments (`ma-env` MCP)",
                         "These Env nodes are authorized for you through the `ma-env` MCP tools (`list_authorized_envs`, "
-                        "`probe_env`, `exec_on_env`), which run from this Worker's network, also inside a "
-                        "network-restricted command sandbox:",
+                        "`probe_env`, `exec_on_env`). They run outside your command sandbox, so they also work where its "
+                        "network is closed:",
                         *names,
                         "For performance measurements (benchmarks, timings), call `exec_on_env` with `exclusive=true` so nothing else runs on that Env meanwhile.",
                     ])
-                    if any(e.get("permission") == "exec" and e.get("work_dir") for e in my_envs):
+                    if any(
+                        e.get("permission") == "exec" and e.get("work_dir") and e not in relayed
+                        and (e.get("env_type") or "local") in ("local", *SSH_ENV_TYPES) for e in my_envs
+                    ):
                         lines.append(
                             "Move files with `upload_to_env`, `sync_dir_to_env` and `download_from_env` (under the Env's work "
                             "directory); sync code with them instead of pasting it through commands."
@@ -1259,6 +1528,8 @@ class WorkerDaemon(WorkerDiagnostics):
             agent_id = self._claim_executor_id(claim_item)
             if self._inflight.get(agent_id, 0) > 0:
                 self._inflight[agent_id] -= 1
+            if cli := self._places.pop(lease_id, None):
+                self.slots.give_back(self, cli)
             self._lease_tasks.pop(lease_id, None)
             if task_id not in self._lease_tasks.values():
                 project_id = self._deferred_cleanups.pop(task_id, None)
@@ -1533,6 +1804,8 @@ class WorkerDaemon(WorkerDiagnostics):
         guardrails = claim_item.get("project_guardrails", {})
         ctx_pack = spec.get("context_pack") or {}
         output_summary_path = art_dir / "executor-summary.json"
+        source_folders = [str(folder) for folder in claim_item.get("source_folders") or []]
+        level = _claim_level(claim_item)
 
         topology = await self._deliver_topology(claim_item, adapter, worktree)
         # F56: the project's task language, repeated with every fix round's (English) feedback.
@@ -1544,8 +1817,10 @@ class WorkerDaemon(WorkerDiagnostics):
             artifact_dir=art_dir,
             output_summary_path=output_summary_path,
             topology_block=topology,
+            permission_level=level,
             language_note=language_note,
             env_tools=self._env_tools_attached(adapter, spec["sandbox_mode"]),
+            source_folders=source_folders,
         )
 
         limits = spec.get("execution_limits", {})
@@ -1558,9 +1833,15 @@ class WorkerDaemon(WorkerDiagnostics):
         if (claim_item.get("task_context") or {}).get("spec_amended") and ctx_pack.get("resume_session_id"):
             # Send the updated task instructions along with the feedback when resuming a session after an amendment.
             followup = prompt_file.read_text(encoding="utf-8")  # ends with the language note already
-        elif followup and language_note and not worktree.merge_commit:
-            # A resumed session gets only this text: repeat the task language after the Broker's feedback (F56).
-            followup = f"{followup}\n\n{language_note}"
+        elif followup:
+            # A resumed session gets only this text: repeat the task language after the Broker's feedback (F56), and
+            # the source folders and the permission level, which may have changed since.
+            if level:
+                followup = f"{followup}\n\n{permission_note(level)}"
+            if source_folders and spec["sandbox_mode"] != "read-only":
+                followup = f"{followup}\n\nOnly changes inside {_folder_names(source_folders)} can be delivered."
+            if language_note and not worktree.merge_commit:
+                followup = f"{followup}\n\n{language_note}"
 
         env_lock_context = self._env_lock_context_for(
             str(spec["target_agent"]), task_id=task_id, lease_id=lease_id, attempt_no=attempt_no,
@@ -1590,6 +1871,7 @@ class WorkerDaemon(WorkerDiagnostics):
             project_env=project.env.env() if project is not None else {},
             project_python=(project.env.python() or "") if project is not None else "",
             reasoning_effort=str((claim_item.get("model_choice") or {}).get("reasoning_effort") or ""),
+            permission_level=level,
         )
         if worktree.merge_commit:
             merge_feedback = []
@@ -1603,6 +1885,8 @@ class WorkerDaemon(WorkerDiagnostics):
                 _MERGE_RESOLUTION_INSTRUCTION,
                 "Leave the merge uncommitted for the Worker.",
             ])
+            if level and invocation.resume_session_id and not followup:
+                merge_feedback += ["", permission_note(level)]
             feedback = "\n".join([*merge_feedback, *([language_note] if language_note else [])])
             invocation.followup_prompt = "\n\n".join(filter(None, (followup, feedback)))
             prompt_file.write_text(fresh_followup_prompt(invocation, feedback), encoding="utf-8")
@@ -1617,6 +1901,9 @@ class WorkerDaemon(WorkerDiagnostics):
         hygiene: HygieneResult | None = None
         exec_failed_status: str | None = None
         transcript_lines: list[str] = []
+        if level:
+            transcript_lines.append(f"[{utc_now_iso()[11:19]}] (EXECUTING_AGENT) Permission level: {level}")
+            logger.info("Task %s attempt %s runs at permission level %s", task_id, attempt_no, level)
         usage: dict[str, Any] = {}
 
         try:
@@ -1638,6 +1925,8 @@ class WorkerDaemon(WorkerDiagnostics):
                 # Verification and hygiene share the fix budget while the executor lease stays active.
                 commands = spec.get("verification", {}).get("commands", [])
                 while True:
+                    if level and _stopped_for_permission(await adapter.collect_summary(handle), level):
+                        break  # the work is unfinished on purpose: checks and fix rounds would only spend time on it
                     merge_failure = self.workspace.merge_failure(spec, worktree)
                     if not merge_failure:
                         verify_outcome = await self._verify_task(invocation, spec["project_id"], commands, project=project)
@@ -1650,6 +1939,7 @@ class WorkerDaemon(WorkerDiagnostics):
                     if fix_rounds_used >= local_fix_limit:
                         break
                     fix_rounds_used += 1
+                    self._progress[task_id].fix_round = fix_rounds_used
                     if merge_failure:
                         failed_details = f"{merge_failure}\n{_MERGE_RESOLUTION_INSTRUCTION}"
                     elif hygiene is not None:
@@ -1657,6 +1947,11 @@ class WorkerDaemon(WorkerDiagnostics):
                         failed_details = "Worker hygiene checks failed. Fix the findings below."
                         if not hygiene.secret_scan_passed:
                             failed_details += " Use runtime variables for credentials instead of literal values in added lines."
+                        if source_folders and any(f.get("reason") == "outside_allowed_paths" for f in findings):
+                            failed_details += (
+                                f" Only {_folder_names(source_folders)} can be delivered: move what lies outside the "
+                                "paths this task may change into them, or remove it."
+                            )
                         failed_details += "\n" + json.dumps(findings, ensure_ascii=False)
                     else:
                         failed_details = VERIFY_FIX_INTRO + "\n\n" + "\n\n".join(
@@ -1876,6 +2171,8 @@ class WorkerDaemon(WorkerDiagnostics):
             "blockers": normalize_report_blockers(worker_blockers + summary_obj.blockers),
             "artifacts": uploaded_artifacts,
         }
+        if final_status == "BLOCKED_NEEDS_DECISION" and _stopped_for_permission(summary_obj, _claim_level(claim_item)):
+            report["needs_permission"] = summary_obj.needs_permission
         if claim_item.get("report_details") and spec.get("task_type") in READ_ONLY_TASK_TYPES:
             if details := _report_details(art_dir / "executor-summary.json", report["summary"]):
                 report["details"] = details
@@ -1959,7 +2256,7 @@ class WorkerDaemon(WorkerDiagnostics):
         files_with_kind: list[tuple[Path, str]],
     ) -> list[dict[str, Any]]:
         uploaded: list[dict[str, Any]] = []
-        async with httpx.AsyncClient(base_url=self.config.broker_url, transport=self._transport, timeout=15.0, trust_env=False) as client:
+        async with self._broker_client() as client:
             for lf, kind in files_with_kind:
                 if not lf.is_file() or lf.stat().st_size > self.config.max_artifact_bytes:
                     continue
@@ -1996,7 +2293,7 @@ class WorkerDaemon(WorkerDiagnostics):
             if verification is not None:
                 payload.setdefault("progress", {})["verification"] = verification
         try:
-            async with httpx.AsyncClient(base_url=self.config.broker_url, transport=self._transport, timeout=8.0, trust_env=False) as client:
+            async with self._broker_client(8.0) as client:
                 resp = await self._post_signed(
                     client,
                     f"/api/v1/worker/tasks/{task_id}/heartbeat",
@@ -2047,7 +2344,7 @@ class WorkerDaemon(WorkerDiagnostics):
         spool_file = self.config.spool_dir / f"report-{report['task_id']}-a{report['attempt_no']}-{int(time.time())}.json"
         self._reported_leases.add(report["lease_id"])
         try:
-            async with httpx.AsyncClient(base_url=self.config.broker_url, transport=self._transport, timeout=15.0, trust_env=False) as client:
+            async with self._broker_client() as client:
                 resp = await self._post_signed(client, f"/api/v1/worker/tasks/{report['task_id']}/report", report)
                 resp.raise_for_status()
                 return resp.json()
@@ -2066,11 +2363,15 @@ class WorkerDaemon(WorkerDiagnostics):
         claimed = await self.claim_available_tasks()
         results = await asyncio.gather(*(self.process_claimed_task(item) for item in claimed))
         # A one-shot Worker can claim tasks while probing, but must upload the result before exiting.
-        await asyncio.gather(*(task for task in self._background_tasks if task.get_name() in ("probe_node_env", "refresh_models", "install_cli", "update_cli")))
+        await asyncio.gather(*(task for task in self._background_tasks if task.get_name() in (
+            "probe_node_env", "refresh_account", "refresh_models", "install_cli", "update_cli", "exec_env", "probe_env")))
         return results
 
     async def run_forever(self) -> None:
+        self._loop = asyncio.get_running_loop()
         add_vendor_dirs_to_path()
+        await self._prepare_process()
+        self._offer_places()
         try:
             await self._poll_until_stopped()
         finally:
@@ -2081,6 +2382,10 @@ class WorkerDaemon(WorkerDiagnostics):
             self._account_probes.clear()
             self._account_probe_pending.clear()
             await self._cancel_model_probes()
+            if self._signals is not None:
+                self._signals.cancel()
+                await asyncio.gather(self._signals, return_exceptions=True)
+                self._signals = None
 
     async def register_initial(self) -> bool:
         """Register before polling and let stop() interrupt both requests and backoff."""
@@ -2131,12 +2436,14 @@ class WorkerDaemon(WorkerDiagnostics):
             return
         address = broker_origin(self.config.broker_url)
         print(f"[ma-worker] Polling {address} every {self.config.poll_interval_sec}s (Ctrl+C to stop)", flush=True)
-        running_tasks: set[asyncio.Task[Any]] = set()
         while not self._stop_event.is_set():
+            self._wake.clear()  # before the pass: a signal during it means another pass
             try:
                 await self.sync_remote_config_and_diagnostics()
                 if self._stop_event.is_set():
                     break
+                if not self._goes_on():
+                    raise httpx.ConnectError("The Broker did not answer")
                 for adapter in self.adapters.values():
                     self._queue_account_probe(adapter)
                 if self._reregister_due or time.time() - self._last_register_ts >= self.config.heartbeat_interval_sec:
@@ -2153,19 +2460,61 @@ class WorkerDaemon(WorkerDiagnostics):
                         flush=True,
                     )
                     t = asyncio.create_task(self.process_claimed_task(item))
-                    running_tasks.add(t)
-                    t.add_done_callback(running_tasks.discard)
+                    self._running_tasks.add(t)
+                    t.add_done_callback(self._running_tasks.discard)
             except (httpx.HTTPError, httpx.InvalidURL):
                 pass  # Already logged by the Broker request.
             except Exception as exc:
                 print(f"[ma-worker] Loop error: {self._broker_error_reason(exc)}", flush=True)
+            if self._signals is None and not self._stop_event.is_set():
+                self._signals = asyncio.create_task(self._listen_for_signals())
             try:
-                await asyncio.wait_for(self._stop_event.wait(), timeout=self.config.poll_interval_sec)
+                await asyncio.wait_for(self._wake.wait(), timeout=self._pause_sec())
             except asyncio.TimeoutError:
                 continue
 
+    async def _listen_for_signals(self) -> None:
+        """Let the Broker bring the next poll forward. A signal carries no work and none is needed: without this stream (an
+        older Broker, a proxy that holds it back) the Worker polls as often as ever, so its loss is not worth a warning."""
+        path = "/api/v1/worker/stream?" + urlencode({"node_id": self.config.node_id})
+        delay = SIGNAL_RETRY_SEC
+        while True:
+            try:
+                async with self._broker_client(
+                    httpx.Timeout(15.0, read=SIGNAL_SILENCE_SEC),
+                ) as client, client.stream("GET", path, headers=self._worker_headers()) as response:
+                    response.raise_for_status()
+                    async for line in response.aiter_lines():
+                        delay = SIGNAL_RETRY_SEC
+                        if line.startswith("event:") and line[6:].strip() not in ("connected", "ping"):
+                            self._wake.set()
+            except (httpx.HTTPError, httpx.InvalidURL):
+                pass
+            await asyncio.sleep(random.uniform(delay * 0.8, delay))
+            delay = min(delay * 2, REGISTER_RETRY_MAX_SEC)
+
     def stop(self) -> None:
         self._stop_event.set()
+        self._wake.set()
+
+    def wake(self) -> None:
+        """Poll now instead of at the next turn. Any thread may call."""
+        if self._loop is not None:
+            try:
+                self._loop.call_soon_threadsafe(self._wake.set)
+            except RuntimeError:  # it has ended
+                pass
+
+    async def end_work(self) -> None:
+        """Cancel what still runs after `run_forever`, which ends the processes of it, and give every place back."""
+        try:
+            left = {*self._running_tasks, *self._background_tasks}
+            for task in left:
+                task.cancel()
+            if left:
+                await asyncio.wait(left, timeout=WORK_END_SEC)
+        finally:
+            self.slots.leave(self)
 
 
 async def pair_with_broker(
@@ -2176,9 +2525,13 @@ async def pair_with_broker(
     local_root: Path | None = None,
     network_mode: str = "local",
     transport: httpx.AsyncBaseTransport | None = None,
+    guest: bool = False,
 ) -> WorkerConfig:
-    """Zero-config node onboarding: exchange a one-time pairing token for persistent node credentials."""
+    """Zero-config node onboarding: exchange a one-time pairing token for persistent node credentials. `guest`: this
+    process has a Worker of its own, whose Node.js and settings stay as they are."""
     root = (local_root or default_local_root()).resolve()
+    if not guest:
+        private_node.use(root)
     sys_name = platform.system().lower()
     host_os = "windows" if sys_name.startswith("win") else ("macos" if sys_name == "darwin" else "linux")
     raw_host = (node_id or platform.node() or "worker-node").lower()
@@ -2193,7 +2546,7 @@ async def pair_with_broker(
         "network_mode": network_mode,
         "discovered_tools": await asyncio.to_thread(discover_host_tools),
     }
-    async with httpx.AsyncClient(base_url=broker_url.rstrip("/"), transport=transport, timeout=15.0, trust_env=False) as client:
+    async with httpx.AsyncClient(base_url=broker_url.rstrip("/"), transport=transport, timeout=15.0, trust_env=False, verify=broker_tls()) as client:
         resp = await client.post("/api/v1/worker/pair", json=payload)
         resp.raise_for_status()
         data = resp.json()

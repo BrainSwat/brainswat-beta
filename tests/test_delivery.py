@@ -136,7 +136,17 @@ async def test_delivery_is_decided_from_the_source_record_for_each_kind(broker, 
     make_repo(repo)
     assert (await client.post("/api/live/projects", json={"project_id": "land", "source": "path", "path": str(repo)})).status_code == 200
     kind, available, reason, body = await delivery(client, "land")
-    assert (kind, available, reason, body["details"]) == ("land", False, "no_verification", {"path": str(repo.resolve()), "branch": "main"})
+    own = {"branch": "agent/integration", "up_to_date": False}
+    assert (kind, available, reason, body["details"]) == (
+        "land", False, "no_verification", {"path": str(repo.resolve()), "branch": "main", "own_branch": own})
+    # Without them it can still go to a branch of its own, which leaves main alone.
+    main = git(repo, "rev-parse", "main")
+    assert (await client.post("/api/live/projects/land/integration/export")).status_code == 200
+    assert (await delivery(client, "land"))[3]["details"]["own_branch"] == {**own, "up_to_date": True}
+    assert git(repo, "rev-parse", "agent/integration") == sched.get_project("land")["integration_commit"]
+    assert git(repo, "rev-parse", "main") == main
+    last = (await delivery(client, "land"))[3]["last"]
+    assert (last["kind"], last["branch"]) == ("export", "agent/integration")
     sched.set_default_verification_commands("land", [{"name": "ok", "cmd": "true", "required": True}])
     assert (await delivery(client, "land"))[:3] == ("land", True, None)
 
@@ -353,3 +363,57 @@ async def test_delivery_marks_opened_pull_request_up_to_date_only_when_commit_ma
     _, available, _, failed = await delivery(client, "pr", "r1")
     assert available is True
     assert failed["details"]["pull_request"]["up_to_date"] is False
+
+
+async def test_the_whole_batch_can_be_read_before_it_is_delivered(broker, tmp_path):
+    """What Deliver would bring there, by file and by task; bounded like a task's diff, and nothing is changed by reading."""
+    app, client, sched = broker
+    repo = tmp_path / "shop"
+    make_repo(repo)
+    created = (await client.post("/api/live/projects", json={"project_id": "shop", "name": "Shop", "source": "path", "path": str(repo)})).json()
+    assert not created.get("import_error"), created
+    url = "/api/live/projects/shop/integration/diff"
+    assert (await client.get(url)).json()["files"] == []
+
+    bare = sched.config.bare_repos_dir / "shop.git"
+    work = tmp_path / "work"
+    subprocess.run(["git", "clone", "-q", "-b", "agent/integration", str(bare), str(work)], check=True)
+    for task_id, name, text in (("t-1", "app.py", "print('hi')\n-- a\n"), ("t-2", "说明.md", "# 说明\n"), ("t-2", "app.py", "print('hi')\n-- b\n")):
+        (work / name).write_text(text, encoding="utf-8")
+        git(work, "add", "-A")
+        git(work, "-c", "user.name=t", "-c", "user.email=t@example.test", "commit", "-q", "-m", f"Do {task_id}\n\nBrainSwat-Task: {task_id}\nBrainSwat-Agent: a")
+    git(work, "push", "-q", "origin", "HEAD:refs/heads/agent/integration")
+    head = git(work, "rev-parse", "HEAD")
+    with sched.storage.transaction() as conn:
+        conn.execute("UPDATE projects SET integration_commit = ? WHERE project_id = 'shop'", (head,))
+    # The source goes on meanwhile: that is no change of the batch.
+    (repo / "other.txt").write_text("mine\n", encoding="utf-8")
+    git(repo, "add", "-A")
+    git(repo, "-c", "user.name=t", "-c", "user.email=t@example.test", "commit", "-q", "-m", "mine")
+
+    before = scan(repo)
+    # One of its files, as it was before the batch and as it is on the branch now: the Broker's own copy has no such branch.
+    async def shown(path, **asked):
+        return await client.get("/api/live/files/info", params={"project_id": "shop", "path": path, **asked})
+    assert not (await shown("app.py", side="before")).json()["text"].endswith("-- b\n")
+    assert (await shown("app.py")).json()["text"].endswith("-- b\n")
+    assert (await shown("说明.md", side="before")).status_code == 404 and (await shown("说明.md")).status_code == 200
+    assert (await shown("other.txt", side="before")).status_code == 404 and (await shown("other.txt", ref="main")).json()["text"] == "mine\n"
+    diff = (await client.get(url)).json()
+    assert [(f["path"], f["status"], f["additions"], f["deletions"]) for f in diff["files"]] == [("app.py", "M", 1, 0), ("说明.md", "A", 1, 0)]
+    assert "+-- b" in diff["files"][0]["patch"] and diff["total_files"] == 2
+    assert diff["tasks"] == [{"task_id": "t-1", "title": "t-1", "files": ["app.py"]}, {"task_id": "t-2", "title": "t-2", "files": ["说明.md", "app.py"]}]
+    assert scan(repo) == before
+    assert (await client.get("/api/live/projects/none/integration/diff")).status_code == 404
+
+
+async def test_the_batch_of_a_plain_folder_is_what_was_changed_since_it_was_last_written_back(broker, tmp_path):
+    app, client, sched = broker
+    folder = make_folder(tmp_path / "files")
+    assert (await client.post("/api/live/projects", json={"project_id": "files", "source": "path", "path": str(folder)})).status_code == 200
+    url = "/api/live/projects/files/integration/diff"
+    assert (await client.get(url)).json()["files"] == []
+    commit_change(sched, "files", tmp_path, lambda work: (work / "docs" / "plan.md").write_text("# plan v2\n", encoding="utf-8"))
+    assert [f["path"] for f in (await client.get(url)).json()["files"]] == ["docs/plan.md"]
+    assert (await client.post("/api/live/projects/files/integration/export")).status_code == 200
+    assert (await client.get(url)).json()["files"] == []

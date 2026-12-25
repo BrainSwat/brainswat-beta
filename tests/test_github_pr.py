@@ -9,7 +9,7 @@ import httpx
 import pytest
 
 from ma_git import upstream
-from ma_git.github_pr import build_pr_body, parse_github_remote, publish_run_pull_request
+from ma_git.github_pr import build_pr_body, open_pull_request, parse_github_remote, publish_run_pull_request
 
 
 TOKEN = secrets.token_hex(16)
@@ -21,6 +21,11 @@ def git(repo, *args):
     return subprocess.run(
         ["git", "-C", str(repo), *args], check=True, capture_output=True, text=True, input=""
     ).stdout.strip()
+
+
+def shown(body):
+    """The text as GitHub shows it: without the note of what we wrote."""
+    return body.partition("<!-- bswat ")[0].strip()
 
 
 def commit(repo, message, *parents):
@@ -40,15 +45,17 @@ def publication(tmp_path):
 
 
 def test_open_retry_update_and_reject_divergence(publication):
-    calls = []
+    calls, there = [], {}
 
     def github(request):
         assert request.headers["Authorization"] == f"Bearer {TOKEN}"
         if request.method == "GET":
             assert dict(request.url.params) == {"head": f"org:{HEAD}", "base": "trunk", "state": "open"}
-            return httpx.Response(200, json=[PR] if calls else [])
-        calls.append((request.method, request.url.path, json.loads(request.content)))
-        return httpx.Response(201 if request.method == "POST" else 200, json=PR)
+            return httpx.Response(200, json=[there] if there else [])
+        sent = json.loads(request.content)
+        there.update(PR, title=sent["title"], body=sent["body"])
+        calls.append((request.method, request.url.path, {**sent, "body": shown(sent["body"])}))
+        return httpx.Response(201 if request.method == "POST" else 200, json=there)
 
     publication["http"] = httpx.MockTransport(github)
     remote, source = publication["push_url"], publication["bare_repo"]
@@ -67,6 +74,36 @@ def test_open_retry_update_and_reject_divergence(publication):
     assert publish_run_pull_request(**publication)["outcome"] == "push_rejected"
     assert git(remote, "rev-parse", HEAD) == second
     assert len(calls) == 3
+
+
+def test_what_somebody_edited_in_a_pull_request_stays():
+    there = {}
+
+    def github(request):
+        if request.method == "GET":
+            return httpx.Response(200, json=[there] if there else [])
+        there.update(PR, **{key: value for key, value in json.loads(request.content).items() if key in ("title", "body")})
+        return httpx.Response(200, json=there)
+
+    def deliver(title, body):
+        result = open_pull_request(head=HEAD, base="trunk", owner="org", repo="project", token=TOKEN, title=title, body=body,
+                                   http=httpx.MockTransport(github))
+        assert result == {"outcome": "updated" if number else "opened", **PR}
+        return there["title"], shown(there["body"])
+
+    number = 0
+    assert deliver("One", "- a\n- b") == ("One", "- a\n- b")
+    number = 1
+    there["body"] = there["body"].replace("\n", "\r\n")  # saved in GitHub's editor without a change
+    assert deliver("Two", "- a\n- c") == ("Two", "- a\n- c")
+    there["title"] = "Better title"
+    assert deliver("Three", "- d") == ("Better title", "- d")
+    assert deliver("Four", "- e") == ("Better title", "- e")  # and it stays edited
+    there["body"] = "Please look at a.py first.\n" + there["body"]
+    assert deliver("Five", "- f") == ("Better title", "Please look at a.py first.\n- e")
+    there["title"] = "Six"
+    there["body"] = "All mine"  # nothing tells any more what we wrote
+    assert deliver("Seven", "- g") == ("Six", "All mine")
 
 
 def test_refuse_unsafe_push_before_io(publication, monkeypatch):

@@ -1,12 +1,12 @@
 # 09 概念与术语
 
-> 2026-12-04 与操作员定稿。新写的代码、界面与文档一律使用本文的名称；旧名称的迁移见 [ROADMAP](ROADMAP.md) T4。
+> 2026-12-04 与操作员定稿。新写的代码、界面与文档一律使用本文的名称；旧名称的迁移见 [ROADMAP](ROADMAP.md) T4。代码名与界面名不同的，表里两个都写。系统怎么工作见 [architecture.md](architecture.md)（英文）。
 
 ## 1. 核心约定
 
 - **Agent 是实体，Brain 与执行者是角色。** 一个 Agent 就是一个可驱动的 CLI 实例（Codex、AGY、Claude、自定义 CLI）。同一个 Agent 可以既当 Brain 又当执行者（例如 `local-claude-1`）。见 [01 §4.1](01-architecture-overview.md)：Brain 是角色而非位置。
 - **节点是机器。** 「Worker」只指节点上运行的守护进程，不再用来称呼 Agent。
-- **项目是代码单元。** 「目录」只指项目源码在 Broker 所在机器上的路径，不再作为项目的别名。
+- **项目是代码单元。** 「目录」只指项目源码所在的路径，不再作为项目的别名。
 - **画布上的元素叫卡片**，不叫节点。
 
 ## 2. 术语表
@@ -17,42 +17,52 @@
 
 | 中文 | 英文 | 代码名 | 定义 |
 | --- | --- | --- | --- |
-| 操作员 | Operator | `operator` | 人。经 Studio 与操作员令牌拥有全部权限 |
+| 操作员 | Operator | `operator` | 人。经界面与操作员令牌拥有全部权限；界面上直接称「你」 |
 | Agent | Agent | `agent_id` | 可驱动的 CLI 实例，挂在某个节点上，ID 如 `local-codex-1` |
-| Brain（大脑） | Brain | `brains`、`owner_brain_id` | 角色：负责批次，规划与派发；持 Brain 令牌，经 MCP 操作，只能改自己名下的批次 |
-| 交互态 / 托管态 | Interactive / Hosted | `brains.managed`、`driver_state`（见 docs/12） | Brain 的两种运行状态：用户接入对话，或无人值守时自动处理事件。Claude 由一个常驻后台会话（`claude --bg`）同时承担两者，用户用 `claude attach` 接入。Codex、AGY 没有后台常驻能力，托管态按事件逐轮唤醒（`brains.turn_executor`），同一时刻只有持 **Brain 租约**（`brains.lease_holder`）的一轮在驱动会话 |
-| 会话租约 | Brain session lease | （设计中） | 保证同一时刻只有一个进程驱动 Brain 会话；两个进程交替驱动同一会话会分叉 |
-| 自主档位 | Autonomy level | `runs.autonomy`（`suggest` / `semi` / `full`） | 批次级：建议 / 半自动（默认）/ 全自动，决定 Brain 派发与验收时是否需要人 |
+| Brain（大脑）；0.6.0 起界面上叫「规划者」 | Brain；0.6.0 起界面上叫 Orchestrator | `brains`、`owner_brain_id` | 角色：负责批次，规划与派发；持 Brain 令牌，经 MCP 操作，只能改自己名下的批次 |
+| 交互态 / 托管态 | Interactive / Hosted | `brains.managed`、`turn_executor`、`driver_state` | Brain 的两种运行状态：用户自己开着会话当 Brain，或由 Worker 按事件逐轮唤起（托管，工作台里的都是这种）。空闲时不运行 |
+| 会话租约 | Brain session lease | `brains.lease_holder` | 托管的一轮从开始到交回结果都持有它，保证同一时刻只有一个进程驱动 Brain 会话；过期收回，算这一轮失败 |
+| 自主档位 | Autonomy level | `runs.autonomy`（`suggest` / `semi` / `full`） | 批次级：建议（工作台写作「先问我」）/ 半自动（默认）/ 全自动，决定 Brain 派发与验收时是否需要人；工作台上叫「自主程度」 |
 | 执行者 | Executor | `ExecutorAdapter` | 角色：领取任务，在工作区中改代码。适配器把 Agent 接成执行者 |
-| Broker | Broker | `ma_broker` | 中枢：调度、存储（SQLite，运行时唯一权威）、Git 网关、Studio 后端 |
+| Broker | Broker | `ma_broker` | 中枢：调度、存储（SQLite，运行时唯一权威）、Git 网关、界面的后端 |
+| 工作台 | Workbench | `app/` | 默认的界面（`/app/`）：画布在中间，对话在侧，文件、改动和交付开成标签 |
+| 旧版界面 | Classic view | `src/ma_studio/static/`；代码和旧文档里叫 Studio | 原来的界面（`/index.html`），与工作台用同一份数据；少数功能只在这里有 |
 | Worker 守护进程 | Worker daemon | `ma_worker` | 运行在节点上：领取、管理工作区、跑验收、推送任务分支 |
 
 ### 2.2 部署
 
 | 中文 | 英文 | 代码名 | 定义 |
 | --- | --- | --- | --- |
-| 节点 | Node | `worker_nodes`、`node_id` | 一台运行 Worker 守护进程的机器，下挂多个 Agent。`ma serve` 的内置 Worker 也是一个节点 |
+| 节点 | Node | `worker_nodes`、`node_id` | 一台运行 Worker 守护进程的机器，下挂多个 Agent；工作台上叫「电脑」。`bswat serve` 的内置 Worker 也是一个节点 |
 | 环境 | Env | `envs`、`worker_node_id` | 逻辑执行环境（本机、SSH、容器等），绑定到一个节点，环境命令由该节点执行 |
-| 配对 / 节点凭据 | Pairing / Node credential | `pairing_tokens`、`node_credentials` | 节点加入 Broker 的方式与它的身份 |
+| 配对 / 节点凭据 | Pairing / Node credential | `pairing_tokens`、`node_credentials` | 节点用一次性的配对码加入 Broker，换到只属于它的凭据 |
+| Tailscale 配对 | Pairing over Tailscale | `tailnet_nodes`、`JoinedWorker` | 两台都装了 BrainSwat、登录同一个 Tailscale 账号的电脑互相帮忙：来帮忙的一方点「加入」，派活的一方核对数字后点「同意」。一次配对只有一个方向 |
 | 诊断 | Diagnostic | `node_diagnostics` | Broker 交给节点执行的环境命令或探测 |
 
-### 2.3 拓扑（Studio）
+### 2.3 拓扑（画布）
 
 | 中文 | 英文 | 代码名 | 定义 |
 | --- | --- | --- | --- |
 | 画布 | Canvas | `canvases` | 一张拓扑图，也是一套完整的配置：项目、团队、环境和它们之间的连线；可以复制（顺手把项目卡片换成另一个项目）和删除 |
-| 生效画布 | Governing canvas | `project_canvas`（项目 ID → 画布 ID） | 一个项目同一时刻只由一张画布管：权限、Brain 的项目范围和说明都只按这张画布编译，其他画布上对该项目的连线不产生权限。项目只在一张画布上时就是它；复制画布后原来那张继续生效；生效画布被删除或不再包含该项目时，只剩一张就自动改为它，否则撤销权限，等操作员选择。与 `active_canvas_id`（Studio 正在显示的画布，由顶栏的「画布」选择器决定）无关：在非生效画布上，Studio 写明项目现在由哪张画布管，并给出「改用这张画布」；对话和批次记录创建时的画布，运行模式只列出所选画布的对话，对话所在画布不是生效画布时只读 |
+| 生效画布 | Governing canvas | `project_canvas`（项目 ID → 画布 ID） | 一个项目同一时刻只由一张画布管：权限、Brain 的项目范围和说明都只按这张画布编译，其他画布上对该项目的连线不产生权限。项目只在一张画布上时就是它；复制画布后原来那张继续生效；生效画布被删除或不再包含该项目时，只剩一张就自动改为它，否则撤销权限，等操作员选择。工作台只显示生效画布；一个项目的几张画布在旧版界面里管理，那里正在显示哪一张（`active_canvas_id`）与哪张生效无关。对话和批次记录创建时的画布，对话所在画布不是生效画布时只读 |
 | 卡片 | Card | `cards`、`entity_id` | 画布上的元素，分 Agent 卡片、项目卡片、环境卡片；每张卡片对应 Broker 中真实存在的实体 |
-| 连线 / 权限 | Edge / Permission | `edges`、`permission` | `delegate`、`worktree-rw`、`read-only`、`exec` 等。项目卡片和环境卡片之间不连线；`hosted-on` 只剩 Agent—环境（等同 `inspect-only`）和环境—环境两种用法 |
+| 连线 | Line（代码里 edge） | `edges`、`permission` | 谁可以对谁做什么：规划者给 Agent 派任务（`delegate`），Agent 改或只看项目的代码（`worktree-rw`、`read-only`），Agent 用环境（`exec` 运行命令，`inspect-only` 只看状态）。`peer`、`review-only`、`hosted-on` 是旧画布留下的，不能靠它们派任务。项目卡片和环境卡片之间不连线 |
+| 权限档位 | Permission level | `permission_level` | 一个任务能做到哪一步：只读（`read`）、改代码（`edit`）、改代码并联网（`edit_net`，默认）、完全放开（`full`） |
+| 权限上限 | Ceiling | `agent_project_permissions` | 一个 Agent 在一个项目里最高的档位，只有操作员能改；任务要得更多时先问操作员，允许只对那一个任务有效 |
+| 权限缺口 | Permission gap | `permission_gaps`、`agent_permissions` | 某台电脑上的 Agent 守不住的限制，由 Worker 上报；操作员同意一次后，对该 Agent 在所有项目里有效 |
 | 拓扑策略 | Topology policy | `topology_policies` | 画布编译后下发给 Broker 的策略，派发与领取时都检查 |
-| 拓扑块 | Compiled topology block | `src/ma_studio/compiler.py` | 写进 Agent 提示词的静态拓扑说明，不含实时状态 |
+| 拓扑块 | Compiled topology block | `src/ma_studio/compiler.py` | 交给 Agent 的静态拓扑说明（写进它的 CLI 读取的说明文件，或放进提示词），不含实时状态 |
 
 ### 2.4 代码
 
 | 中文 | 英文 | 代码名 | 定义 |
 | --- | --- | --- | --- |
 | 项目 | Project | `projects`、`project_id`；画布上的项目卡片使用 `kind: "project"` | 一个仓库及其上限配置 |
-| 目录 | Directory | 项目卡片的 `path` | 项目源码在 Broker 所在机器上的目录，用于「取回到本地」「同步 main」「合入 main」。从其他节点的目录导入的项目不看它，来源以 Broker 记录的节点和路径为准。项目卡片和环境卡片之间不连线 |
+| 目录 | Directory | 项目卡片的 `path` | 只用来显示。项目的代码从哪来、交付到哪去，以「来源」为准 |
+| 来源 | Source | `project_sources` | 导入时记下的代码出处：一个 git 地址、一个目录（git 仓库或普通文件夹，在 Broker 的机器或某个节点上），或者几个地方 |
+| 地方 | Place | `project_source_items` | 几个地方合成一个项目时的其中一个，在项目里是一个顶层文件夹；拿新代码要么全部拿到、要么都不动；交付前先把各地方都检查一遍，有一个不通过就都不送 |
+| 拿最新代码 | Get the newest code | `sync`（旧版界面叫「同步」） | 把来源的新提交带进集成分支 |
+| 交付 | Delivery | `delivery`、`project_deliveries` | 操作员点一次，把集成分支送回来源：合入本地分支、开 PR、推新分支或写回文件夹。只有它会改到操作员自己的代码 |
 | 裸仓库 | Bare repo | `repos/<project>.git` | Broker 托管的代码中转站：跨机器分发、服务端强制分支规则、隔离操作员的工作副本 |
 | 集成分支 | Integration branch | `agent/integration` | 验收后合入此处；自动化永不写 `main` |
 | 任务分支 | Task branch | `agent/*` | 每次尝试一条；任务结束后由 Broker 清理（合入的复查完就删，失败、取消的留 7 天） |
@@ -65,7 +75,8 @@
 
 | 中文 | 英文 | 代码名 | 定义 |
 | --- | --- | --- | --- |
-| 批次 | Run | `runs`、`run_id` | 一次有边界的工作：属于一个项目，有负责人（Brain 或操作员）、目标（`goal`）、预算与熔断 |
+| 对话 | Conversation | `conversations` | 操作员和规划者说话的地方，一件事一个对话；批次从对话里开始，进度和结果也显示在这里 |
+| 批次 | Batch（代码里 run） | `runs`、`run_id` | 一次有边界的工作：属于一个项目，有负责人（Brain 或操作员）、目标（`goal`）、预算与熔断 |
 | 任务 | Task | `tasks`、TaskSpec | 批次中的一个单元：类型、目标 Agent（`target_agent`）、验收命令 |
 | 依赖 | Dependency | `task_deps` | 任务之间的 DAG，限于同一批次 |
 | 尝试 | Attempt | `attempts`、`attempt_no` | 任务的一次执行，有自己的任务分支与工作区 |
@@ -83,6 +94,7 @@
 | 中文 | 英文 | 代码名 | 定义 |
 | --- | --- | --- | --- |
 | 事件 | Event | `events` | 审计流；需要决策的事件唤醒 Brain |
+| 收件箱；工作台上是「等你」 | Inbox / Waiting for you | `inbox.py` | 需要操作员处理的事：批准、允许权限、作决定、恢复批次，以及规划者发来的消息 |
 | 上限 | Guardrails | `guardrails` | 重试次数、超时、连续失败、每批次总尝试数 |
 | 熔断 | Circuit breaker | `PAUSED_CIRCUIT_OPEN` | 触到上限即暂停批次 |
 | 幂等键 | Idempotency key | `idempotency_keys` | `task_id + attempt_no + key` |
@@ -97,7 +109,7 @@
 
 ```mermaid
 flowchart TB
-    subgraph STUDIO["Studio：定义"]
+    subgraph STUDIO["画布：定义"]
         OP["操作员"] -- 编辑 --> CV["画布"]
         CV -- 含 --> CARD["卡片<br/>Agent 卡片 · 项目卡片 · 环境卡片<br/>连线：delegate / worktree-rw / exec"]
         CV -- 编译 --> POL["拓扑策略（下发 Broker）<br/>拓扑块（写进提示词）"]

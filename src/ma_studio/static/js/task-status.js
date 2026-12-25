@@ -188,6 +188,7 @@ function _formatQueuedWaitingText(task, dt, waiting, ctx, nowDate) {
     const subj = agent ? t("ts.queue.quotaAgent", { agent }) : t("ts.queue.quotaGeneric");
     return timeStr ? t("ts.queue.quotaWithTime", { subj, time: timeStr }) : t("ts.queue.quota", { subj });
   }
+  if (reason === "balance") return t("ts.queue.balance", { agent });
   if (reason === "backoff") {
     const timeStr = fmt(waiting.not_before);
     return timeStr ? t("ts.queue.backoffWithTime", { time: timeStr }) : t("ts.queue.backoff");
@@ -285,6 +286,7 @@ function translateTaskEventsToTimeline(events, ctx = {}) {
     else if (et === "task.needs_decision") { text = summary ? t("timeline.needsDecisionWithSummary", { summary }) : t("timeline.needsDecision"); tone = "signal"; }
     else if (et === "task.escalated") { text = summary ? t("timeline.escalatedWithSummary", { summary }) : t("timeline.escalated"); tone = "signal"; }
     else if (et === "task.failed_retryable") { text = att ? t("timeline.failedRetryableAttempt", { n: att }) : t("timeline.failedRetryable"); tone = "danger"; }
+    else if (et === "task.permission_granted") text = t("timeline.permissionGranted");
     else if (et === "task.quota_rerouted") { text = t("timeline.quotaRerouted", { from: p.from_agent || "?", to: p.target_agent || "?" }); }
     else if (et === "task.quota_stuck") { text = t("timeline.quotaStuck", { from: p.agent_id || "?", to: p.suggested_agent || "?" }); tone = "signal"; }
     else if (et === "task.quota_wait_released") text = t("timeline.quotaWaitReleased", { agent: agent || "?" });

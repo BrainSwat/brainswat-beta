@@ -143,6 +143,11 @@ class ProjectDeletionMixin:
         ).fetchone()["n"]
         if publishing:
             blockers.append({"code": "pull_request_publishing", "message": "a pull request of it is being opened"})
+        if delivery := self.open_delivery(project_id):
+            blockers.append({
+                "code": "delivery_open", "delivery_id": delivery["delivery_id"],
+                "message": "a delivery to its sources is not finished; finish or cancel it first",
+            })
         brains = [row["brain_id"] for row in conn.execute(
             "SELECT b.brain_id FROM brains b JOIN conversations c ON c.conversation_id = b.turn_conversation_id"
             " WHERE c.project_id = ? AND b.lease_holder IS NOT NULL AND COALESCE(b.lease_expires_at, 0) > ?"

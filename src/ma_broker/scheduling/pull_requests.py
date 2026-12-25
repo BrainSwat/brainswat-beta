@@ -20,6 +20,7 @@ from ma_broker.scheduling.common import StateConflictError
 from ma_broker.scheduling.upstream import login_no_access_text, login_reconnect_text
 from ma_core import integrations
 from ma_core.config import utc_now_iso
+from ma_core.messages import tr
 from ma_core.security import SecretResolutionError, resolve_secret_ref
 from ma_git.github_pr import (
     DEFAULT_API_BASE, build_pr_body, parse_github_remote, publish_run_pull_request, repository_of_address,
@@ -50,7 +51,7 @@ class PullRequestsMixin:
 
         `{"available", "enabled", "from_upstream", "host", "repository", "base", "remote", "reason", "message"}`:
         `available` False means no pull request can be opened for this project at all (`reason`: `other_host`,
-        `local_upstream` or `address`, with a plain `message`). `repository` is "" when it is read from the source
+        `local_upstream`, `address` or `several_sources`, with a plain `message`). `repository` is "" when it is read from the source
         directory's origin at publication. `remote` is the address the branch is pushed to (None: the repository
         on github.com). Without settings, pull requests are on for a project created from a GitHub address (the
         operator asks for each one; `auto` still needs the settings) and off for any other."""
@@ -61,6 +62,9 @@ class PullRequestsMixin:
             "repository": settings.get("repository") or "", "base": _pr_base(config), "remote": None, "reason": None,
             "message": None,
         }
+        if self.source_items(project["project_id"]):  # its commits hold every source: none goes to one repository
+            return {**target, "available": False, "enabled": False, "host": None, "repository": "",
+                    "reason": "several_sources", "message": tr("sources.pr_per_source")}
         upstream = config.get("upstream")
         if not upstream:
             return target
@@ -203,6 +207,26 @@ class PullRequestsMixin:
             body = body.replace(f"Closing check at `{commit}` failed.", "Closing check not run.")
         return body
 
+    def _pr_credential(
+        self, host: str, project_id: str, token_ref: str | None,
+    ) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
+        """(credential, None), or (None, outcome and reason). The token file the pull-request settings name wins;
+        without one, the order every git call uses (F67). May wait on the network, as `upstream_credential`."""
+        if token_ref:
+            try:
+                token = resolve_secret_ref(token_ref)
+            except (SecretResolutionError, ValueError, OSError):
+                return None, {"outcome": "auth_failed", "reason": "Cannot resolve GitHub token reference"}
+            return {"host": host, "token": token, "username": "x-access-token"}, None
+        if credential := self.upstream_credential(host, project_id):
+            return credential, None
+        login = integrations.git_login(self.config, host)
+        if login and login["state"] == "needs_reconnect":
+            return None, {"outcome": "login_reconnect", "reason": login_reconnect_text(login)}
+        connect = f"connect {login['name']} in Integrations, " if login else ""
+        return None, {"outcome": "auth_failed", "reason": f"No token for {host}: {connect}store a token for the "
+                      "host, or name a token file in the GitHub PR settings"}
+
     def _publish_pr(self, row, push_url, http) -> dict[str, Any]:
         """Runs on a worker thread, outside any transaction: the token is resolved here, right before git runs."""
         pid = row["project_id"]
@@ -233,23 +257,10 @@ class PullRequestsMixin:
             except (ValueError, OSError, subprocess.SubprocessError):
                 return {"outcome": "not_found", "reason": "Cannot read a GitHub origin. Set repository to owner/repo."}
         host = target["host"]
-        credential: dict[str, Any] | None = None
-        if settings.get("token_ref"):
-            # The token file the settings name still wins; without one, the order every git call uses (F67).
-            try:
-                token = resolve_secret_ref(settings["token_ref"])
-            except (SecretResolutionError, ValueError, OSError):
-                return {"outcome": "auth_failed", "reason": "Cannot resolve GitHub token reference"}
-        else:
-            credential = self.upstream_credential(host, pid)
-            if not credential:
-                login = integrations.git_login(self.config, host)
-                if login and login["state"] == "needs_reconnect":
-                    return {"outcome": "login_reconnect", "reason": login_reconnect_text(login)}
-                connect = f"connect {login['name']} in Integrations, " if login else ""
-                return {"outcome": "auth_failed", "reason": f"No token for {host}: {connect}store a token for the "
-                        "host, or name a token file in the GitHub PR settings"}
-            token = credential["token"]
+        credential, refused = self._pr_credential(host, pid, settings.get("token_ref"))
+        if refused:
+            return refused
+        token = credential["token"]
         run = self.get_run(row["run_id"])
         result = publish_run_pull_request(
             self.config.bare_repos_dir / f"{pid}.git", commit=row["commit"], head_branch=row["head_branch"],
@@ -259,7 +270,7 @@ class PullRequestsMixin:
             # The App path: the API of the same GitHub the login was made on.
             api_base=integrations.pull_request_api(self.config, host) or DEFAULT_API_BASE,
         )
-        if credential and credential.get("source") == "integration" and result["outcome"] in ("auth_failed", "not_found"):
+        if credential.get("source") == "integration" and result["outcome"] in ("auth_failed", "not_found"):
             return {"outcome": "login_no_access",
                     "reason": login_no_access_text(credential.get("login") or {}, f"{owner}/{repo}")}
         return result

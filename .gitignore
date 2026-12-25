@@ -12,3 +12,7 @@ build/
 
 # Brain MCP registration written by Studio activation (refers to a local token file)
 .mcp.json
+
+# The built workbench and its tools (source in app/)
+node_modules/
+src/ma_studio/static/app/

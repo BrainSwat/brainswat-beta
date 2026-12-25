@@ -1,41 +1,40 @@
-# Timer rules
+# Scheduled work
 
 English · [中文](../../zh/guides/scheduled-runs.md)
 
-Give a project a timer rule and, at each time you set, BrainSwat opens a new conversation and hands the goal you wrote to the project's Brain, as if you had pressed "Start work". It suits repeated work such as a nightly dependency upgrade or a weekly check.
+Write down once what should happen and when. At each time BrainSwat opens a new conversation and hands your text to the orchestrator, as if you had typed it. That suits repeated work, such as a nightly dependency upgrade or a weekly check.
 
-## Create a rule
+## Add one
 
-In Build mode select the project card, click "Schedule" in the panel, then "+ New rule".
+Click the project's card, then "Settings" → "Scheduled work" → "Add one".
 
 | Field | What to enter |
 | --- | --- |
-| Name | For example "Nightly dependency upgrade"; it appears in the conversation's title |
-| When | Every day at a time; every week on the days you pick, at a time; or every few hours (a whole number from 1 to 168) |
-| Goal | The text handed to the Brain as written, every time; up to 4,000 characters |
-| Autonomy | Suggest, Semi-auto or Full-auto. The default is Suggest: the task graph waits for your approval |
-| Switch off after this many failed runs in a row | 1 to 20, 3 by default |
+| What to do | The text for the orchestrator, up to 4,000 characters. Its first line becomes the name |
+| How often | Every day; every week on the days you pick; or every few hours (1 to 168) |
+| Time | In the time zone of the computer that runs BrainSwat, which is shown below the list |
+| Autonomy | "Ask me first" is preset: the plan waits for you. For work that should go on without you, pick "Semi-auto" or "Full auto" |
 
-Times are in the time zone of the machine the Broker runs on; the window names it. A rule that runs every few hours counts from the moment it was created, switched on or rescheduled.
+"Every few hours" counts from the moment you add the entry, switch it on or change it.
 
-Each rule has a switch, "Run now", Edit and Delete. Deleting a rule keeps the conversations and runs it opened.
+Each entry has a switch, "Run now", "Edit" and "Delete", and shows how it went last time and when it is next. Deleting one keeps the conversations it opened.
 
-## What happens at each time
+## What happens at the time
 
-1. If the project still has an open run, this time is skipped.
-2. The baseline's new commits are brought into the integration branch first, as "Sync ↓" does. On a conflict or a failed sync no run starts and your inbox says so.
-3. A new conversation opens, titled with the rule's name and the time, and a run starts at the rule's autonomy level. From there it is a run like any you start yourself: planning, approval, verification, the time limit and the circuit breaker all apply.
+1. If the project's last batch is still open, this time is skipped.
+2. New commits of your main branch are fetched first, as with "Get the newest code". If they conflict or cannot be fetched, nothing starts and you are told.
+3. A new conversation opens and the work starts. From there it is like any other: plan, approval, checks and limits all apply.
 
-Results go to the integration branch only. Merging into the main branch, opening a pull request and writing back to a folder never happen on their own; you still click "Deliver ↑".
+The result stays in BrainSwat's own branch until you click "Deliver". The one exception is a pull request, if you let the project [open one by itself](connect-github.md#pull-requests).
 
-## When a time was missed
+## When it did not run
 
-- After the machine slept or the service was down, only the latest missed time runs, once.
-- When no active Brain works on the project, the sync is blocked or something goes wrong, no run starts and your inbox shows a notice; it goes away when a later time goes through or you dismiss it.
-- When the runs a rule opened fail as many times in a row as you set, the rule switches itself off and tells you; switch it on again to resume. A run you cancel counts as neither a failure nor a success.
-
-Under each rule you see the last result and the next time.
+- After the computer slept or BrainSwat was off, only the latest missed time runs, once.
+- If no orchestrator is available or something goes wrong, nothing starts and a notice waits for you.
+- After 3 failures in a row the entry switches itself off and tells you. Switch it on again when the cause is fixed. A batch you cancelled counts as neither a failure nor a success.
 
 ## Not there yet
 
-Webhook and GitHub issue triggers do not exist yet. Only you create and change rules, in Studio; the Brain cannot.
+- Starting work from a webhook or a GitHub issue.
+- Only you can add and change entries; the orchestrator cannot.
+- A name of its own and another limit than 3 failures can be set in the classic view only: "Settings" at the bottom left → "Classic view" → "Build", select the project's card, "Schedule".

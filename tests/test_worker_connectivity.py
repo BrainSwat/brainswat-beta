@@ -5,18 +5,30 @@ from __future__ import annotations
 import asyncio
 import secrets
 import signal
+import socket
+import ssl
+import time
 from unittest.mock import AsyncMock
 
 import httpx
 import pytest
+import uvicorn
 
-from ma_core.config import WorkerConfig
+from ma_broker.server import create_broker_app
+from ma_core.broker_tls import broker_tls
+from ma_core.config import BrokerConfig, WorkerConfig
 from ma_worker import cli
 from ma_worker.adapters.mock_adapter import MockAdapter
 from ma_worker.daemon import WorkerDaemon
 
 
+pytestmark = pytest.mark.anyio
 BROKER = "https://broker.test:8443"
+
+
+@pytest.fixture
+def anyio_backend():
+    return "asyncio"
 
 
 def make_worker(tmp_path, monkeypatch, respond, broker_url=BROKER):
@@ -268,3 +280,129 @@ def test_cli_stop_signal_interrupts_backoff(tmp_path, monkeypatch):
 
     assert cli.main(["--local-root", str(tmp_path), "--broker-url", BROKER]) == 0
     assert handler is signal.SIG_DFL
+
+
+def _count_polls(worker, monkeypatch):
+    """The Worker with a queue that gets one item per poll pass."""
+    polls = asyncio.Queue()
+    claim = worker.claim_available_tasks
+
+    async def counted():
+        claimed = await claim()
+        polls.put_nowait(time.monotonic())
+        return claimed
+
+    monkeypatch.setattr(worker, "claim_available_tasks", counted)
+    return polls
+
+
+async def test_a_signal_of_the_broker_brings_the_next_poll_forward(tmp_path, monkeypatch):
+    """Against the real route: with an hour between polls, only the signal can cause the second one."""
+    monkeypatch.setattr("ma_worker.daemon.discover_host_tools", lambda: [])
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        port = sock.getsockname()[1]
+    app = create_broker_app(BrokerConfig(data_dir=tmp_path / "broker", port=port))
+    server = uvicorn.Server(uvicorn.Config(app, host="127.0.0.1", port=port, log_level="error"))
+    serving = asyncio.create_task(server.serve())
+    while not server.started:
+        await asyncio.sleep(0.01)
+    worker = WorkerDaemon(
+        WorkerConfig(node_id="node-a", broker_url=f"http://127.0.0.1:{port}", local_root=tmp_path / "w", poll_interval_sec=3600),
+        adapters={"mock-a": MockAdapter("mock-a")},
+    )
+    polls = _count_polls(worker, monkeypatch)
+    running = asyncio.create_task(worker.run_forever())
+    sched = app.state.scheduler
+    try:
+        async with asyncio.timeout(30):
+            await polls.get()
+            while "node-a" not in sched._worker_queues:  # the stream is open
+                await asyncio.sleep(0.01)
+            assert polls.empty()
+            sched._push_worker_signal("node-a", {"type": "task.available", "task_ids": ["t1"]})
+            await polls.get()
+            worker.stop()
+            await running
+            server.should_exit = True
+            await serving
+    finally:
+        running.cancel()
+        server.force_exit = server.should_exit = True
+        await asyncio.gather(running, serving, return_exceptions=True)
+
+
+async def test_keep_alives_cause_no_poll_and_a_stop_ends_an_open_stream(tmp_path, monkeypatch):
+    closed = asyncio.Event()
+
+    async def respond(request):
+        if not request.url.path.endswith("/stream"):
+            return httpx.Response(200, json={})
+        assert request.headers["authorization"].startswith("Bearer ") and request.url.params["node_id"] == "node-a"
+
+        async def lines():
+            try:
+                yield b"event: connected\r\ndata: {}\r\n\r\n"
+                yield b": ping\r\n\r\nevent: ping\r\ndata: {}\r\n\r\n"
+                for _ in range(100):
+                    await asyncio.sleep(0)
+                assert polls.qsize() == 1, "a keep-alive is no signal"
+                yield b"event: brain.wake\r\ndata: {}\r\n\r\n"
+                await asyncio.Event().wait()
+            finally:
+                closed.set()
+
+        return httpx.Response(200, content=lines())
+
+    worker = make_worker(tmp_path, monkeypatch, respond)
+    worker.config.poll_interval_sec = 3600
+    polls = _count_polls(worker, monkeypatch)
+    running = asyncio.create_task(worker.run_forever())
+    try:
+        async with asyncio.timeout(30):
+            while polls.qsize() < 2:
+                await asyncio.sleep(0.01)
+            worker.stop()
+            await running
+            await closed.wait()
+    finally:
+        running.cancel()
+        await asyncio.gather(running, return_exceptions=True)
+
+
+@pytest.mark.parametrize("stream", ["refused", "missing", "ends"])
+async def test_without_the_stream_the_worker_goes_on_polling(tmp_path, monkeypatch, capsys, stream):
+    monkeypatch.setattr("ma_worker.daemon.SIGNAL_RETRY_SEC", 3600)
+    asked = []
+
+    def respond(request):
+        if not request.url.path.endswith("/stream"):
+            return httpx.Response(200, json={})
+        asked.append(request)
+        if stream == "refused":
+            raise httpx.ConnectError("connection refused")
+        return httpx.Response(404 if stream == "missing" else 200)
+
+    worker = make_worker(tmp_path, monkeypatch, respond)
+    polls = _count_polls(worker, monkeypatch)
+    running = asyncio.create_task(worker.run_forever())
+    try:
+        async with asyncio.timeout(30):
+            for _ in range(20):
+                await polls.get()
+            worker.stop()
+            await running
+    finally:
+        running.cancel()
+        await asyncio.gather(running, return_exceptions=True)
+    assert len(asked) == 1, "the next try waits"
+    assert "failed" not in capsys.readouterr().out, "losing it costs nothing worth a warning"
+
+
+async def test_the_shared_tls_settings_verify_a_broker_as_httpx_does(monkeypatch):
+    monkeypatch.setenv("SSL_CERT_FILE", "/nonexistent/ca.pem")  # not read with trust_env=False
+    broker_tls.cache_clear()
+    shared, httpx_own = broker_tls(), httpx.create_ssl_context(trust_env=False)
+    assert broker_tls() is shared
+    assert shared.verify_mode is ssl.CERT_REQUIRED and shared.check_hostname
+    assert shared.get_ca_certs() == httpx_own.get_ca_certs() != []

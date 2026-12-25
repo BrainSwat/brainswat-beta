@@ -2,13 +2,13 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import os
 import platform
 import shlex
 import shutil
 import subprocess
-from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
@@ -23,17 +23,16 @@ from ma_core.messages import text, tr
 from ma_core.operator_auth import is_loopback_bind, requires_operator_token
 from ma_core.serve_routes._support import (
     _brain_repo_hints,
-    _env_worker_node_id,
     canvas_removal_blockers,
     canvas_removal_message,
     _governing_policies,
     _is_ssh_config_alias,
     _publish_canvas_policies,
     _unhosted_env_error,
-    _wait_for_env_diagnostic,
     _windows_desktop_name,
 )
 
+from ma_network.tailscale_doctor import tailscale_self_status
 from ma_studio.live_helpers import _attach_compiled_meta
 from ma_studio.models import (
     StudioRevisionConflict, StudioStateError, StudioStore, canvases_by_project, resolve_project_canvases,
@@ -41,6 +40,7 @@ from ma_studio.models import (
 from ma_studio.policy_compiler import compile_project_policies, compile_topology_policy
 from ma_studio.prober import probe_agent, probe_network_split_tunnel
 from ma_studio.sync_engine import compile_brain_instructions, preview_canvas_sync, recorded_old_file
+from ma_worker.env_remote import ENV_CHECK_SEC
 
 
 logger = logging.getLogger(__name__)
@@ -52,7 +52,6 @@ def register_studio_routes(
     store: StudioStore,
     sched: BrokerScheduler,
     broker_url: str,
-    get_embedded_node_id: Callable[[], str | None],
 ) -> None:
     warned_missing_revision = False
 
@@ -246,7 +245,13 @@ def register_studio_routes(
 
     @app.get("/api/network/health")
     async def studio_network_health(peer_ip: str | None = None, allow_loopback_dev: bool = True) -> dict[str, Any]:
-        return probe_network_split_tunnel(peer_ip=peer_ip, allow_loopback_dev=allow_loopback_dev)
+        """`allow_loopback_dev=false` really looks at this computer: it asks Tailscale for its state and changes nothing."""
+        report = await asyncio.to_thread(
+            probe_network_split_tunnel, peer_ip=peer_ip, allow_loopback_dev=allow_loopback_dev,
+        )
+        if allow_loopback_dev:
+            return report
+        return {**report, "network_mode": sched.config.network_mode, "tailscale": await asyncio.to_thread(tailscale_self_status)}
 
     @app.get("/api/policy/compile")
     async def studio_compile_policy(canvas_id: str | None = None) -> dict[str, Any]:
@@ -455,12 +460,11 @@ def register_studio_routes(
             raise HTTPException(status_code=404, detail=f"Env '{env_id}' not found")
 
         binding = req.get("worker_node_id")
-        worker_node_id = _env_worker_node_id(
-            binding if binding is not None else env.get("worker_node_id"), get_embedded_node_id,
-        )
+        worker_node_id = sched.env_node_id(binding if binding is not None else env.get("worker_node_id"))
         probe: dict[str, Any] = {
             "env_id": env_id,
             "ok": False,
+            "checked": True,
             "state": "FAULT",
             "latency_ms": 0,
             "via_worker": worker_node_id,
@@ -468,30 +472,31 @@ def register_studio_routes(
         if worker_node_id is None:
             probe["detail"] = _unhosted_env_error(env_id)
         else:
-            timeout_sec = float(req.get("timeout_sec", 12.0))
-            diag = await _wait_for_env_diagnostic(
-                sched, node_id=worker_node_id, kind="probe_env", payload={"env": env},
-                timeout_sec=timeout_sec,
-            )
-            if diag and diag.get("result"):
-                result = diag["result"]
-                checks = result.get("checks") or []
-                worker_probe = (checks[0].get("probe") if checks and isinstance(checks[0], dict) else None) or {}
-                ok = diag["status"] == "PASSED"
+            timeout_sec = float(req.get("timeout_sec", ENV_CHECK_SEC))
+            answer = await sched.probe_env_on_node(node_id=worker_node_id, env=env, timeout_sec=timeout_sec)
+            if not (worker_probe := answer.part("probe")):
+                # Nobody looked, which says nothing about the Env: what is stored of it stays, its time included. The
+                # answer has the time of this try, and the workbench goes by the difference.
+                last = env.get("status") or {}
                 probe.update(
-                    ok=ok,
-                    state="IDLE" if ok else "FAULT",
-                    ssh_auth_ok=worker_probe.get("ssh_auth_ok"),
-                    latency_ms=worker_probe.get("latency_ms", result.get("duration_ms", 0)),
-                    # F39: a Worker sends the detail as a message too (older Workers: plain text only).
-                    detail=f"[via {worker_node_id}] " + text(
-                        worker_probe.get("detail_i18n"), fallback=worker_probe.get("detail") or result.get("summary") or "",
-                    ),
+                    {key: last.get(key) for key in ("state", "latency_ms", "ssh_auth_ok")}, checked=False,
+                    last_probed_at=utc_now_iso(),
+                    detail=tr("probe.worker_failed", node_id=worker_node_id, reason=answer.result.get("summary") or "")
+                    if answer.ran == "yes" else
+                    tr("probe.worker_timeout", node_id=worker_node_id, seconds=f"{timeout_sec:g}"),
                 )
-            else:
-                probe["detail"] = f"[via {worker_node_id}] " + tr(
-                    "probe.worker_timeout", node_id=worker_node_id, seconds=f"{timeout_sec:g}",
-                )
+                return {"probe": probe, "via_worker": worker_node_id, "state": with_compiled_meta(store.get_state())}
+            probe.update(
+                ok=answer.passed,
+                state="IDLE" if answer.passed else "FAULT",
+                ssh_auth_ok=worker_probe.get("ssh_auth_ok"),
+                latency_ms=worker_probe.get("latency_ms", answer.result.get("duration_ms", 0)),
+                # F39: a Worker sends the detail as a message too (older Workers: plain text only).
+                detail=f"[via {worker_node_id}] " + text(
+                    worker_probe.get("detail_i18n"),
+                    fallback=worker_probe.get("detail") or answer.result.get("summary") or "",
+                ),
+            )
         probe["last_probed_at"] = utc_now_iso()
 
         def _save_probe(s: dict[str, Any]) -> None:

@@ -131,7 +131,9 @@
   --agent-icon-claude: #e8835c;
   --agent-icon-codex: #3cc48a;
   --agent-icon-agy: #5ca4f5;
+  --agent-icon-dsh: #949bff;
   --agent-icon-opencode: #a78bfa;
+  --agent-icon-workbuddy: #f27fb9;
   --agent-icon-acp: #38bdf8;
   --agent-icon-cursor: #60a5fa;
   --agent-icon-aider: #a3d95d;
@@ -264,7 +266,9 @@
   --agent-icon-claude: #c2552b;
   --agent-icon-codex: #158052;
   --agent-icon-agy: #1d63b8;
+  --agent-icon-dsh: #4348c6;
   --agent-icon-opencode: #6d40c9;
+  --agent-icon-workbuddy: #ad2a72;
   --agent-icon-acp: #0369a1;
   --agent-icon-cursor: #2563eb;
   --agent-icon-aider: #4d7c0f;
@@ -4282,7 +4286,9 @@ html, body {
 .agent-icon-claude { color: var(--agent-icon-claude); }
 .agent-icon-codex { color: var(--agent-icon-codex); }
 .agent-icon-agy { color: var(--agent-icon-agy); }
+.agent-icon-dsh { color: var(--agent-icon-dsh); }
 .agent-icon-opencode { color: var(--agent-icon-opencode); }
+.agent-icon-workbuddy { color: var(--agent-icon-workbuddy); }
 .agent-icon-acp { color: var(--agent-icon-acp); }
 .agent-icon-cursor { color: var(--agent-icon-cursor); }
 .agent-icon-aider { color: var(--agent-icon-aider); }

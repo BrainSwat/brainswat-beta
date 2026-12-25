@@ -13,7 +13,7 @@ from pathlib import Path
 import httpx
 import pytest
 
-from helpers import make_report, passing_result, sample_project_cfg
+from helpers import NO_GAPS, make_report, passing_result, sample_project_cfg
 from ma_broker.scheduler import BrokerScheduler
 from ma_broker.storage import BrokerStorage
 from ma_core.config import BrokerConfig, utc_now_iso
@@ -99,6 +99,7 @@ def register_node(sched, node_id, agents, capabilities=("verification.direct_exe
     sched.register_worker({
         "schema_version": "1.0", "node_id": node_id, "host_os": "linux", "reported_at": utc_now_iso(),
         "executors": [{"agent_id": agent, "executor_type": "mock", "adapter_mode": "mock", "health": "READY",
+            "permission_gaps": NO_GAPS,
                        "capabilities": [], "max_concurrency": 5, "current_load": 0} for agent in agents],
         "worker_capabilities": list(capabilities),
     })
@@ -289,6 +290,8 @@ async def test_a_confirmed_conflict_task_resolves_the_merge_and_brings_the_basel
     sched.set_topology_policy("shop", {"agent_access": {"local-mock-1": {"directory_permission": "read-only"}}})
     assert (await client.get("/api/live/projects/shop/sync-agents")).json()["agents"] == []
     sched.set_topology_policy("shop", {"agent_access": {"local-mock-1": {"directory_permission": "worktree-rw"}}})
+    assert (await client.get("/api/live/projects/shop/sync-agents")).json()["agents"] == ["local-mock-1"]
+    register_node(sched, "node-2", ["other-projects-agent"])  # on this computer, but not on the project's canvas
     assert (await client.get("/api/live/projects/shop/sync-agents")).json()["agents"] == ["local-mock-1"]
     dispatched = await client.post("/api/live/projects/shop/sync/conflict-task",
                                    json={"sync_id": result["sync_id"], "target_agent": "local-mock-1"})

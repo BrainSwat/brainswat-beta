@@ -14,7 +14,7 @@ const PERMISSION_OPTIONS = [
 ];
 
 const PROVIDER_OPTIONS = [
-  "claude_code", "codex", "agy", "cursor", "aider", "openhands", "openai_api", "generic_mcp", "acp", "custom_cli", "mock",
+  "claude_code", "codex", "agy", "dsh", "cursor", "aider", "openhands", "openai_api", "generic_mcp", "acp", "custom_cli", "mock",
 ];
 const EFFORT_OPTIONS = [
   { value: "", get label() { return t("effort.default"); } },
@@ -29,23 +29,36 @@ const EFFORTS_BY_PROVIDER = {
   claude_code: ["low", "medium", "high", "xhigh", "max"],
   agy: ["low", "medium", "high", "xhigh", "max"],
   codex: ["low", "medium", "high", "xhigh", "max", "ultra"],
-  acp: [],
 };
 
-function effortOptionsFor(type) {
+/* The effort levels an ACP agent offers for one model, as its Worker read them; null until then. They are kept here,
+   because the Worker reads them again after every change to the executor and reports none meanwhile. */
+const acpEffortsSeen = new Map(); // agentId + model -> levels
+function acpEffortLevels(worker, model = worker?.model_hint) {
+  const key = `${worker?.node_id}/${worker?.agent_id} ${model || ""}`;
+  if (Array.isArray(worker?.effort_levels) && (worker.model_hint || "") === (model || "")) acpEffortsSeen.set(key, worker.effort_levels);
+  return acpEffortsSeen.get(key) || null;
+}
+
+function effortOptionsFor(type, acpLevels = null) {
+  if (type === "acp" || type === "dsh") {
+    const levels = type === "dsh" ? ["off", "low", "high", "max"] : acpLevels;
+    return [EFFORT_OPTIONS[0], ...(levels || []).map((level) => EFFORT_OPTIONS.find((o) => o.value === level) || { value: level, label: level })];
+  }
   const levels = EFFORTS_BY_PROVIDER[type];
   return levels ? EFFORT_OPTIONS.filter((o) => !o.value || levels.includes(o.value)) : EFFORT_OPTIONS;
 }
 
-function effectiveEffort(type, value) {
+function effectiveEffort(type, value, acpLevels = null) {
   const effort = (value || "").trim().toLowerCase();
-  return effortOptionsFor(type).some((o) => o.value === effort) ? effort : "";
+  return effortOptionsFor(type, acpLevels).some((o) => o.value === effort) ? effort : "";
 }
 
 const PROVIDER_MODEL_PRESETS = {
   agy: [],
   codex: [],
   claude_code: [],
+  dsh: [],
   cursor: [],
   aider: [],
 };
@@ -179,6 +192,7 @@ const BROKER_SSE_EVENT_TYPES = [
   "project.unarchived",
   "project.deleted",
   "task.created",
+  "task.permission_granted",
   "task.leased",
   "task.progress",
   "task.submitted",
@@ -826,7 +840,7 @@ function followPresetPrompt(agent, previousRole) {
 }
 
 /** The file each CLI reads standing instructions from (mirrors ma_core/instruction_files.py). */
-const INSTRUCTION_FILE_BY_PROVIDER = { claude_code: "CLAUDE.local.md", codex: "AGENTS.md", agy: "GEMINI.md" };
+const INSTRUCTION_FILE_BY_PROVIDER = { claude_code: "CLAUDE.local.md", codex: "AGENTS.md", agy: "GEMINI.md", dsh: "AGENTS.local.md" };
 
 /** A Brain gets its instructions with its session, an executor with every task (U5): no Agent is ever out of date. */
 function topologyDeliveryText(agent) {

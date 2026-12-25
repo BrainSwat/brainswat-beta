@@ -91,7 +91,7 @@
           },
           "executor_type": {
             "type": "string",
-            "enum": ["codex", "claude_code", "agy", "mock", "custom", "acp"]
+            "enum": ["codex", "claude_code", "agy", "mock", "custom", "acp", "dsh"]
           },
           "adapter_mode": {
             "type": "string",
@@ -103,8 +103,14 @@
           },
           "reasoning_effort": {
             "type": "string",
-            "enum": ["", "low", "medium", "high", "xhigh", "max", "ultra"],
-            "description": "推理强度 / 思考深度档位（可选）。"
+            "pattern": "^([a-z0-9][a-z0-9_-]{0,31})?$",
+            "description": "推理强度 / 思考深度档位（可选）。内置 CLI 用 low 到 ultra；ACP Agent 自己给档位命名。"
+          },
+          "effort_levels": {
+            "type": "array",
+            "maxItems": 20,
+            "items": { "type": "string", "maxLength": 32 },
+            "description": "The effort levels the configured model offers, when the agent reports them (ACP); empty when it has none, absent until read."
           },
           "available_models": {
             "type": "array",
@@ -167,7 +173,31 @@
                 "description": "Time at which the reported quota windows were observed."
               },
               "source": {"type": "string", "minLength": 1, "maxLength": 64},
-              "error": {"type": "string", "maxLength": 160}
+              "error": {"type": "string", "maxLength": 160},
+              "balance": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["amounts", "state", "read_at"],
+                "description": "Money left on an account that is paid by use and has no quota (ma_worker/balance.py). Absent when it was never read or there is none to read.",
+                "properties": {
+                  "amounts": {
+                    "type": "array",
+                    "maxItems": 5,
+                    "description": "One entry per currency, the one with the most left first. Never added up across currencies.",
+                    "items": {
+                      "type": "object",
+                      "additionalProperties": false,
+                      "required": ["currency", "amount"],
+                      "properties": {
+                        "currency": {"type": "string", "pattern": "^[A-Z]{3}$"},
+                        "amount": {"type": "string", "pattern": "^-?[0-9]{1,13}\\.[0-9]{2}$"}
+                      }
+                    }
+                  },
+                  "state": {"enum": ["ok", "low", "empty"], "description": "empty: the provider answers no more requests until it is topped up."},
+                  "read_at": {"type": "string", "format": "date-time", "pattern": "Z$|\\+00:00$", "description": "When this was read. A reading that fails keeps the last one."}
+                }
+              }
             }
           },
           "health": {
@@ -219,6 +249,17 @@
               "enum": ["workspace-write", "read-only"]
             },
             "default": ["workspace-write", "read-only"]
+          },
+          "permission_gaps": {
+            "type": "object",
+            "additionalProperties": false,
+            "description": "Per permission level (ma_core/permission_levels.py), the limits this executor cannot hold on this machine; an empty list means it holds them all. A level that is missing cannot be run.",
+            "properties": {
+              "read": { "type": "array", "uniqueItems": true, "items": { "type": "string", "enum": ["write", "network"] } },
+              "edit": { "type": "array", "uniqueItems": true, "items": { "type": "string", "enum": ["write", "network"] } },
+              "edit_net": { "type": "array", "uniqueItems": true, "items": { "type": "string", "enum": ["write", "network"] } },
+              "full": { "type": "array", "uniqueItems": true, "items": { "type": "string", "enum": ["write", "network"] } }
+            }
           }
         }
       }

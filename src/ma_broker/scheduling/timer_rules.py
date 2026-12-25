@@ -32,7 +32,7 @@ from typing import Any
 from ma_core.config import utc_now_iso
 from ma_git.upstream import UpstreamError, fetch_upstream
 
-from ma_broker.scheduling.common import PolicyViolationError, StateConflictError, validate_autonomy
+from ma_broker.scheduling.common import TOKEN_ENDED, PolicyViolationError, StateConflictError, validate_autonomy
 from ma_broker.scheduling.lifecycle import OPEN_RUN_STATUSES
 
 logger = logging.getLogger(__name__)
@@ -153,8 +153,8 @@ def local_zone_label(tz: tzinfo | None = None) -> str:
 def _sync_kind(source: dict[str, Any] | None) -> str | None:
     """As `serve_routes/live_sync.sync_kind`: the kind of "Sync" a recorded source has."""
     kind = (source or {}).get("kind")
-    if kind == "upstream":
-        return "upstream"
+    if kind in ("upstream", "several"):
+        return kind
     if kind in ("local_dir", "node_dir"):
         return f"{'local' if kind == 'local_dir' else 'node'}_{'git' if source['is_git'] else 'folder'}"
     return None
@@ -379,6 +379,8 @@ class TimerRulesMixin:
         self.settle_timer_rule_runs()
         self._close_stale_fires(current)
         fired: list[dict[str, Any]] = []
+        if self.winding_down:
+            return fired  # a slot that comes due now is handled at the next start
         for row in self.storage.query_all(
             "SELECT r.rule_id, r.schedule_json, r.floor_at, r.last_slot FROM timer_rules r"
             " JOIN projects p ON p.project_id = r.project_id"
@@ -532,9 +534,9 @@ class TimerRulesMixin:
     def _rule_brain(self, project_id: str) -> str | None:
         """The Brain a new conversation on the project gets in Studio: the first active one (by ID) on the project."""
         for row in self.storage.query_all(
-            "SELECT brain_id, project_ids_json FROM brains WHERE revoked_at IS NULL ORDER BY brain_id"
+            "SELECT brain_id, project_ids_json, token_hash FROM brains WHERE revoked_at IS NULL ORDER BY brain_id"
         ):
-            if project_id in self.storage.loads(row["project_ids_json"], []):
+            if not row["token_hash"].startswith(TOKEN_ENDED) and project_id in self.storage.loads(row["project_ids_json"], []):
                 return row["brain_id"]
         return None
 
@@ -580,6 +582,8 @@ class TimerRulesMixin:
                     project_id, snap["commit"], kind=kind, label=f"the folder {snap['path']}",
                     folder={"kind": "local_dir"},
                 )
+            elif kind == "several":
+                outcome = await self.sync_sources(project_id)
             else:
                 outcome = await self._timer_upstream_sync(project_id)
         except UpstreamError as exc:
@@ -598,7 +602,7 @@ class TimerRulesMixin:
             files = ", ".join(outcome.get("conflict_files", [])[:5])
             return {**result, "status": "blocked", "sync_id": outcome.get("sync_id"),
                     "detail": f"The baseline conflicts with the integration branch in {files}; nothing was changed."}
-        return {**result, "status": "blocked", "detail": str(outcome.get("reason") or f"Sync ended as {state}.")[:500]}
+        return {**result, "status": "blocked", "detail": str(outcome.get("message") or outcome.get("reason") or f"Sync ended as {state}.")[:500]}
 
     def _failed_sync_not_taken_in(self, project_id: str) -> dict[str, Any] | None:
         """The project's latest finished sync, when its merge failed post-merge verification and its baseline is

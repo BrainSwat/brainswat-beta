@@ -8,6 +8,7 @@ import uuid
 from pathlib import Path
 from typing import Any, AsyncIterator
 
+from ma_core.permission_levels import EDIT, EDIT_NET, LEVELS
 from ma_worker.adapters.account import ExecutorAccount, account_result
 from ma_worker.adapters.base import (
     ExecutionEvent,
@@ -16,6 +17,7 @@ from ma_worker.adapters.base import (
     ExecutorAdapter,
     ExecutorOutputSummary,
     WorkerCapabilityProfile,
+    permission_request,
 )
 
 
@@ -57,6 +59,7 @@ class MockAdapter(ExecutorAdapter):
             model_hint="mock-deterministic-v1",
             strengths_hint="Deterministic E2E simulation backend (0 token cost).",
             health_detail="MockAdapter always READY",
+            permission_gaps={level: [] for level in LEVELS},
         )
 
     async def start(self, invocation: ExecutionInvocation) -> ExecutionHandle:
@@ -94,7 +97,11 @@ class MockAdapter(ExecutorAdapter):
             return ExecutionEvent(kind="finished", message="Read-only mock finished")
 
         # Write deterministic file changes inside Worktree
-        if "[MOCK_CONFLICT]" in title:
+        needs_net = "[MOCK_NEEDS_NET]" in title and inv.permission_level == EDIT
+        if needs_net:
+            part_file = wt / f"{task_id.replace('-', '_')}_part.txt"
+            part_file.write_text("done before the network was needed\n", encoding="utf-8")
+        elif "[MOCK_CONFLICT]" in title:
             target_file = wt / "shared_conflict.txt"
             target_file.write_text(f"Conflicting content from {task_id} ({self.agent_id})\n", encoding="utf-8")
         elif "[MOCK_FAIL]" in title:
@@ -125,6 +132,12 @@ class MockAdapter(ExecutorAdapter):
             "review_findings": [],
             "blockers": [],
         }
+        if needs_net:
+            reason = "The package has to be downloaded, and this run has no network."
+            summary_obj |= {
+                "executor_status": "BLOCKED_NEEDS_DECISION", "summary": reason, "blockers": [reason],
+                "needs_permission": {"level": EDIT_NET, "reason": reason},
+            }
         inv.output_summary_path.parent.mkdir(parents=True, exist_ok=True)
         inv.output_summary_path.write_text(json.dumps(summary_obj, ensure_ascii=False), encoding="utf-8")
         return ExecutionEvent(kind="finished", message=f"MockAdapter finished {task_id}")
@@ -158,5 +171,6 @@ class MockAdapter(ExecutorAdapter):
                 summary=raw.get("summary", ""),
                 review_findings=raw.get("review_findings", []),
                 blockers=raw.get("blockers", []),
+                needs_permission=permission_request(raw),
             )
         return ExecutorOutputSummary(executor_status="SUCCESS", summary="MockAdapter completed")

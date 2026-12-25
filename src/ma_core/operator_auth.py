@@ -5,7 +5,9 @@ mode-dependent Brain RPC auth, git Basic/Bearer). Studio routes (`/api/state`, `
 none of their own, yet they can dispatch tasks with arbitrary verification commands, run env commands, write
 prompt files and mint pairing tokens. The ASGI middleware gates them through ``decide()``.
 
-* local-only (``ma serve --network-mode local``): loopback clients only.
+* local-only (``ma serve --network-mode local``): loopback clients only. There is no sign-in then, and every web page
+  the user has open runs in a browser on this computer, so what the browser says about a request keeps other pages
+  out (``from_another_site``).
 * otherwise: the operator token is required from every client, loopback included. Behind a reverse proxy
   every request arrives from 127.0.0.1, so loopback proves nothing there.
 
@@ -226,6 +228,21 @@ def same_origin(headers: dict[str, str], scheme: str) -> bool:
     return origin == f"{scheme}://{host}"
 
 
+def same_computer(client_host: str, headers: dict[str, str]) -> bool:
+    """Whether the browser runs on this computer, as far as that can be told. A window on its screen is for nobody else.
+
+    Behind a reverse proxy every request comes from loopback; the proxy names whom it asks for, or the page's address
+    is not a loopback one. An SSH tunnel looks like this computer.
+    """
+    if client_host not in LOOPBACK_HOSTS or {"forwarded", "x-forwarded-for", "x-forwarded-host"}.intersection(headers):
+        return False
+    pages = [f"//{headers.get('host', '')}", *(headers[name] for name in ("origin", "referer") if headers.get(name))]
+    try:
+        return all(urlsplit(page).hostname in LOOPBACK_HOSTS for page in pages)
+    except ValueError:
+        return False
+
+
 def from_local_studio_page(cfg: "BrokerConfig", headers: dict[str, str], scheme: str) -> bool:
     """True for a click in a Studio page of a local-mode server, which issues no token (B143).
 
@@ -241,6 +258,33 @@ def from_local_studio_page(cfg: "BrokerConfig", headers: dict[str, str], scheme:
     return host in ("127.0.0.1", "localhost", "::1") and same_origin(headers, scheme)
 
 
+def from_another_site(method: str, path: str, headers: dict[str, str], scheme: str = "http") -> bool:
+    """Whether a browser sent this for a web page that is not ours. Programs, which state none of it, are not judged.
+
+    * A name with a dot is a DNS name, and whoever owns one can point it at this computer to pass as our own page. We are
+      reached by address or by a name of this computer.
+    * A browser names the page's origin with every change, and with ``Sec-Fetch-Site`` whether a request is its own site's.
+      Another port of this computer is another page too: a project's own server may run there.
+    * A link from elsewhere may open Studio, as a page of its own, but nothing under ``/api/``: reading has effects as
+      well (a path on a network share is looked up with the user's Windows credentials).
+    """
+    try:
+        host = urlsplit(f"//{headers.get('host', '')}").hostname or ""
+    except ValueError:
+        return True
+    if "." in host and not host.endswith(".localhost"):
+        try:
+            ipaddress.ip_address(host)
+        except ValueError:
+            return True
+    if not same_origin(headers, scheme):
+        return True
+    if headers.get("sec-fetch-site") in ("cross-site", "same-site"):
+        opens_a_page = headers.get("sec-fetch-mode") == "navigate" and headers.get("sec-fetch-dest") == "document"
+        return not (opens_a_page and method.upper() in ("GET", "HEAD") and not path.startswith("/api/"))
+    return False
+
+
 def decide(
     *,
     local_only: bool,
@@ -254,6 +298,8 @@ def decide(
     redeem_login_code: Callable[[str], bool] | None = None,
 ) -> AuthDecision:
     """Authorize one request. ``headers`` must have lower-cased names."""
+    if local_only and from_another_site(method, path, headers, scheme):
+        return AuthDecision(403, "Refused: this request comes from another web page, not from BrainSwat's own")
     if path in PUBLIC_PATHS or path.startswith(SELF_AUTHENTICATED_PREFIXES):
         return ALLOW
 

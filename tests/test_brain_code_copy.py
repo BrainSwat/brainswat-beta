@@ -173,6 +173,7 @@ async def test_a_planning_turn_gets_the_exact_integration_commit_and_may_dispatc
     if cli == "agy":  # it reads the copy itself: no repository cache, no git command, and it is told so
         assert ran.dirs == (rig.copy(),) and git_dir.as_posix() not in ran.prompt and "--git-dir" not in ran.prompt
         assert "This turn has no terminal" in ran.prompt
+        assert "never inside a `.git` directory" in ran.prompt
     else:
         assert ran.dirs == (git_dir,) and f"{git_dir.as_posix()}" in line  # what Claude's allow rules are made from
         assert "no terminal" not in ran.prompt

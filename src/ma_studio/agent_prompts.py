@@ -23,6 +23,7 @@ _EXECUTOR_STRENGTHS = {
     "codex": "Codex CLI. Strong at precise backend changes, refactors, unit tests and static review.",
     "claude_code": "Claude Code CLI. Strong at multi-file changes that need design judgement, debugging, tests and docs.",
     "agy": "AGY (Antigravity). Strong at frontend/UI work, browser end-to-end checks with screenshots, and research.",
+    "dsh": "DeepSeek Harness. Good at everyday code changes, scripts and tests on DeepSeek models, paid by use.",
 }
 
 _EXECUTOR_RULES = (
@@ -82,6 +83,7 @@ def default_agent_prompts() -> dict[str, dict[str, str]]:
 # and presets outside the card's role as literal text that must survive template changes.
 _SHIPPED_DIGESTS = {
     "brain": {
+        "240e464f13f8b42da2e1f017d0e3adac14804be0f92700dd32a774ebc5579d1a",
         "d2ce9ab60fee4d9471033d59d4e4b7641933d34ae3aad46d5e45a12b2238a50c",
         "32fed6ff321d572b1cb64bf5ad45d529cac75e6cde36f4efc96d9b9105c1fee1",
         "be2058e56fd2834fd52fee2bbdf3f22600bce60818eef2520093f266d34b6a4c",
@@ -110,6 +112,7 @@ _SHIPPED_DIGESTS = {
         "e8e616957ee8ce9b13dd7296e67f803196d6c1a9b8ce75a0176680ed130c93aa",
         "790bb1df846b6d9ca23ccf8682512beafe8e11abba8bd693e1bd31f3e5d41c9a",
         "b835bf0cce5c28b69336f32650eef87c0cae64bd9433c72af3deff44ce322bfb",
+        "74e50f300a6fc2a62e7c9e0e39524ec58bcd9dd6351e439c0df20c65f65736c2",
     },
     "reviewer": {
         "fdb3318272786cf4b038fb2f666be4114a853d777600317dcf7a9c8d29e79975",

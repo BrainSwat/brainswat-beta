@@ -76,14 +76,18 @@ def create_broker_app(
             ("reap_expired_leases", sched.reap_expired_leases),
             ("route_quota_stuck_tasks", sched.route_quota_stuck_tasks),
             ("release_quota_waits", sched.release_quota_waits),
+            ("move_quota_waits", sched.move_quota_waits),
             ("reap_merge_checks", sched.reap_merge_checks),
+            ("end_lost_env_commands", sched.end_lost_env_commands),
             ("reap_env_locks", sched.reap_env_locks),
             ("reap_run_checks", sched.reap_run_checks),
             ("reap_sync_checks", sched.reap_sync_checks),
+            ("reap_deliveries", sched.reap_deliveries),
             ("reap_node_imports", sched.reap_node_imports),
             ("reap_worker_upgrades", sched.reap_worker_upgrades),
             ("reap_overdue_runs", sched.reap_overdue_runs),
             ("detect_stalled_brains", sched.detect_stalled_brains),
+            ("tell_nodes_gone", sched.tell_nodes_gone),
         )
 
         async def _watchdog_loop() -> None:
@@ -142,7 +146,27 @@ def create_broker_app(
                 except asyncio.TimeoutError:
                     continue
 
+        async def _delivery_loop() -> None:
+            # Each pass is a task of its own: a slow git host of one project must not hold up another's delivery.
+            passes: set[asyncio.Task[None]] = set()
+
+            def ended(done: asyncio.Task[None]) -> None:
+                passes.discard(done)
+                if not done.cancelled() and (error := done.exception()):
+                    logger.error("Broker delivery tick failed: %s", type(error).__name__)
+
+            try:
+                while True:
+                    passes.add(task := asyncio.create_task(sched.advance_deliveries()))
+                    task.add_done_callback(ended)
+                    await asyncio.sleep(min(cfg.lease_reap_interval_sec, 5.0))
+            finally:
+                for task in passes:
+                    task.cancel()
+                await asyncio.gather(*passes, return_exceptions=True)
+
         publisher = asyncio.create_task(_publish_loop())
+        deliveries = asyncio.create_task(_delivery_loop())
         timers = asyncio.create_task(_timer_loop())
         task = asyncio.create_task(_watchdog_loop())
         try:
@@ -152,7 +176,8 @@ def create_broker_app(
             task.cancel()
             publisher.cancel()
             timers.cancel()
-            await asyncio.gather(task, publisher, timers, return_exceptions=True)
+            deliveries.cancel()
+            await asyncio.gather(task, publisher, timers, deliveries, return_exceptions=True)
 
     app = FastAPI(title="BrainSwat Broker", lifespan=lifespan)
     app.state.broker_config = cfg

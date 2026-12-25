@@ -3,7 +3,6 @@ hosting Worker (`ma_worker.env_mcp.probe_env_from_worker`). Details are in the r
 
 from __future__ import annotations
 
-import shutil
 import socket
 import time
 from datetime import datetime, timezone
@@ -112,7 +111,9 @@ def probe_agent(agent: dict[str, Any], worker_nodes: list[dict[str, Any]] | None
         binary = probe_target or agent.get("provider", {}).get("type", "")
         if binary == "claude_code":
             binary = "claude"
-        found = shutil.which(binary) if binary and "://" not in binary else None
+        from ma_worker.discovery import find_program  # it also finds an agent that came with BrainSwat's own Node.js
+
+        found = find_program(binary) if binary and "://" not in binary else None
         ok = bool(found)
         detail = tr("probe.binary_found", path=found) if found else tr("probe.binary_missing", binary=binary)
     elif conn_type == "ssh":

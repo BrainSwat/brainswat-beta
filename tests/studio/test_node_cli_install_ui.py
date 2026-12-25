@@ -132,6 +132,18 @@ class NodeCliInstallUiTests(unittest.TestCase):
         for html in res["en"]:
             self.assertIsNone(CJK.search(html))
 
+    def test_workbuddy_is_installed_by_its_program_and_other_acp_agents_are_not(self) -> None:
+        res = _run_node("""
+const tool = (binary, available) => ({ name: binary, executor_type: "acp", binary, available, install_command: "npm install -g x" });
+const node = { node_id: "n1", node_status: "ONLINE", discovered_tools: [tool("codebuddy", false), tool("opencode", false), tool("grok", true)] };
+const list = buildNodeHubToolList(node).filter((x) => x.executor_type === "acp");
+return { names: list.map((x) => x.binary), cards: list.map((x, i) => renderDiscoveredToolCard(node, x, i)) };
+""")
+        self.assertEqual(res["names"], ["codebuddy", "grok"])
+        self.assertIn('data-cli-name="codebuddy"', res["cards"][0])
+        self.assertIn('data-agent-icon="workbuddy"', res["cards"][0])
+        self.assertNotIn("data-cli-name", res["cards"][1])
+
     def test_progress_disabled_tooltips_and_result_statuses(self) -> None:
         res = _run_node("""
   const runningNode = {

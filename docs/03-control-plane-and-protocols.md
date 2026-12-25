@@ -1,21 +1,23 @@
 # 03. 控制面架构与全链路通信协议规范
 
+> **这是早期的设计文档，留作背景。** 现在的结构见 [architecture.md](architecture.md)（英文）；与代码不一致的地方以代码为准。
+
 > 本文档定义**统一 Broker + MCP 双模控制面**的详细接口契约，覆盖四条通信链路：
 > 1. **Claude ↔ Broker（本地 MCP Server 协议）**
 > 2. **Event Driver → Claude（过夜/长周期无人值守事件唤醒协议）**
 > 3. **Local Worker ↔ Broker（跨 Tailscale 控制面通信协议）**
 > 4. **Observer / 未来 Web UI ↔ Broker（预留只读看板 REST & SSE 协议）**
 
-
-> **与当前实现的对照（2026-12-21 按代码核对）**：本文是最初的目标设计，大部分已实现。下列各点以代码为准：
-> - Worker 连接（§4）：Worker 每 3 秒经 HTTP(S) 调用 `/claim` 拉取任务；`/api/v1/worker/stream` 是 SSE（GET），目前 Worker 不使用；没有 WebSocket。
-> - MCP 工具（§2）另有 `retry_task`（重试：默认接着上一轮的代码改，`from_base` 才是从任务的起始提交重做）与 `reply_to_operator`（回复 Studio「Brain 对话」；F54 起可带 `propose_run` 在对话里提议开工，见 docs/14 §5）。任务字段名以 [09](09-concepts.md) 为准：`target_agent`（旧名 `target_worker` 已移除）。
-> - Studio 与操作员使用 `/api/live/*`（`bswat serve` 提供，本机模式只接受回环地址，其他网络模式每个请求都要操作员令牌）；§5 的只读看板接口已实现，另有节点、配对与诊断接口。
-> - Mode B（Event Driver）已实现但默认关闭；无人值守改由 Worker 托管的后台常驻 Brain 承担，见 docs/12。
-> - MCP 工具（§2）到 2026-12-21 另有：`get_capacity`（各执行者的额度窗口与能否领任务）、`finish_run`、`remember_note` / `forget_note`（项目笔记，见 [06](06-context-and-memory-protocol.md) 的对照说明）、`get_brain_instructions`（交互式会话取自己的说明）。任务可以带 `explore: true` 与 `base_from_task`（探索任务）。工具的返回默认是精简视图。
+> 下文与现在的实现不同的地方：
+>
+> - Worker 连接（§4）：Worker 每 3 秒（内置 Worker 每 2 秒）经 HTTP(S) 调用 `/claim` 拉取任务；`/api/v1/worker/stream` 是 SSE（GET），Broker 用它提醒 Worker 立刻拉取一次，信号里不带任务内容，断开时只是退回定时拉取；没有 WebSocket。
+> - MCP 工具（§2）以 `src/ma_brain/mcp_server.py` 为准，本文没有的是：`retry_task`（默认接着上一轮的代码改，`from_base` 才是从任务的起始提交重做）、`reply_to_operator`（回复操作员的对话）、`get_capacity`（各执行者的额度窗口与能否领任务）、`finish_run`、`remember_note` / `forget_note`（项目笔记）、`get_brain_instructions`（交互式会话取自己的说明）。返回默认是精简视图。
+> - 任务字段名以 [09](09-concepts.md) 为准：`target_agent`（旧名 `target_worker` 已移除）。任务还可以带 `explore: true` 与 `base_from_task`（探索任务）、`permission_level`（权限档位）。
 > - 只有需要 Brain 做决定的事件才会唤醒它，其余事件在 Broker 里过滤掉；等待本身不消耗 Brain 的调用。
+> - Mode B（Event Driver）已实现但默认关闭；无人值守由 Worker 逐轮唤起的托管 Brain 承担，见 [Brain 和自主档位](zh/guides/brain-and-autonomy.md)。
 > - 报告（§3）：只读类任务可以另交一份完整报告 `details`（最多 2 万字符），只在取任务报告和打开任务详情时返回。这是「控制面只传摘要」的唯一例外，有上限。
-> - 操作员一侧另有本文没有的接口组：对话、定时规则、记忆、文件预览、项目来源与 GitHub 登录、集成、节点升级，都在 `/api/live/*` 下，同一套鉴权。定时规则和偏好只有操作员能写，没有对应的 Brain 工具。
+> - 网页与操作员使用 `/api/live/*`（`bswat serve` 提供，鉴权见 [02](02-network-and-git-topology.md)）；§5 的只读看板接口已实现。定时规则和偏好只有操作员能写，没有对应的 Brain 工具。
+
 ---
 
 ## 1. 双模控制面运作机制

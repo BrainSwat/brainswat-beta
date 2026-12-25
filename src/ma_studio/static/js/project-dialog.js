@@ -228,7 +228,7 @@ function pdBytes(bytes) {
 const PD_REFUSALS = new Set([
   "not_absolute", "outside_roots", "worker_data", "not_found", "settings_invalid", "over_limit", "no_commits",
   "changed", "git_error", "adopt_failed", "no_answer", "checked_out", "diverged", "kind_changed", "symbolic_ref",
-  "in_the_way", "not_fast_forward",
+  "in_the_way", "not_fast_forward", "too_wide",
 ]);
 
 function pdRefusalText(result) {
@@ -262,6 +262,11 @@ function pdPreviewHtml(preview) {
     if (preview.outside_link_count) {
       lines.push(t("pd.preview.outsideLinks", {
         n: preview.outside_link_count, list: (preview.outside_links || []).join(t("pd.listSep")),
+      }));
+    }
+    if (preview.key_file_count) {
+      lines.push(t("pd.preview.keyFiles", {
+        n: preview.key_file_count, list: (preview.key_files || []).join(t("pd.listSep")),
       }));
     }
   }

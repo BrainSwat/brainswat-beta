@@ -7,19 +7,22 @@ import asyncio
 import logging
 import os
 import platform
+import re
+import shutil
 import sqlite3
 import sys
-import threading
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 
 import uvicorn
+from fastapi.responses import RedirectResponse
 from fastapi import FastAPI, HTTPException, Request, Response
 from fastapi.staticfiles import StaticFiles
 
 from ma_broker.server import create_broker_app
 from ma_core import diagnostics
+from ma_core.compression import CompressionMiddleware
 from ma_core.config import VALID_NETWORK_MODES, BrokerConfig, WorkerConfig, self_url
 from ma_core.messages import LanguageMiddleware
 from ma_core.operator_auth import (
@@ -44,17 +47,25 @@ from ma_core.serve_routes._support import (  # noqa: F401  (also re-exported)
 )
 from ma_core.serve_routes.live_conversations import register_live_conversation_routes
 from ma_core.serve_routes.live_env import register_live_env_routes
+from ma_core.serve_routes.live_deliveries import register_live_delivery_routes
 from ma_core.serve_routes.live_files import register_live_file_routes
 from ma_core.serve_routes.live_integrations import register_live_integration_routes
 from ma_core.serve_routes.live_nodes import register_live_node_routes
 from ma_core.serve_routes.live_runs import register_live_run_routes
 from ma_core.serve_routes.live_upstream import register_live_upstream_routes
+from ma_core.serve_routes.live_source_imports import recover_source_imports, register_live_source_import_routes
+from ma_core.serve_routes.live_sources import register_live_source_routes
 from ma_core.serve_routes.live_sync import register_live_sync_routes
+from ma_core.serve_routes.live_sign_in import register_live_sign_in_routes
+from ma_core.serve_routes.live_tailnet import register_live_tailnet_routes
+from ma_core.serve_routes.live_team import register_live_team_routes
+from ma_core.serve_routes.live_app import register_live_app_routes
 from ma_core.serve_routes.live_memory import register_live_memory_routes
 from ma_core.serve_routes.live_timer_rules import register_live_timer_rule_routes
 from ma_core.serve_routes.studio import register_studio_routes
 from ma_core.upgrade_backup import backup_before_upgrade, current_build
 from ma_worker.daemon import WorkerDaemon
+from ma_worker.thread import WorkerThread
 from ma_worker.worker_log import console_log
 
 from ma_studio.models import StudioStore
@@ -77,6 +88,7 @@ def create_unified_app(
 
     if auto_seed_project:
         _seed_default_project(app, broker_url)
+    recover_source_imports(sched)  # before anything below sees a project that an interrupted import left half made
     _place_registered_projects(store, sched)
     # B135: projects imported before the Broker recorded their source get it once, from the card the old routes read.
     try:
@@ -122,30 +134,17 @@ def create_unified_app(
                 daemon = WorkerDaemon(w_cfg)
                 fastapi_app.state.embedded_worker = daemon
 
-                # The worker gets its own thread and event loop, exactly as if it were a separate process.
-                # It makes blocking subprocess calls (git clone/fetch/push, verification commands) and
-                # its git traffic is served by THIS process: sharing the server's loop deadlocks on the
-                # first clone, because the loop is blocked waiting for a response only it can produce.
-                worker_loop = asyncio.new_event_loop()
-
-                def _run_embedded() -> None:
-                    asyncio.set_event_loop(worker_loop)
-                    try:
-                        worker_loop.run_until_complete(daemon.run_forever())
-                    except Exception as exc:  # keep the server up; surface the failure
+                def _embedded_ended(exc: Exception | None) -> None:
+                    if exc is not None:
                         print(f"[ma-serve] embedded worker stopped with error: {exc!r}", file=sys.stderr, flush=True)
-                    finally:
-                        worker_loop.close()
 
-                worker_thread = threading.Thread(target=_run_embedded, name="ma-embedded-worker", daemon=True)
+                worker_thread = WorkerThread(daemon, name="ma-embedded-worker", on_end=_embedded_ended)
                 worker_thread.start()
                 try:
                     yield
                 finally:
-                    try:
-                        worker_loop.call_soon_threadsafe(daemon.stop)
-                    except RuntimeError:  # loop already closed: worker exited on its own
-                        pass
+                    await fastapi_app.state.sign_ins.close()  # no CLI waits for its sign-in without a server
+                    worker_thread.stop()
                     await asyncio.to_thread(worker_thread.join, 15)
 
         app.router.lifespan_context = _unified_lifespan
@@ -154,22 +153,42 @@ def create_unified_app(
         daemon = getattr(app.state, "embedded_worker", None)
         return daemon.config.node_id if daemon is not None else None
 
+    sched.embedded_node_id = get_embedded_node_id  # so that every Worker is told where "this computer" is
+
     # Route groups (ma_core/serve_routes/), registered in their original order.
-    register_studio_routes(
-        app, store=store, sched=sched, broker_url=broker_url, get_embedded_node_id=get_embedded_node_id,
-    )
-    register_live_env_routes(app, store=store, sched=sched, get_embedded_node_id=get_embedded_node_id)
+    register_studio_routes(app, store=store, sched=sched, broker_url=broker_url)
+    register_live_env_routes(app, store=store, sched=sched)
     register_live_run_routes(
         app, cfg=cfg, store=store, sched=sched, broker_url=broker_url, get_embedded_node_id=get_embedded_node_id,
     )
     register_live_node_routes(app, cfg=cfg, sched=sched, get_embedded_node_id=get_embedded_node_id)
     register_live_upstream_routes(app, cfg=cfg, sched=sched)
+    register_live_source_routes(app, sched=sched)  # after the run routes: it uses their delivery plan
+    register_live_source_import_routes(app, cfg=cfg, sched=sched, broker_url=broker_url, get_embedded_node_id=get_embedded_node_id)
+    register_live_delivery_routes(app, sched=sched)
     register_live_sync_routes(app, cfg=cfg, store=store, sched=sched, get_embedded_node_id=get_embedded_node_id)
     register_live_conversation_routes(app, store=store, sched=sched)
     register_live_timer_rule_routes(app, store=store, sched=sched)  # F49
     register_live_memory_routes(app, sched=sched)  # F76
-    register_live_file_routes(app, cfg=cfg)  # F64: file previews
+    register_live_app_routes(app, sched=sched)
+    register_live_team_routes(app, cfg=cfg, store=store, sched=sched, broker_url=broker_url)
+    register_live_sign_in_routes(app, cfg=cfg, sched=sched, get_embedded_node_id=get_embedded_node_id)
+    register_live_file_routes(app, cfg=cfg, sched=sched)  # F64: file previews
     register_live_integration_routes(app, cfg=cfg)  # F67: also registers each integration's own routes
+    tailnet = register_live_tailnet_routes(app, cfg=cfg, sched=sched)
+    inner_lifespan = app.router.lifespan_context
+
+    @asynccontextmanager
+    async def _tailnet_lifespan(fastapi_app: FastAPI):
+        # Innermost: it finds the built-in Worker there, and ends before it.
+        async with inner_lifespan(fastapi_app):
+            await tailnet.start()
+            try:
+                yield
+            finally:
+                await tailnet.stop()
+
+    app.router.lifespan_context = _tailnet_lifespan
 
     @app.get("/api/live/about")
     async def live_about() -> dict:
@@ -204,12 +223,40 @@ def create_unified_app(
         return response
 
     @app.get("/")
+    async def start_page(request: Request) -> Response:
+        # The workbench is where everyone starts; the classic client stays at /index.html. A source checkout that
+        # never built the workbench has only the classic one.
+        if (STATIC_DIR / "app" / "index.html").is_file():
+            return RedirectResponse("/app/", status_code=307, headers={"Cache-Control": "no-cache"})
+        return await studio_index(request)
+
     @app.get("/index.html", include_in_schema=False)
     async def studio_index(request: Request) -> Response:
         response = await studio_asset(request, "index.html")
         # F64: the only frames are file previews. A page in one cannot leave for another address (its own policy
         # cannot forbid that, the page around it can), so "no network" holds.
         response.headers["Content-Security-Policy"] = "frame-src 'self'; frame-ancestors 'self'"
+        return response
+
+    # The 0.6.0 workbench (app/, built with Vite into static/app/). File names in assets/ change with their content.
+    @app.get("/app", include_in_schema=False)
+    @app.get("/app/", include_in_schema=False)
+    async def workbench_index(request: Request) -> Response:
+        if not (STATIC_DIR / "app" / "index.html").is_file():
+            raise HTTPException(status_code=404, detail="The workbench is not built: run `npm ci && npm run build` in app/")
+        response = await studio_asset(request, "app/index.html")
+        response.headers["Content-Security-Policy"] = (
+            "default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; frame-ancestors 'self'; "
+            "base-uri 'none'; form-action 'self'"
+        )
+        return response
+
+    @app.get("/app/assets/{filename}")
+    async def workbench_asset(request: Request, filename: str) -> Response:
+        if not re.fullmatch(r"[A-Za-z0-9_-]+(\.[A-Za-z0-9]+)+", filename):
+            raise HTTPException(status_code=404, detail="Not Found")
+        response = await static_files.get_response(f"app/assets/{filename}", request.scope)
+        response.headers["Cache-Control"] = "public, max-age=31536000, immutable"
         return response
 
     @app.get("/styles.css")
@@ -243,6 +290,7 @@ def create_unified_app(
 
     # F39: Studio's `X-BSwat-Lang` header sets the language of operator-facing text for the request.
     app.add_middleware(LanguageMiddleware)
+    app.add_middleware(CompressionMiddleware)
     install_operator_auth(app, cfg, is_brain_token=sched.is_brain_token)
     return app
 
@@ -257,12 +305,20 @@ def package_version() -> str:
         return "dev"
 
 
+def _git_missing() -> bool:
+    if shutil.which("git"):
+        return False
+    print("BrainSwat needs Git, and none was found in PATH. Install it (Ubuntu: sudo apt install git; macOS: "
+          "xcode-select --install; Windows: https://git-scm.com) and start again.", file=sys.stderr, flush=True)
+    return True
+
+
 def main(argv: list[str] | None = None) -> int:
     raw_argv = list(sys.argv[1:] if argv is None else argv)
     if raw_argv and raw_argv[0] == "demo":
         from ma_core import demo
 
-        return demo.main(raw_argv[1:])
+        return 2 if not {"-h", "--help"} & set(raw_argv) and _git_missing() else demo.main(raw_argv[1:])
     if raw_argv and raw_argv[0] == "service":
         from ma_core import service
 
@@ -277,6 +333,8 @@ def main(argv: list[str] | None = None) -> int:
         raw_argv = raw_argv[1:]
 
     args = parse_serve_args(raw_argv)
+    if _git_missing():
+        return 2
     cfg = resolve_config(args)
     with console_log(cfg.data_dir / "logs" / "serve.log", tag="ma-serve", name="Server", clean=redact_url_tokens):
         return _serve(args, cfg)
@@ -286,7 +344,7 @@ def parse_serve_args(argv: list[str]) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description="BrainSwat unified server (Broker + Studio UI + local Worker)",
         epilog="First time here? `bswat demo` runs one task through the whole loop with the free mock executor. "
-               "`bswat service install` keeps the server running in the background (Linux, WSL). "
+               "`bswat service install` keeps the server running in the background. "
                "`bswat login` prints the link that signs a browser in. "
                "`bswat diagnostics` writes a file to attach to a bug report.",
     )
@@ -315,7 +373,7 @@ def resolve_config(args: argparse.Namespace) -> BrokerConfig:
     if args.public_url:
         cfg.public_url = args.public_url.rstrip("/")
     if args.data_dir:
-        cfg.data_dir = args.data_dir.resolve()
+        cfg.data_dir = args.data_dir.expanduser().resolve()  # PowerShell passes `~` on as it is
     cfg.allow_loopback_dev = cfg.network_mode != "tailscale"
     return cfg
 

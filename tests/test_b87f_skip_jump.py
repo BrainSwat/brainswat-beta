@@ -5,7 +5,7 @@ from __future__ import annotations
 import httpx
 import pytest
 
-from helpers import make_report, passing_result, sample_project_cfg, sample_task
+from helpers import NO_GAPS, make_report, passing_result, sample_project_cfg, sample_task
 from ma_brain.handoff_policy import compact_event, compact_report
 from ma_broker.scheduling.verification_counts import parse_pytest_counts, skip_jump_warnings
 from ma_core.config import BrokerConfig, utc_now_iso
@@ -85,6 +85,7 @@ async def live(tmp_path):
         "schema_version": "1.0", "node_id": "node-a", "host_os": "linux", "reported_at": utc_now_iso(),
         "executors": [{
             "agent_id": AGENT, "executor_type": "mock", "adapter_mode": "mock", "health": "READY",
+            "permission_gaps": NO_GAPS,
             "capabilities": [], "max_concurrency": 1, "current_load": 0,
         }],
     })

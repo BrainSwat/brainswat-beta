@@ -144,6 +144,8 @@ class ServeProcessSmokeTest(unittest.TestCase):
                         shim.write_text("#!/bin/sh\nexit 1\n", encoding="utf-8")
                         shim.chmod(0o755)
                 env["PATH"] = os.pathsep.join((str(bin_dir), env.get("PATH", os.defpath)))
+                # Nor the sign-ins they keep: an account paid by use is asked for its balance (ma_worker/balance.py).
+                env.update(CLAUDE_CONFIG_DIR=str(tmp / "no-claude"), DSH_HOME=str(tmp / "no-dsh"))
             with open(cls.log_path, "w", encoding="utf-8") as log:
                 cls._proc = subprocess.Popen(
                     [*command, "--port", str(port), "--data-dir", str(cls.data_dir), "--demo"],

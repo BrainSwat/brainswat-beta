@@ -10,6 +10,8 @@ Scenario keys:
   auth_required     answer `session/new` with the "authentication required" error
   exit_on_new       exit with this code when `session/new` arrives
   no_model_option   leave the `model` option out of the `session/new` answer
+  efforts           {model: [effort levels]}: offer an `effort` option (plus "default") for these models only
+  refuse_effort     answer a change of the effort with an error
   capabilities      replace the advertised `agentCapabilities`
   resume_error      answer `session/resume` with an error
   write             {relative path: text} written into the cwd during the prompt (the agent's own edit)
@@ -88,9 +90,26 @@ def prompt(request: dict, answers: dict[int, dict], updates: list[dict]) -> None
     send({"id": request["id"], "result": answers[3]})
 
 
+def options(answers: dict[int, dict], chosen: dict[str, str]) -> list[dict]:
+    """The recorded session options, with the chosen model and, as in OpenCode, the effort levels of that model."""
+    result = json.loads(json.dumps(answers[2]["configOptions"]))
+    model = next(o for o in result if o.get("category") == "model")
+    model["currentValue"] = chosen.setdefault("model", model["currentValue"])
+    if "efforts" in SCENARIO:
+        result = [o for o in result if o.get("category") != "thought_level"]
+        if levels := SCENARIO["efforts"].get(model["currentValue"]):
+            result.append({
+                "id": "effort", "name": "Effort", "category": "thought_level", "type": "select",
+                "currentValue": chosen.get("effort", "default"),
+                "options": [{"value": level, "name": level} for level in (*levels, "default")],
+            })
+    return result
+
+
 def main() -> None:
     answers, updates = recorded()
     sessions = 0
+    chosen: dict[str, str] = {}
     while (message := receive()) is not None:
         method, request_id = message.get("method"), message.get("id")
         if request_id is None:
@@ -112,7 +131,7 @@ def main() -> None:
             if "exit_on_new" in SCENARIO:
                 sys.exit(SCENARIO["exit_on_new"])
             sessions += 1
-            result = {**answers[2], "sessionId": f"mock-session-{sessions}"}
+            result = {**answers[2], "sessionId": f"mock-session-{sessions}", "configOptions": options(answers, chosen)}
             if SCENARIO.get("no_model_option"):
                 result["configOptions"] = [o for o in result["configOptions"] if o.get("category") != "model"]
             send({"id": request_id, "result": result})
@@ -120,11 +139,18 @@ def main() -> None:
             if SCENARIO.get("resume_error"):
                 send({"id": request_id, "error": {"code": -32002, "message": "Resource not found"}})
             else:
-                send({"id": request_id, "result": {}})
+                send({"id": request_id, "result": {"configOptions": options(answers, chosen)} if "efforts" in SCENARIO else {}})
         elif method == "session/close":
             send({"id": request_id, "result": {}})
         elif method == "session/set_config_option":
-            send({"id": request_id, "result": {"configOptions": answers[2]["configOptions"]}})
+            option, value = message["params"]["configId"], message["params"]["value"]
+            if option == "effort" and SCENARIO.get("refuse_effort"):
+                send({"id": request_id, "error": {"code": -32602, "message": "Invalid params: effort not found"}})
+                continue
+            if option == "model":
+                chosen.pop("effort", None)
+            chosen[option] = value
+            send({"id": request_id, "result": {"configOptions": options(answers, chosen)}})
         elif method == "session/prompt":
             prompt(message, answers, updates)
         else:

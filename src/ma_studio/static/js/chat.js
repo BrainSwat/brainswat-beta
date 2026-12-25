@@ -35,6 +35,8 @@ const CHAT_RUN_CARD_KINDS = new Set([
   "scope_override",
   "needs_decision",
   "merge_conflict",
+  "permission_granted",
+  "attempt_failed",
   "task_failed",
   "paused",
   "resumed",
@@ -475,6 +477,11 @@ function chatCardHtml(card, ctx = {}) {
       return chatEventHtml(card, t("chat.card.needsDecision", { title: taskTitle }), `<div class="chat-event-body">${esc(card.summary || "")}</div>`, "signal");
     case "merge_conflict":
       return chatEventHtml(card, t("chat.card.mergeConflict", { title: taskTitle }), `<div class="chat-event-body">${esc(card.summary || "")}</div>`, "warn");
+    case "permission_granted":
+      return chatEventHtml(card, t("chat.card.permissionGranted", { title: taskTitle }));
+    case "attempt_failed":
+      return chatEventHtml(card, t("chat.card.attemptFailed", { title: taskTitle, n: card.attempt_no || 1 }),
+        `<div class="chat-event-body">${esc((card.failed_checks || []).join(t("chat.listSep")))}</div>`, "warn");
     case "task_failed":
       return chatEventHtml(card, t("chat.card.taskFailed", { title: taskTitle }), `<div class="chat-event-body">${esc(card.summary || "")}</div>`, "danger");
     case "paused":

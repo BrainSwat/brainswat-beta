@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import fnmatch
 import json
+from collections.abc import Collection
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import Any
@@ -32,8 +33,12 @@ class AutoMergeDecision:
     reason: str
 
 
-def _is_high_risk_path(path: str) -> bool:
+def _is_high_risk_path(path: str, folders: Collection[str] = ()) -> bool:
+    """`folders`: the source folders of a project with several sources; each is the root of its own repository."""
     norm = path.replace("\\", "/").removeprefix("./")
+    folder, _, rest = norm.partition("/")
+    if rest and folder in folders and _is_high_risk_path(rest):
+        return True
     for pat in HIGH_RISK_PATH_GLOBS:
         if pat.endswith("/**") and (norm == pat[:-3] or norm.startswith(pat[:-2])):
             return True
@@ -42,13 +47,15 @@ def _is_high_risk_path(path: str) -> bool:
     return False
 
 
-def merge_escalation_reasons(report: dict[str, Any], *, escalate_lines: int) -> list[str]:
+def merge_escalation_reasons(
+    report: dict[str, Any], *, escalate_lines: int, folders: Collection[str] = (),
+) -> list[str]:
     reasons = []
     git = report["git"]
     for change in git["changed_files"]:
         path = change["path"]
         for changed_path in (path, change.get("previous_path")):
-            if changed_path and _is_high_risk_path(changed_path):
+            if changed_path and _is_high_risk_path(changed_path, folders):
                 reasons.append(f"Touches high-risk path '{changed_path}'")
         if change["change_type"] == "D":
             reasons.append(f"Deletes file '{path}'")
@@ -82,6 +89,7 @@ def evaluate_low_risk_auto_merge(
     task_spec: dict[str, Any],
     report: dict[str, Any],
     max_auto_merge_diff_lines: int = 400,
+    folders: Collection[str] = (),
 ) -> AutoMergeDecision:
     """Determine if a verified task can be deterministically merged without spending a Claude review turn."""
     if not run.get("auto_merge_low_risk"):
@@ -111,7 +119,7 @@ def evaluate_low_risk_auto_merge(
         return AutoMergeDecision(False, f"Diff size {total_lines} exceeds auto-merge threshold {max_auto_merge_diff_lines}")
 
     for cf in git_block.get("changed_files", []):
-        if _is_high_risk_path(cf["path"]):
+        if _is_high_risk_path(cf["path"], folders):
             return AutoMergeDecision(False, f"Touches high-risk path '{cf['path']}'")
 
     return AutoMergeDecision(True, "All deterministic verification & low-risk checks passed")
@@ -121,12 +129,28 @@ def _compact_waiting(waiting: Any) -> dict[str, Any] | None:
     if not isinstance(waiting, dict) or not waiting.get("reason"):
         return None
     out: dict[str, Any] = {"reason": waiting["reason"]}
-    for key in ("agent_id", "resets_at", "not_before"):
+    for key in ("agent_id", "resets_at", "not_before", "cause", "level", "ceiling", "gaps"):
         if waiting.get(key):
             out[key] = waiting[key]
     if waiting.get("waiting_on"):
         out["waiting_on"] = list(waiting["waiting_on"])[:5]
     return out
+
+
+MAX_SOURCES_SHOWN = 20
+SOURCES_NOTE = (
+    "Each source is a top-level folder. Start every scope path with one, e.g. '<folder>/src/**'; nothing outside them "
+    "can be changed. A check runs at the top unless its cwd_relative names a folder."
+)
+
+
+def _compact_sources(sources: list[dict[str, Any]]) -> dict[str, Any]:
+    shown = [
+        {"folder": source["folder"], "kind": source["kind"], **({"branch": source["branch"][:60]} if source["branch"] else {})}
+        for source in sources[:MAX_SOURCES_SHOWN]
+    ]
+    more = len(sources) - len(shown)
+    return {"note": SOURCES_NOTE, "folders": shown, **({"not_shown": more} if more else {})}
 
 
 def build_compact_snapshot(snapshot: dict[str, Any], *, max_bytes: int = 3800) -> dict[str, Any]:
@@ -153,6 +177,8 @@ def build_compact_snapshot(snapshot: dict[str, Any], *, max_bytes: int = 3800) -
         waiting = _compact_waiting(t.get("waiting"))
         if waiting:
             item["waiting"] = waiting
+        if needs := (t.get("permission") or {}).get("needs"):
+            item["needs_permission"] = needs
         if t.get("explore"):  # F69: never merged when accepted
             item["explore"] = True
         if t.get("base_from_task"):
@@ -183,7 +209,8 @@ def build_compact_snapshot(snapshot: dict[str, Any], *, max_bytes: int = 3800) -
         "last_event_seq": snapshot.get("last_event_seq", 0),
     }
     for key in (
-        "dispatch_targets", "agents_now", "env_running", "allow_self_edit", "allow_self_approve", "effort_choice",
+        "dispatch_targets", "agents_now", "env_running", "allow_self_edit", "allow_self_approve", "self_approve_after_review",
+        "effort_choice", "max_permission", "asks_first",
     ):
         if key in snapshot:
             result[key] = snapshot[key]
@@ -210,8 +237,12 @@ def build_compact_snapshot(snapshot: dict[str, Any], *, max_bytes: int = 3800) -
                 break
     if "checks" in snapshot:  # operator's settings, so outside the bound too, but shortened here
         result["checks"] = {key: [cmd[:200] for cmd in cmds[:5]] for key, cmds in snapshot["checks"].items()}
+    if snapshot.get("sources"):  # several code sources: like the two around it, capped and outside the bound
+        result["sources"] = _compact_sources(snapshot["sources"])
     if snapshot.get("memory"):
         result["memory"] = snapshot["memory"]
+    if snapshot.get("permission_levels"):  # constant text, which must not push tasks out of the view either
+        result["permission_levels"] = snapshot["permission_levels"]
     return result
 
 
@@ -274,7 +305,8 @@ def compact_event(evt: dict[str, Any]) -> dict[str, Any]:
         if payload.get(key):
             out[key] = payload[key]
     if "digest" in out:
-        out.pop("gate_failures", None)  # already inside the digest
+        for key in ("gate_failures", "needs_permission"):
+            out.pop(key, None)  # already inside the digest
     return out
 
 
@@ -302,6 +334,12 @@ def _capacity_window(window: dict[str, Any], now: datetime) -> dict[str, Any]:
     return result
 
 
+def _api_quota(account: dict[str, Any]) -> str:
+    """What an agent paid by use has instead of a quota: whether its account still has money, never how much."""
+    state = (account.get("balance") or {}).get("state")
+    return f"api, balance {state}" if state else "api"
+
+
 def compact_capacity(resp: dict[str, Any]) -> dict[str, Any]:
     now = datetime.now(timezone.utc)
     agents = []
@@ -313,13 +351,15 @@ def compact_capacity(resp: dict[str, Any]) -> dict[str, Any]:
             agent.update(observed_at=observed.isoformat().replace("+00:00", "Z"), stale=stale,
                          windows=[_capacity_window(window, now) for window in windows])
         else:
-            agent["quota"] = "api" if account.get("auth_mode") == "api" else "unknown"
+            agent["quota"] = _api_quota(account) if account.get("auth_mode") == "api" or account.get("balance") else "unknown"
         agents.append(agent)
     return {**({"agents": agents} if agents else {}), **({"note": resp["note"]} if resp.get("note") else {})}
 
 
 def _compact_quota(account: dict[str, Any], now: datetime) -> str | None:
     mode = account.get("auth_mode")
+    if account.get("balance"):
+        return _api_quota(account)
     if mode not in ("subscription", "api"):
         return None
     quota = mode
@@ -362,7 +402,8 @@ def _compact_host_os_and_shell(raw_host_os: Any) -> tuple[str, str]:
 
 
 def compact_workers(resp: dict[str, Any]) -> dict[str, Any]:
-    """Routing view: per executor, what it can do and whether it has room; no discovery/pairing metadata."""
+    """Routing view: per executor, what it can do and whether it has room; no discovery/pairing metadata. How much it
+    may do is set per project: `max_permission` in that project's snapshot."""
     now = datetime.now(timezone.utc)
     nodes = []
     for w in resp.get("workers", []):
@@ -411,6 +452,7 @@ def compact_report(report: dict[str, Any], *, output_tail_chars: int = 1500, max
         "attempt_no": report.get("attempt_no"),
         "agent_id": report.get("agent_id"),
         "status": report.get("status"),
+        **({"request": report["request"]} if report.get("request") else {}),
         "summary": report.get("summary"),
         **({"details": report["details"]} if report.get("details") else {}),
         "local_fix_rounds_used": report.get("local_fix_rounds_used", 0),
@@ -440,5 +482,6 @@ def compact_report(report: dict[str, Any], *, output_tail_chars: int = 1500, max
         **({"explore": True} if report.get("explore") else {}),
         "review_findings": report.get("review_findings", []),
         "blockers": report.get("blockers", []),
+        **({"needs_permission": report["needs_permission"]} if report.get("needs_permission") else {}),
         "artifact_count": len(report.get("artifacts", [])),
     }

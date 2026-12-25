@@ -152,7 +152,8 @@ function syncDispatchExploreField() {
 function syncDispatchEffortField() {
   const worker = getDispatchAgentEntries().find((e) => e.agentId === _dispatchState.selectedAgentId)?.worker;
   const own = worker?.reasoning_effort || "";
-  const lower = own ? EFFORT_OPTIONS.slice(1, Math.max(1, EFFORT_OPTIONS.findIndex((o) => o.value === own))) : [];
+  const lower = own ? EFFORT_OPTIONS.slice(1, Math.max(1, EFFORT_OPTIONS.findIndex((o) => o.value === own)))
+    .filter((o) => !Array.isArray(worker.effort_levels) || worker.effort_levels.includes(o.value)) : [];
   const sel = _dmEl("dm-effort");
   _dmEl("dm-effort-wrap")?.classList.toggle("hidden", !lower.length);
   if (!sel) return;

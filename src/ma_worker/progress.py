@@ -15,6 +15,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from ma_core.config import utc_now_iso
+from ma_worker.sandbox_placeholders import is_placeholder
 
 
 logger = logging.getLogger(__name__)
@@ -68,7 +69,8 @@ def workspace_diff_stats(worktree: Path, base_commit: str) -> dict[str, int]:
         if parts[1].isdigit():
             deletions += int(parts[1])
     untracked = [
-        p for p in _git_readonly(worktree, "ls-files", "--others", "--exclude-standard", "-z").split(b"\0") if p
+        p for p in _git_readonly(worktree, "ls-files", "--others", "--exclude-standard", "-z").split(b"\0")
+        if p and not is_placeholder(worktree / os.fsdecode(p))
     ]
     files += len(untracked)
     for rel in untracked[:_UNTRACKED_LINE_COUNT_MAX_FILES]:
@@ -97,6 +99,7 @@ class ExecutionProgress:
         self.started_at = started_at or utc_now_iso()
         self.last_action = ""
         self.last_output_at: str | None = None
+        self.fix_round = 0  # how often its checks sent it back to work within this attempt
         self._clock = clock
         self._stats_interval = stats_interval_sec
         self._stats: dict[str, int] | None = None
@@ -129,4 +132,6 @@ class ExecutionProgress:
             out["last_action"] = self.last_action
         if self.last_output_at:
             out["last_output_at"] = self.last_output_at
+        if self.fix_round:
+            out["fix_round"] = self.fix_round
         return out

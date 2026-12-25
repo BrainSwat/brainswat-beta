@@ -17,6 +17,9 @@ node's repository, or a fresh snapshot of a plain folder.
 
 Nothing here writes the source, the upstream or a protected branch (invariant 3); every merge check is bounded by
 its deadline (invariant 7, `reap_sync_checks`).
+
+A project with several sources syncs through `sync_sources` (`scheduling/source_items.py`), which makes one commit of
+all of them and brings it in here; its `folder` then names every source's commit, recorded where a folder's is.
 """
 
 from __future__ import annotations
@@ -70,14 +73,17 @@ class BaselineSyncMixin:
 
     def baseline_counts(self, project_id: str, baseline: str | None) -> dict[str, int | None]:
         """`behind`: commits of the baseline the integration branch lacks; `ahead`: commits of the integration branch
-        the baseline lacks (what Deliver would bring there). None when git cannot tell."""
+        the baseline lacks (what Deliver would bring there): none when both hold the same files, as after somebody
+        squashed a result into the baseline. None when git cannot tell."""
         project = self.get_project(project_id)
         integration = project["integration_commit"] if project else None
         if not integration or not baseline:
             return {"behind": None, "ahead": None}
+        trees = self._bare_git(project_id, "rev-parse", f"{baseline}^{{tree}}", f"{integration}^{{tree}}").stdout.split()
+        same = len(trees) == 2 and trees[0] == trees[1]
         return {
             "behind": self._count_commits(project_id, f"{integration}..{baseline}"),
-            "ahead": self._count_commits(project_id, f"{baseline}..{integration}"),
+            "ahead": 0 if same else self._count_commits(project_id, f"{baseline}..{integration}"),
         }
 
     def _changed_files(self, project_id: str, base: str, commit: str) -> tuple[list[str], int]:
@@ -102,7 +108,8 @@ class BaselineSyncMixin:
         """Bring `commit` (in the project's bare repository) into the integration branch: nothing, a fast-forward, a
         merge (verified first when the project verifies task merges), or nothing because it conflicts. `label` names
         the baseline in the operator's words ("main of /src/shop"); `folder` ({"kind", "node_id"?}) marks a snapshot of
-        a plain folder, whose recorded commit then advances to it. Returns `{"outcome": ...}`."""
+        a plain folder, whose recorded commit then advances to it, or ({"kind": "several", "made_at", "sources"}) a
+        sync commit of several sources. Returns `{"outcome": ...}`."""
         project = self.get_project(project_id)
         if not project:
             raise ValueError(f"Project '{project_id}' not found")
@@ -120,12 +127,51 @@ class BaselineSyncMixin:
             delete_branch(bare, sync_pin_branch(project_id, commit))
             return {**base, "outcome": "up_to_date", "integration_commit": old}
         if self._is_ancestor(project_id, old, commit):
-            moved = self.fast_forward_integration(project_id, commit, actor_id)
-            self._record_folder_commit(project_id, folder, commit)
+            if (folder or {}).get("kind") == "several":
+                moved = self._fast_forward_to_sync(project_id, commit, old=old, folder=folder, label=label, actor_id=actor_id)
+            else:
+                moved = self.fast_forward_integration(project_id, commit, actor_id)
+                self._record_folder_commit(project_id, folder, commit)
             delete_branch(bare, sync_pin_branch(project_id, commit))
             return {**base, "outcome": "fast_forward", "integration_commit": moved["integration_commit"],
                     "commits": self._count_commits(project_id, f"{old}..{commit}")}
         return self._merge_baseline(project_id, commit, kind=kind, label=label, actor_id=actor_id, folder=folder)
+
+    def _fast_forward_to_sync(
+        self, project_id: str, commit: str, *, old: str, folder: dict[str, Any], label: str, actor_id: str,
+    ) -> dict[str, Any]:
+        """`fast_forward_integration` for a sync commit of several sources: what was taken of each is recorded in the
+        transaction that moves the branch."""
+        bare = self.config.bare_repos_dir / f"{project_id}.git"
+        with self.storage.transaction() as conn:
+            conn.execute("BEGIN IMMEDIATE")  # serialize with accepts, fast-forwards and imports
+            project = self.get_project(project_id)
+            git_cfg = project["config"]["git"]
+            branch = git_cfg.get("integration_branch", "agent/integration").removeprefix("refs/heads/")
+            protected = {name.removeprefix("refs/heads/").casefold() for name in git_cfg.get("protected_branches", [])}
+            if branch.casefold() in protected | {"main", "master"}:
+                raise StateConflictError(f"Integration target '{branch}' is protected")
+            if project["integration_commit"] != old or not advance_branch(bare, branch, commit, old):
+                raise StateConflictError(f"The integration branch '{branch}' does not match the recorded commit")
+            try:
+                conn.execute(
+                    "UPDATE projects SET integration_commit = ?, updated_at = ? WHERE project_id = ?",
+                    (commit, utc_now_iso(), project_id),
+                )
+                self._record_folder_commit_in_tx(conn, project_id, folder, commit)
+                event = self._emit_event(
+                    conn=conn, event_type="integration.synced", severity="INFO", project_id=project_id,
+                    actor_kind="human", actor_id=actor_id,
+                    summary=f"Fast-forwarded '{branch}' from {old[:8]} to {commit[:8]}: {label}"[:500],
+                    payload={"direction": "baseline", "outcome": "fast_forward", "old_commit": old, "new_commit": commit},
+                )
+                conn.commit()
+            except Exception:
+                advance_branch(bare, branch, old, commit)
+                raise
+        self._broadcast_events([event], project_id)
+        self.last_source_sync(project_id)
+        return {"integration_commit": commit}
 
     def _merge_baseline(
         self, project_id: str, commit: str, *, kind: str, label: str, actor_id: str, folder: dict[str, Any] | None,
@@ -215,6 +261,8 @@ class BaselineSyncMixin:
         self._flush_merge_signals()
         if result["outcome"] in ("merged", "not_verified"):
             delete_branch(self.config.bare_repos_dir / f"{project_id}.git", pin)
+        if kind == "several":
+            self.last_source_sync(project_id)
         return result
 
     def _insert_sync_in_tx(self, conn, row: dict[str, Any]) -> None:
@@ -282,6 +330,8 @@ class BaselineSyncMixin:
             project_id = row["project_id"]
             self._end_sync_check_in_tx(conn, row, result, events)
         self._broadcast_events(events, project_id)
+        if row["kind"] == "several":
+            self.last_source_sync(project_id)
 
     def _end_sync_check_in_tx(self, conn, row, result: dict[str, Any], events: list[dict[str, Any]]) -> None:
         project_id = row["project_id"]
@@ -362,11 +412,15 @@ class BaselineSyncMixin:
         with self.storage.transaction() as conn:
             conn.execute("BEGIN IMMEDIATE")
             self._record_folder_commit_in_tx(conn, project_id, folder, commit)
+        if folder.get("kind") == "several":
+            self.last_source_sync(project_id)
 
     def _record_folder_commit_in_tx(self, conn, project_id: str, folder: dict[str, Any], commit: str) -> None:
         """The folder holds `commit` and the integration branch contains it: the next snapshot builds on it, and the
         next write-back deletes only what the project removed after it."""
-        if folder.get("kind") == "node_dir":
+        if folder.get("kind") == "several":
+            self._record_sync_in_tx(conn, project_id, folder, commit)
+        elif folder.get("kind") == "node_dir":
             conn.execute(
                 'UPDATE project_node_sources SET "commit" = ? WHERE project_id = ? AND node_id = ?',
                 (commit, project_id, folder.get("node_id")),
@@ -391,6 +445,7 @@ class BaselineSyncMixin:
         )
         settled = [row for row in rows if self._is_ancestor(project_id, row["baseline_commit"], integration)]
         if not settled:
+            self.drop_past_source_conflicts(project_id)
             return
         with self.storage.transaction() as conn:
             conn.execute("BEGIN IMMEDIATE")
@@ -403,6 +458,37 @@ class BaselineSyncMixin:
                     self._record_folder_commit_in_tx(conn, project_id, json.loads(row["folder_json"]), row["baseline_commit"])
         for row in settled:
             delete_branch(self.config.bare_repos_dir / f"{project_id}.git", row["pin_branch"])
+        if any(row["kind"] == "several" for row in settled):
+            self.last_source_sync(project_id)
+        self.drop_past_source_conflicts(project_id)
+
+    def drop_past_source_conflicts(self, project_id: str, *, nothing_new: str | None = None) -> None:
+        """Conflicts of a project of several sources that no longer say anything are SUPERSEDED: a later sync took every
+        source as it is now, or each source is again what was taken in, because the operator undid the change there
+        (`nothing_new`: when the sources were looked at; a conflict found since then stays). A sync commit does not descend from an earlier one that conflicted, so the ancestor test of
+        `settle_baseline_syncs` never sees either. One whose task is still at work is left alone."""
+        rows = self.storage.query_all(
+            "SELECT s.*, t.status AS task_status FROM baseline_syncs s LEFT JOIN tasks t ON t.task_id = s.task_id"
+            " WHERE s.project_id = ? AND s.kind = 'several' AND s.status = 'CONFLICT'", (project_id,),
+        )
+        last = self.storage.query_one("SELECT recorded_at FROM project_sources WHERE project_id = ?", (project_id,))
+
+        def made_at(row: dict[str, Any]) -> str:
+            return (self.storage.loads(row["folder_json"], {}) or {}).get("made_at") or row["created_at"]
+
+        past = [
+            row for row in rows
+            if (row["task_status"] is None or row["task_status"] in TERMINAL_TASK_STATUSES)
+            and ((nothing_new and row["created_at"] <= nothing_new) or (last and made_at(row) < last["recorded_at"]))
+        ]
+        for row in past:
+            with self.storage.transaction() as conn:
+                dropped = conn.execute(
+                    "UPDATE baseline_syncs SET status = 'SUPERSEDED', finished_at = ? WHERE sync_id = ?"
+                    " AND status = 'CONFLICT' AND task_id IS ?", (utc_now_iso(), row["sync_id"], row["task_id"]),
+                ).rowcount
+            if dropped:
+                delete_branch(self.config.bare_repos_dir / f"{project_id}.git", row["pin_branch"])
 
     def latest_open_sync(self, project_id: str) -> dict[str, Any] | None:
         """The project's sync that still needs the operator or a Worker: a merge being verified, or a conflict not
@@ -442,8 +528,9 @@ class BaselineSyncMixin:
     # ------------------------------------------------------------------ the conflict task
 
     def sync_conflict_agents(self, project_id: str) -> list[str]:
-        """Agents a conflict task may go to: registered executors that the Broker's own dispatch check
-        (`_check_topology_access`, the one a submitted task meets) lets write the project's worktree."""
+        """Agents a conflict task may go to: registered executors on the canvas that governs the project (any, when no
+        canvas does) that the Broker's own dispatch check (`_check_topology_access`, the one a submitted task meets)
+        lets write the project's worktree."""
         executors = sorted({
             executor["agent_id"] for worker in self.list_workers(include_offline=True)
             for executor in (worker.get("executors") or []) if executor.get("agent_id")
@@ -451,6 +538,8 @@ class BaselineSyncMixin:
         policy = self.get_topology_policy(project_id) or {}
         allowed = []
         for agent in executors:
+            if policy and agent not in (policy.get("agent_access") or {}):
+                continue  # another project's agent, or one that is on no canvas
             probe = {"target_agent": agent, "sandbox_mode": "workspace-write", "task_type": "CONFLICT_RESOLVE"}
             try:
                 self._check_topology_access(project_id, probe, policy)

@@ -137,7 +137,7 @@ async def test_a_page_is_shown_only_in_a_frame_and_its_rules_follow_the_mode(dif
     tab = {"Authorization": f"Bearer {app.state.operator_token}", "Sec-Fetch-Dest": "document"}
     assert (await get(PAGE, params=_task(path="page.html"), headers=tab)).status_code == 403
     # The page around the frame is what stops the frame from leaving for another address.
-    assert "frame-src 'self'" in (await get("/")).headers["content-security-policy"]
+    assert "frame-src 'self'" in (await get("/index.html")).headers["content-security-policy"]
 
 
 @pytest.mark.anyio

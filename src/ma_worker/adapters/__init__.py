@@ -13,6 +13,7 @@ from ma_worker.adapters.base import (
 from ma_worker.adapters.claude_code_adapter import ClaudeCodeCliAdapter
 from ma_worker.adapters.codex_adapter import CodexCliAdapter
 from ma_worker.adapters.custom_cli_adapter import CustomCliAdapter
+from ma_worker.adapters.dsh_adapter import DshAdapter
 from ma_worker.adapters.mock_adapter import MockAdapter
 
 __all__ = [
@@ -21,6 +22,7 @@ __all__ = [
     "ClaudeCodeCliAdapter",
     "CodexCliAdapter",
     "CustomCliAdapter",
+    "DshAdapter",
     "ExecutionEvent",
     "ExecutionHandle",
     "ExecutionInvocation",

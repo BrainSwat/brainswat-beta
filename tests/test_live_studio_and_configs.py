@@ -95,8 +95,11 @@ async def test_task_progress_keeps_its_detail_and_sse_envelope(canvas_policy_app
             assert json.loads(backlog["data"])["summary"] == "backlog line"
             sched.heartbeat_task(task_id="task-1", lease_id=claim["lease_id"], stage="VERIFYING", message="x" * 500)
             frame = await anext(response.body_iterator)
+            sched._tell_pages("brain.steps", "demo")
+            signal = await anext(response.body_iterator)
         finally:
             await response.body_iterator.aclose()
+    assert signal["event"] == "brain.steps" and "id" not in signal, "an id would make a page that reconnects start over"
 
     progress = json.loads(frame["data"])
     assert frame["event"] == "task.progress"
@@ -369,10 +372,11 @@ def test_env_routes_use_hosting_worker(tmp_path, monkeypatch, binding, embedded)
     expected_node = "remote-worker" if binding == "remote-worker" else ("embedded-worker" if embedded else None)
 
     sched = app.state.scheduler
-    enqueue = sched.enqueue_node_diagnostic
+    enqueue = sched.queue_env_call
     queued = []
 
-    def complete_diagnostic(*, node_id, kind, payload):
+    def complete_diagnostic(*, node_id, kind, payload, hold):
+        assert hold is None, "outside a task there is no lock to name"
         diag = enqueue(node_id=node_id, kind=kind, payload=payload)
         queued.append(sched.get_diagnostic(diag["diag_id"]))
         result = {"probe": {"ok": True, "detail": "Worker probe"}} if kind == "probe_env" else {
@@ -381,7 +385,7 @@ def test_env_routes_use_hosting_worker(tmp_path, monkeypatch, binding, embedded)
         sched.record_diagnostic_result(diag_id=diag["diag_id"], result={"status": "PASSED", "checks": [result]})
         return diag
 
-    monkeypatch.setattr(sched, "enqueue_node_diagnostic", complete_diagnostic)
+    monkeypatch.setattr(sched, "queue_env_call", complete_diagnostic)
 
     async def request_env_operations():
         transport = httpx.ASGITransport(app=app)

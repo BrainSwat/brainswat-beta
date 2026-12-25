@@ -1618,6 +1618,8 @@ async function provisionAgentAsBrain(agent, agentId) {
       ? "codex"
       : agent.provider?.type === "claude_code"
       ? "claude"
+      : agent.provider?.type === "dsh"
+      ? "dsh"
       : agent.provider?.type === "cursor"
       ? "cursor"
       : "";
@@ -1709,6 +1711,7 @@ function inferProviderTypeFromExecutor(ex) {
   if (ex.executor_type === "claude_code") return "claude_code";
   if (ex.executor_type === "codex") return "codex";
   if (ex.executor_type === "agy") return "agy";
+  if (ex.executor_type === "dsh") return "dsh";
   if (ex.executor_type === "acp") return "acp";
   if (ex.executor_type === "mock") return "mock";
   const hint = `${ex.agent_id || ""} ${ex.binary || ""} ${ex.name || ""}`.toLowerCase();
@@ -1729,6 +1732,7 @@ const CLI_PROGRAM_MODEL_NAMES = new Set([
   "claude_code",
   "agy",
   "antigravity",
+  "dsh",
   "mock",
   "custom",
   "custom_cli",

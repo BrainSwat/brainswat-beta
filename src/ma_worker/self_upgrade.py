@@ -19,6 +19,7 @@ from typing import TYPE_CHECKING, Any
 import httpx
 
 from ma_core import version
+from ma_core.broker_tls import broker_tls
 from ma_core.security import sign_hmac_headers
 
 if TYPE_CHECKING:
@@ -249,7 +250,7 @@ class WorkerUpgrade:
     async def _download_once(self, payload: dict[str, Any]) -> Path:
         async with httpx.AsyncClient(
             base_url=self.worker.config.broker_url, transport=self.worker._transport,
-            timeout=DOWNLOAD_IO_TIMEOUT_SEC, trust_env=False,
+            timeout=DOWNLOAD_IO_TIMEOUT_SEC, trust_env=False, verify=broker_tls(),
         ) as client:
             release = await client.get(RELEASE_PATH, headers=self._get_headers(RELEASE_PATH))
             release.raise_for_status()

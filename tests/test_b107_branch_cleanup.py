@@ -15,6 +15,7 @@ from ma_brain.handoff_policy import compact_report
 from ma_broker.scheduling.branch_cleanup import ENDED_TASK_STATUSES
 from ma_broker.scheduling.cross_review import InvalidReviewReferenceError
 from ma_broker.scheduling.recovery import BRANCH_CLEANED_NOTE
+from ma_git.commit_text import commit_message
 from ma_git.task_branches import branch_head, task_merge_commits
 from ma_git.task_diff import read_task_diff
 from ma_git.worktree_manager import WorktreeManager
@@ -73,6 +74,18 @@ class BranchCleanupTests(InvariantTestCase):
     def test_ended_statuses_are_the_terminal_ones_other_than_accepted(self) -> None:
         self.assertEqual(set(ENDED_TASK_STATUSES), {"CANCELLED", "DROPPED", "FAILED_EXHAUSTED"})
 
+    def test_a_merge_made_before_0_6_0_is_still_found(self) -> None:
+        def commit(message: str) -> str:
+            tree = git(self.bare, "rev-parse", "agent/integration^{tree}")
+            made = git(self.bare, "-c", "user.name=x", "-c", "user.email=x@example.invalid", "commit-tree", tree, "-p", "agent/integration", "-m", message)
+            git(self.bare, "update-ref", "refs/heads/agent/integration", made)
+            return made
+
+        old = commit("[task:t-old][worker:w] Add it")
+        new = commit(commit_message("Add  it\nBrainSwat-Task: t-old", task_id="t-new", agent_id="w"))
+        self.assertEqual(task_merge_commits(self.bare, "agent/integration", ["t-old", "t-new", "t-none"]), {"t-old": old, "t-new": new})
+        self.assertEqual(git(self.bare, "log", "-1", "--format=%s", new), "Add it BrainSwat-Task: t-old")
+
     def test_merged_branch_goes_and_what_it_merged_stays_readable(self) -> None:
         for strategy in ("merge-no-ff", "squash"):
             with self.subTest(strategy=strategy):
@@ -81,7 +94,8 @@ class BranchCleanupTests(InvariantTestCase):
                 merged = self.sched.accept_and_merge_task(project_id=PID, task_id=task_id, merge_strategy=strategy)
                 merge = self.task(task_id)["merge_commit"]
                 self.assertEqual(merge, merged["integration_commit"])
-                self.assertTrue(git(self.bare, "log", "-1", "--format=%s", merge).startswith(f"[task:{task_id}]"))
+                self.assertEqual(task_merge_commits(self.bare, "agent/integration", [task_id]), {task_id: merge})
+                self.assertEqual(git(self.bare, "log", "-1", "--format=%an|%(trailers:key=BrainSwat-Task,valueonly,separator=)", merge), f"BrainSwat|{task_id}")
                 report = self.sched.get_task_report(project_id=PID, task_id=task_id)
                 self.assertEqual(compact_report(report)["merge_commit"], merge)
 

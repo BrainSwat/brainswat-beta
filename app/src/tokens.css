@@ -1,0 +1,29 @@
+/* Every size, colour, radius and duration of the workbench. The other style sheets use these and nothing else (style.test.ts). */
+@import "@fontsource-variable/noto-sans-sc/index.css";
+@font-face{font-family:"Geist";src:url("/fonts/Geist-Variable.woff2") format("woff2");font-weight:100 900;font-display:swap}
+@font-face{font-family:"Geist Mono";src:url("/fonts/GeistMono-Variable.woff2") format("woff2");font-weight:100 900;font-display:swap}
+:root{color-scheme:light dark;
+/* grounds, from the window's back to what floats on top */
+--ground:light-dark(#f3f3f1,#0b0b0a);--stage:light-dark(#fafaf9,#121211);--surface:light-dark(#fff,#191918);--pop:light-dark(#fff,#222220);
+--fill:light-dark(#1a1a120a,#ffffff0d);--fill2:light-dark(#1a1a1214,#ffffff1a);--soft:light-dark(#f1f1ee,#282826);
+--line:light-dark(#1a1a1217,#ffffff14);--line2:light-dark(#1a1a122b,#ffffff29);--wire:light-dark(#c9c9c4,#43433f);
+--ink:light-dark(#1a1a17,#eeeeea);--ink2:light-dark(#595953,#aaaaa2);--ink3:light-dark(#6f6f68,#8f8f87);
+/* what a colour says: your turn, done, failed; on the canvas also "is being reviewed" */
+--you:#ff6b00;--you-ink:light-dark(#ad4500,#ff9450);--ok:light-dark(#22895a,#45b98a);--bad:light-dark(#c4362c,#ef6e63);--review:light-dark(#2f6bb3,#7ab0f0);--on-mark:#fff;--run-ink:light-dark(#b84a00,#ff9d5c);--dots:light-dark(#1a1a1226,#ffffff1f);--paper:#fff;--film:#000;
+/* type: five sizes, two weights; `l12` for small text of several lines */
+--t12:12px/16px;--l12:12px/18px;--t14:14px/20px;--t16:16px/24px;--t20:20px/28px;--t24:24px/32px;--s12:12px;--s14:14px;--s16:16px;--s20:20px;--s24:24px;--med:500;
+--sans:"Geist","Noto Sans SC Variable","PingFang SC","Microsoft YaHei",sans-serif;--mono:"Geist Mono","Noto Sans SC Variable","Microsoft YaHei",monospace;
+--r0:2px;--r1:6px;--r2:8px;--r:10px;--r3:12px;--r4:14px;--pill:99px;
+/* how far something stands out: a note in the talk, a box to write in, a card, a mark on a line */
+--note:0 0 0 1px var(--line2),0 2px 12px light-dark(#1a1a120d,#0005);--write:0 0 0 1px var(--line2),0 2px 10px light-dark(#1a1a120d,#0005);--writing:0 0 0 1px light-dark(#1a1a1259,#ffffff5c),0 4px 16px light-dark(#1a1a1217,#0006);--middle:0 0 0 1px var(--line2),0 12px 40px light-dark(#1a1a1217,#0008);
+--card:0 0 0 1px var(--line),0 1px 2px light-dark(#1a1a120a,#0004),0 6px 20px -6px light-dark(#1a1a1217,#0008);--card-hot:0 0 0 1px var(--line2),0 2px 4px light-dark(#1a1a120d,#0004),0 14px 32px -8px light-dark(#1a1a122e,#000b);--mark:0 0 0 1px var(--line2),0 4px 14px -4px light-dark(#1a1a1226,#000a);
+--lift:0 1px 2px light-dark(#1a1a120d,#0000004d);--float:0 0 0 1px var(--line),0 4px 8px light-dark(#1a1a120a,#0006),0 16px 40px light-dark(#1a1a1221,#0009);
+--quick:120ms;--open:200ms;--move:320ms;--ease:cubic-bezier(.2,.8,.2,1);--slide:260ms;--drawer:cubic-bezier(.32,.72,0,1);
+/* the controls: soft, told apart by their ground instead of a border */
+--h:34px;--b:light-dark(#ecece8,#2c2c29);--b-hot:light-dark(#e3e3de,#363633);--b-down:light-dark(#d9d9d3,#3f3f3b);--p-hot:light-dark(#33332e,#fff);
+--y:#cc4b00;--y-hot:#b94300;--y-ink:#fff;--d:light-dark(#fbe9e7,#3d1f1c);--d-hot:light-dark(#f7dad6,#4c2723);--d-ink:light-dark(#b3261e,#ff9a91);
+--f:light-dark(#f3f3f0,#242422);--seg-on:light-dark(#fff,#42423e);--off:light-dark(#d6d6d0,#454541);--on:light-dark(#2b2b27,#eeeeea);--on-k:light-dark(#fff,#1a1a17);--box:light-dark(#e3e3de,#383835);
+--tr:light-dark(#ecece8,#2a2a27);--tr-on:light-dark(#d3d3cc,#4b4b46);--dot:light-dark(#b4b4ad,#63635d);--dot-on:light-dark(#8d8d85,#8f8f87);--field:light-dark(#fff,#20201e);--focus:light-dark(#1a1a1766,#ffffff80);--tip:light-dark(#262622,#eeeeea);--shade:light-dark(#1a1a1240,#0009);
+/* each product's own colour: who it is, never how far it got */
+--p-claude:light-dark(#c2552b,#e8835c);--p-codex:light-dark(#158052,#3cc48a);--p-agy:light-dark(#1d63b8,#5ca4f5);--p-opencode:light-dark(#6d40c9,#a78bfa);--p-dsh:light-dark(#4348c6,#949bff);--p-workbuddy:light-dark(#ad2a72,#f27fb9);--p-acp:light-dark(#0369a1,#38bdf8);--p-cursor:light-dark(#2563eb,#60a5fa);--p-aider:light-dark(#4d7c0f,#a3d95d);--p-openhands:light-dark(#b45309,#f0b44c);--p-mock:light-dark(#4b5563,#94a3b8);--p-custom:light-dark(#525760,#9ba1ad);--p-place:light-dark(#45545f,#9fb2c0)}
+:root[data-theme=light]{color-scheme:light}:root[data-theme=dark]{color-scheme:dark}

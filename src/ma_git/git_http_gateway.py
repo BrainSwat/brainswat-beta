@@ -11,6 +11,8 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Callable, Iterable
 
+from ma_git.commit_text import AUTHOR
+
 
 class RefPolicyError(PermissionError):
     """Raised when a Worker attempts to push outside `refs/heads/agent/<project_id>/*`."""
@@ -25,6 +27,13 @@ def find_git_http_backend() -> Path:
         if candidate.is_file():
             return candidate
     raise FileNotFoundError(f"git-http-backend not found under {base}")
+
+
+def _add_git_libraries(env: dict[str, str], backend: Path) -> None:
+    """On Windows, let the program find its DLLs: the small Git the desktop app brings keeps them in <prefix>/bin,
+    not beside <prefix>/libexec/git-core."""
+    if os.name == "nt":
+        env["PATH"] = os.pathsep.join([str(backend.parents[2] / "bin"), env.get("PATH", "")])
 
 
 @lru_cache(maxsize=1)
@@ -83,7 +92,8 @@ def init_bare_repo(
     """Create a bare repo with integration as HEAD and optionally seed the demo branches."""
     bare_repos_dir.mkdir(parents=True, exist_ok=True)
     bare_path = (bare_repos_dir / f"{project_id}.git").resolve()
-    if not bare_path.exists():
+    # Not `bare_path.exists()`: Windows may leave part of a deleted repository behind, which `git init` completes.
+    if not (bare_path / "HEAD").exists():
         subprocess.run(
             ["git", "init", "--bare", str(bare_path)],
             check=True,
@@ -129,7 +139,7 @@ def init_bare_repo(
                         "-C",
                         str(tmp_work),
                         "-c",
-                        "user.name=MA Broker",
+                        f"user.name={AUTHOR}",
                         "-c",
                         "user.email=broker@multi-agent.local",
                         "commit",
@@ -380,6 +390,7 @@ class GitHttpGateway:
             env["HTTP_GIT_PROTOCOL"] = headers["git-protocol"]
         if is_receive_pack:
             env["GIT_HTTP_EXPORT_ALL"] = "1"
+        _add_git_libraries(env, self.backend_exe)
 
         proc = await asyncio.create_subprocess_exec(
             str(self.backend_exe),

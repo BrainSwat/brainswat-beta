@@ -208,6 +208,13 @@ function formatLocalDateTime(iso) {
   });
 }
 
+/** The balance of an account paid by use, in words; "" when none was read. The workbench shows more of it. */
+function balanceText(account) {
+  const signs = { CNY: "¥", USD: "$" };
+  const amounts = (account?.balance?.amounts || []).map((one) => `${signs[one.currency] || `${one.currency} `}${one.amount}`);
+  return account?.balance ? t("cards.balance", { amount: amounts.join(t("common.listSep")) || "0" }) : "";
+}
+
 /* B97: node hub quota pill. Claude's quota cannot be refreshed on demand, but the value read from the official
    output of the tasks it ran is real: show it like any other, with a note, and the note alone when there is none. */
 function renderExecutorQuotaPill(executor) {
@@ -215,6 +222,7 @@ function renderExecutorQuotaPill(executor) {
   const noRefresh = executor.quota_refresh_supported === false;
   const noRefreshText = esc(t("cards.quotaNoOnDemandRefresh"));
   const account = executor.account ? accountForExecutor(executor) : null;
+  if (account?.balance) return `<span class="pill pill-account-api" title="${esc(formatLocalDateTime(account.balance.read_at))}">${esc(balanceText(account))}</span>`;
   if (account?.auth_mode === "api") return `<span class="pill pill-account-api">API</span>`;
   const summary = account?.auth_mode === "subscription" ? computeAccountQuotaSummary(account) : null;
   if (noRefresh && summary?.minPercent == null) {
@@ -232,6 +240,7 @@ function renderExecutorQuotaPill(executor) {
  *  "" when the account reports no number (an API key, a CLI that does not say): no ring stands for "unknown". */
 function renderAgentQuotaRingHtml(agentId) {
   const account = appState.live.connected ? resolveAgentLiveAccount(agentId) : null;
+  if (account?.balance) return `<span class="pill pill-account-api" title="${esc(formatLocalDateTime(account.balance.read_at))}">${esc(balanceText(account))}</span>`;
   if (account?.auth_mode !== "subscription") return "";
   const { minPercent, colorClass, isStale } = computeAccountQuotaSummary(account);
   if (minPercent === null) return "";
@@ -535,6 +544,7 @@ const AGENT_PRODUCT_LABELS = {
   claude_code: "Claude Code",
   codex: "Codex",
   agy: "AGY",
+  dsh: "DeepSeek Harness",
   cursor: "Cursor",
   aider: "Aider",
   openhands: "OpenHands",

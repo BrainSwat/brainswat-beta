@@ -233,7 +233,20 @@ class UpstreamMixin:
             self._broadcast_events([event], project_id)
         return result
 
+    def last_upstream_push(self, project_id: str, branch: str) -> dict[str, Any] | None:
+        """When this branch of the upstream got a result last, and which commit."""
+        row = self.storage.query_one(
+            "SELECT occurred_at, json_extract(event_json, '$.payload.commit') AS commit_id FROM events"
+            " WHERE project_id = ? AND event_type = 'project.upstream_pushed'"
+            " AND json_extract(event_json, '$.payload.branch') = ? ORDER BY seq DESC LIMIT 1", (project_id, branch),
+        )
+        return {"at": row["occurred_at"], "branch": branch, "commit": row["commit_id"]} if row else None
+
     def record_upstream_push(self, project_id: str, pushed: dict[str, Any], actor_id: str = "operator") -> None:
+        """Also for a branch that had the commit already, unless that is what was recorded last."""
+        last = self.last_upstream_push(project_id, pushed["branch"])
+        if pushed["outcome"] == "up_to_date" and last and last["commit"] == pushed["commit"]:
+            return
         with self.storage.transaction() as conn:
             event = self._emit_event(
                 conn=conn, event_type="project.upstream_pushed", severity="INFO", project_id=project_id,

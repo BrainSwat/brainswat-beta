@@ -56,6 +56,12 @@ def branch_head(bare_repo: Path, branch: str) -> str | None:
     return result.stdout.decode("ascii").strip() if result.returncode == 0 else None
 
 
+def merge_base(bare_repo: Path, one: str, other: str) -> str | None:
+    """Where two commits this server resolved parted; None when they have nothing in common, or one is not here."""
+    result = subprocess.run([*_git(bare_repo), "merge-base", one, other], capture_output=True, check=False, timeout=30)
+    return result.stdout.decode("ascii").strip() or None if result.returncode == 0 else None
+
+
 def find_blob(bare_repo: Path, commit: str, path: str) -> Blob:
     """The file at ``path``. ``commit`` is a full commit ID this server resolved, never text from a request."""
     check_path(path)

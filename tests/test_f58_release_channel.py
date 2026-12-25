@@ -11,7 +11,7 @@ from zipfile import ZipFile
 import httpx
 import pytest
 
-from helpers import sample_project_cfg, sample_task
+from helpers import NO_GAPS, sample_project_cfg, sample_task
 from ma_broker.scheduler import ACTIONABLE_EVENT_TYPES
 from ma_broker.scheduling.nodes import UPGRADE_DEADLINE_SEC
 from ma_core import version
@@ -100,6 +100,7 @@ def register(sched, *, build="older", agent_id="local-mock-1", capabilities=SELF
         "schema_version": "1.0", "node_id": NODE, "host_os": "linux", "reported_at": utc_now_iso(),
         "worker_build": build, "worker_capabilities": list(capabilities), "executors": [{
             "agent_id": agent_id, "executor_type": "mock", "adapter_mode": "mock", "health": "READY",
+            "permission_gaps": NO_GAPS,
             "capabilities": [], "max_concurrency": 1, "current_load": 0,
         }],
     })

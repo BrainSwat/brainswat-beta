@@ -194,6 +194,9 @@ async def test_land_refuses_a_second_job_while_one_runs(project):
     assert second.status_code == 409
     assert first.json()["job_id"] in second.json()["detail"]
     assert (await wait_job(client))["result"]["outcome"] == "landed"
+    # The project keeps where its result went last, for whoever comes back later.
+    last = app.state.scheduler.last_delivery("shop")
+    assert (last["kind"], last["branch"]) == ("land", "main")
     assert_no_leftovers(source, app)
 
 
@@ -203,10 +206,10 @@ async def test_land_requires_verification_commands_and_operator(project):
     set_commands()
     refused = await client.post(LAND_URL)
     assert refused.status_code == 400
-    assert "no landing, default, or post-merge verification commands" in refused.json()["detail"]
+    assert "The project has no check command" in refused.json()["detail"]
     refused_zh = await client.post(LAND_URL, headers={"X-BSwat-Lang": "zh"})
     assert refused_zh.status_code == 400
-    assert "项目卡片顶部填写「合入前验收命令」或「默认验收命令」" in refused_zh.json()["detail"]
+    assert "先在项目的设置里填「验收命令」" in refused_zh.json()["detail"]
     assert (await client.get(LAND_URL)).json()["job"] is None
 
     token = app.state.scheduler.create_brain("shop-brain", "Shop Brain", ["shop"])

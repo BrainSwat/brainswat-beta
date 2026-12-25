@@ -9,16 +9,17 @@ import secrets
 import shlex
 import time
 import uuid
+from collections.abc import Callable
 from pathlib import PureWindowsPath
 from sqlite3 import Connection
 from typing import Any
 
 from ma_broker.scheduling.brain_stall import epoch_iso
-from ma_broker.scheduling.brain_turns import TURN_EXECUTORS
-from ma_broker.scheduling.common import StateConflictError
+from ma_broker.scheduling.brain_turns import OWN_FOLDER_CAPABILITY, TURN_EXECUTORS
+from ma_broker.scheduling.common import TOKEN_ENDED, StateConflictError
 from ma_broker.scheduling.lifecycle import OPEN_RUN_STATUSES
 from ma_core.config import utc_now_iso
-from ma_core.messages import stored
+from ma_core.messages import columns, msg, stored, tr
 
 
 IDENTIFIER_PATTERN = re.compile(r"[a-z0-9][a-z0-9_-]{1,31}")
@@ -62,15 +63,19 @@ class BrainsMixin:
         rows = self.storage.query_all(
             """
             SELECT brain_id, name, project_ids_json, allow_self_edit, allow_self_approve, allow_effort_choice,
-                   created_at, revoked_at, last_seen_at, managed, managed_workdir, driver_state,
+                   self_approve_after_review, created_at, revoked_at, last_seen_at, managed, managed_workdir,
+                   managed_node_id, driver_state,
                    driver_detail, driver_detail_i18n, session_id, short_id, driver_updated_at, turn_executor, turn_failures,
                    lease_holder, lease_expires_at, last_await_at, stalled_since, quota_resume_at,
-                   driver_diag_id IS NOT NULL AND driver_state != 'STOPPED' AS legacy_driver
+                   driver_diag_id IS NOT NULL AND driver_state != 'STOPPED' AS legacy_driver, token_hash
             FROM brains ORDER BY brain_id
             """
         )
         cutoff = time.time() - 600
+        turns, at_rest = self.running_turns(), self.turns_at_rest()
         for row in rows:
+            row["turn"] = turns.get(row["brain_id"])
+            row["rests_since"] = epoch_iso(at_rest.get(row["brain_id"]))
             # B65: set by the watchdog sweep (`brain_stall.py`); times as ISO like the rest of the Studio views.
             resume_at = row.pop("quota_resume_at")
             row["quota_resume_at"] = epoch_iso(resume_at) if row["turn_executor"] and row["driver_state"] == "FAILED" else None
@@ -79,7 +84,7 @@ class BrainsMixin:
             row["last_await_at"] = epoch_iso(row["last_await_at"])
             row["project_ids"] = self.storage.loads(row.pop("project_ids_json"))
             row["driver_detail"] = stored(row["driver_detail"], row.pop("driver_detail_i18n"))  # F39
-            for flag in ("allow_self_edit", "allow_self_approve", "allow_effort_choice"):
+            for flag in ("allow_self_edit", "allow_self_approve", "allow_effort_choice", "self_approve_after_review"):
                 row[flag] = bool(row[flag])
             row["managed"] = bool(row["managed"])
             # Background mode is kept visible until a legacy Claude process is stopped.
@@ -87,6 +92,8 @@ class BrainsMixin:
             row["attach_command"] = f"claude attach {row['short_id']}" if row["short_id"] else None
             seen = row["last_seen_at"]
             row["online"] = row["revoked_at"] is None and seen is not None and seen >= cutoff
+            row["stood_down"] = row.pop("token_hash").startswith(TOKEN_ENDED)  # until the operator makes it a planner anew
+            row["away"] = self.planner_away(row["brain_id"], cutoff + 600)
         return rows
 
     def session_terminal_target(
@@ -127,13 +134,15 @@ class BrainsMixin:
                     return {
                         "argv": executor_resume_argv(str(executor.get("executor_type") or ""), session_id),
                         "cwd": None,
+                        "attempt_no": report["attempt_no"],
                         "node_id": node["node_id"],
                     }
         raise StateConflictError(f"Agent '{agent_id}' is not registered on any node")
 
     def get_brain_config(self, brain_id: str) -> dict[str, bool]:
         row = self.storage.query_one(
-            "SELECT allow_self_edit, allow_self_approve, allow_effort_choice FROM brains WHERE brain_id = ?", (brain_id,),
+            "SELECT allow_self_edit, allow_self_approve, allow_effort_choice, self_approve_after_review"
+            " FROM brains WHERE brain_id = ?", (brain_id,),
         )
         if row is None:
             raise LookupError(f"Brain '{brain_id}' not found")
@@ -204,6 +213,8 @@ class BrainsMixin:
                 raise LookupError(f"Brain '{brain_id}' not found")
             if enabled and brain["revoked_at"]:
                 raise StateConflictError("Brain credentials are revoked")
+            if enabled and brain["token_hash"].startswith(TOKEN_ENDED):
+                raise StateConflictError(tr("brain.token_ended"))
             activation = self._brain_activation(brain_id) or {}
             settings = self.storage.loads(activation.get("payload_json"), {})
             agent_id = activation.get("agent_id") or brain_id
@@ -231,7 +242,7 @@ class BrainsMixin:
             ]
             eligible = claude_eligible or turn_eligible
             if not eligible:
-                raise StateConflictError(f"Agent '{agent_id}' must be a Claude Code, Codex or AGY executor")
+                raise StateConflictError(f"Agent '{agent_id}' must be a Claude Code, Codex, AGY or DeepSeek Harness executor")
             node_id, executor_type = next((item for item in eligible if item[0] == activation.get("node_id")), eligible[0])
             if len({node for node, _ in eligible}) > 1 and node_id != activation.get("node_id"):
                 raise StateConflictError(f"Agent '{agent_id}' is registered on multiple online Worker nodes")
@@ -304,22 +315,24 @@ class BrainsMixin:
 
     def update_brain_config(
         self, brain_id: str, *, allow_self_edit: bool | None = None, allow_self_approve: bool | None = None,
-        allow_effort_choice: bool | None = None,
+        allow_effort_choice: bool | None = None, self_approve_after_review: bool | None = None,
     ) -> dict[str, Any]:
         with self.storage.transaction() as conn:
             conn.execute("BEGIN IMMEDIATE")
             current = self.get_brain_config(brain_id)
             changes = {
                 "allow_self_edit": allow_self_edit, "allow_self_approve": allow_self_approve,
-                "allow_effort_choice": allow_effort_choice,
+                "allow_effort_choice": allow_effort_choice, "self_approve_after_review": self_approve_after_review,
             }
             updated = {**current, **{key: value for key, value in changes.items() if value is not None}}
             result = {"brain_id": brain_id, **updated}
             if updated == current:
                 return result
             conn.execute(
-                "UPDATE brains SET allow_self_edit = ?, allow_self_approve = ?, allow_effort_choice = ? WHERE brain_id = ?",
-                (updated["allow_self_edit"], updated["allow_self_approve"], updated["allow_effort_choice"], brain_id),
+                "UPDATE brains SET allow_self_edit = ?, allow_self_approve = ?, allow_effort_choice = ?,"
+                " self_approve_after_review = ? WHERE brain_id = ?",
+                (updated["allow_self_edit"], updated["allow_self_approve"], updated["allow_effort_choice"],
+                 updated["self_approve_after_review"], brain_id),
             )
             event = self._emit_event(
                 conn=conn, event_type="brain.config_updated", severity="INFO", project_id="_global",
@@ -349,11 +362,78 @@ class BrainsMixin:
                 payload={"brain_id": brain_id},
             )
         self._broadcast_events([event])
-        for diag in cleanups:
+        self._signal_diagnostics(cleanups)
+        return cleanups
+
+    def stand_down_brain(self, brain_id: str) -> None:
+        """A planner on a computer that joined this one stops: no turn of it starts any more, its token is worthless at
+        once, and that computer removes it. The Brain keeps its name and its conversations; activating it again gives it
+        a new token."""
+        self._stand_down(lambda conn: [brain_id])
+
+    def stand_down_brains_of_node(self, node_id: str) -> None:
+        """The same for every planner of a computer that joined this one and is removed now."""
+        self._stand_down(lambda conn: [
+            brain_id for brain_id, on_node in self._joined_brains_in_tx(conn).items() if on_node == node_id
+        ])
+
+    def joined_brains(self) -> list[str]:
+        """The Brains with managed turns on a computer that joined this one."""
+        with self.storage.transaction() as conn:
+            return sorted(self._joined_brains_in_tx(conn, managed_only=True))
+
+    def _joined_brains_in_tx(self, conn: Connection, *, managed_only: bool = False) -> dict[str, str]:
+        return {
+            row["brain_id"]: row["managed_node_id"] for row in conn.execute(
+                "SELECT b.brain_id, b.managed_node_id, b.managed, w.registration_json FROM brains b"
+                " JOIN worker_nodes w ON w.node_id = b.managed_node_id WHERE b.revoked_at IS NULL",
+            )
+            if (row["managed"] or not managed_only)
+            and OWN_FOLDER_CAPABILITY in (self.storage.loads(row["registration_json"], {}).get("worker_capabilities") or [])
+        }
+
+    def _stand_down(self, which: Callable[[Connection], list[str]]) -> None:
+        events: list[dict[str, Any]] = []
+        cleanups: list[dict[str, Any]] = []
+        with self.storage.transaction() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            for brain_id in which(conn):
+                self._stand_down_in_tx(conn, brain_id, events, cleanups)
+        self._broadcast_events(events)
+        self._signal_diagnostics(cleanups)
+
+    def _stand_down_in_tx(
+        self, conn: Connection, brain_id: str, events: list[dict[str, Any]], cleanups: list[dict[str, Any]],
+    ) -> None:
+        query = "SELECT * FROM brains WHERE brain_id = ? AND revoked_at IS NULL"
+        brain = conn.execute(query, (brain_id,)).fetchone()
+        if brain is None:
+            return
+        if not brain["token_hash"].startswith(TOKEN_ENDED):
+            conn.execute("UPDATE brains SET token_hash = ? WHERE brain_id = ?", (TOKEN_ENDED + brain["token_hash"], brain_id))
+        if brain["managed"]:
+            detail = msg("brain.stood_down")
+            self._enable_turn_brain(
+                conn, dict(brain), enabled=False, node_id=brain["managed_node_id"], agent_id=brain_id,
+                executor_type=brain["turn_executor"], workdir=brain["managed_workdir"], same_location=True,
+            )
+            conn.execute("UPDATE brains SET driver_detail = ?, driver_detail_i18n = ? WHERE brain_id = ?",
+                         (*columns(detail), brain_id))
+            # Its turn can do nothing any more without the token, and its CLI is stopped there.
+            if brain["lease_holder"]:
+                events += self._drop_turn_in_tx(conn, dict(conn.execute(query, (brain_id,)).fetchone()), detail, time.time())
+        cleanups += self._queue_brain_cleanup_in_tx(conn, brain_id)
+        events.append(self._emit_event(
+            conn=conn, event_type="brain.config_updated", severity="INFO", project_id="_global",
+            actor_kind="human", actor_id="operator", summary=f"Brain '{brain_id}' stood down: its token no longer works",
+            payload={"brain_id": brain_id, "reason": "stood_down"},
+        ))
+
+    def _signal_diagnostics(self, diagnostics: list[dict[str, Any]]) -> None:
+        for diag in diagnostics:
             self._push_worker_signal(
                 diag["node_id"], {"type": "diagnostic.run", "diag_id": diag["diag_id"], "kind": diag["kind"]},
             )
-        return cleanups
 
     def _queue_brain_cleanup_in_tx(self, conn: Connection, brain_id: str) -> list[dict[str, Any]]:
         agent_id = self._brain_agent_id(brain_id)
@@ -385,11 +465,11 @@ class BrainsMixin:
 
     def _find_brain_token(self, token: str, *, revoked: bool | None) -> dict[str, Any] | None:
         digest = hashlib.sha256(token.encode()).hexdigest()
-        sql = "SELECT * FROM brains"
-        if revoked is not None:
-            sql += " WHERE revoked_at IS NOT NULL" if revoked else " WHERE revoked_at IS NULL"
-        for row in self.storage.query_all(sql):
-            if hmac.compare_digest(digest, row["token_hash"]):
+        for row in self.storage.query_all("SELECT * FROM brains"):
+            ended = row["token_hash"].startswith(TOKEN_ENDED)
+            if hmac.compare_digest(digest, row["token_hash"].removeprefix(TOKEN_ENDED)) and (
+                revoked is None or revoked == (ended or row["revoked_at"] is not None)
+            ):
                 return row
         return None
 
@@ -412,22 +492,25 @@ class BrainsMixin:
 
     def _require_active_brain_for_project(self, conn: Connection, brain_id: str, project_id: str) -> None:
         brain = conn.execute(
-            "SELECT project_ids_json, revoked_at FROM brains WHERE brain_id = ?",
+            "SELECT project_ids_json, revoked_at, token_hash FROM brains WHERE brain_id = ?",
             (brain_id,),
         ).fetchone()
         if not brain:
             raise ValueError(f"Brain '{brain_id}' is not active. Activate it on the Brain card first.")
         if brain["revoked_at"] is not None:
             raise ValueError(f"Brain '{brain_id}' was revoked. Activate a Brain with a new ID.")
+        if brain["token_hash"].startswith(TOKEN_ENDED):
+            raise ValueError(tr("brain.token_ended"))
         if project_id not in self.storage.loads(brain["project_ids_json"]):
             raise ValueError(f"Brain '{brain_id}' token does not allow access to project '{project_id}'")
 
     def post_operator_message(
         self, brain_id: str, project_id: str, text: str, run_id: str | None = None,
-        conversation_id: str | None = None,
+        conversation_id: str | None = None, change_planner: bool = False,
     ) -> dict[str, Any]:
         return self._write_brain_message(
             brain_id, project_id, text, run_id=run_id, from_brain=False, conversation_id=conversation_id,
+            change_planner=change_planner,
         )
 
     def reply_from_brain(
@@ -437,10 +520,10 @@ class BrainsMixin:
     ) -> dict[str, Any]:
         """Store a Brain message. A `notify_only` one is shown in the chat but never asks the operator for an answer.
 
-        F54: `propose_run` (goal, optional title) proposes a run in the reply's conversation; the operator starts it
-        from the card. In a full-auto conversation the run starts at once when the reply answers an operator message
-        in the conversation's managed turn (`_check_start_from_message_in_tx`). The reply is stored either way; the
-        result's `proposal` says whether a run started and why not.
+        F54: `propose_run` (goal, optional title) proposes a run in the reply's conversation. It starts at once when
+        the reply answers an operator message in the conversation's managed turn (`_check_start_from_message_in_tx`);
+        otherwise the operator starts it from the card. The reply is stored either way; the result's `proposal` says
+        whether a run started and why not.
         """
         proposal = self._clean_proposal(propose_run) if propose_run is not None else None
         message = self._write_brain_message(
@@ -452,13 +535,14 @@ class BrainsMixin:
         try:
             run = self.create_or_update_run(
                 project_id=project_id, title=proposal["title"], goal=proposal["goal"], brain_id=brain_id,
-                autonomy="full", conversation_id=message["conversation_id"], from_message_id=message["message_id"],
-                self_start=True,
+                conversation_id=message["conversation_id"], from_message_id=message["message_id"], self_start=True,
             )
         except (PermissionError, ValueError) as exc:  # the reply is stored: never fail it over the start
             outcome = {"run_id": None, "note": f"Proposed only; the operator starts it from the card. {exc}"}
         else:
-            outcome = {"run_id": run["run_id"], "note": "Run started in this full-auto conversation: submit its tasks now"}
+            message["notify_only"] = 1
+            outcome = {"run_id": run["run_id"], "note": "Run started: submit its tasks now. The operator sees them in the "
+                       "conversation, so do not write again to say that you did"}
         return {**message, "proposal": {**proposal, **outcome}}
 
     def mark_brain_messages_read(self, message_id: str) -> dict[str, Any]:
@@ -491,15 +575,15 @@ class BrainsMixin:
         """
         sql = (
             "UPDATE brain_messages SET read_at = ? WHERE direction = 'from_brain' AND read_at IS NULL "
-            "AND brain_id = ? AND project_id = ? "
+            "AND project_id = ? "
         )
-        params: list[Any] = [utc_now_iso(), brain_id, project_id]
-        if conversation_id is not None:
+        params: list[Any] = [utc_now_iso(), project_id]
+        if conversation_id is not None:  # whoever its planner was then
             sql += "AND conversation_id = ?"
             params.append(conversation_id)
         else:
-            sql += "AND conversation_id IS NULL AND run_id IS ?"
-            params.append(run_id)
+            sql += "AND brain_id = ? AND conversation_id IS NULL AND run_id IS ?"
+            params.extend((brain_id, run_id))
         if upto is not None:
             sql += " AND (created_at, rowid) <= (?, ?)"
             params.extend(upto)
@@ -508,12 +592,14 @@ class BrainsMixin:
     def _write_brain_message(
         self, brain_id: str, project_id: str, text: str, *,
         run_id: str | None, from_brain: bool, in_reply_to: str | None = None, notify_only: bool = False,
-        conversation_id: str | None = None, proposal: dict[str, str] | None = None,
+        conversation_id: str | None = None, proposal: dict[str, str] | None = None, change_planner: bool = False,
     ) -> dict[str, Any]:
+        """`change_planner`: the conversation goes to `brain_id` first, in the same transaction."""
         if not text.strip():
             raise ValueError("Message text must not be empty")
         if len(text) > 4000:
             raise ValueError("Message text must be at most 4000 characters")
+        events: list[dict[str, Any]] = []
         with self.storage.transaction() as conn:
             conn.execute("BEGIN IMMEDIATE")
             try:
@@ -528,7 +614,9 @@ class BrainsMixin:
                 raise ValueError("propose_run needs a conversation: reply to an operator message of one (in_reply_to)")
             if conversation_id is not None:
                 conversation = self._require_conversation_in_tx(conn, conversation_id, open_only=not from_brain)
-                if (conversation["brain_id"], conversation["project_id"]) != (brain_id, project_id):
+                if change_planner and conversation["brain_id"] != brain_id:
+                    events += self._change_planner_in_tx(conn, conversation, brain_id)
+                elif (conversation["brain_id"], conversation["project_id"]) != (brain_id, project_id):
                     raise StateConflictError(
                         f"Conversation '{conversation_id}' is with Brain '{conversation['brain_id']}' about project "
                         f"'{conversation['project_id']}'"
@@ -556,8 +644,8 @@ class BrainsMixin:
                 self._mark_brain_messages_read(
                     conn, brain_id, project_id, run_id, None, conversation_id=conversation_id,
                 )
-            event = self._insert_brain_message_in_tx(conn, message)
-        self._broadcast_events([event])
+            events.append(self._insert_brain_message_in_tx(conn, message))
+        self._broadcast_events(events)
         return message
 
     def _insert_brain_message_in_tx(self, conn: Connection, message: dict[str, Any]) -> dict[str, Any]:
@@ -575,6 +663,13 @@ class BrainsMixin:
             """,
             message,
         )
+        return self._brain_message_event_in_tx(conn, message)
+
+    def _brain_message_event_in_tx(
+        self, conn: Connection, message: dict[str, Any], *, handed_over: bool = False,
+    ) -> dict[str, Any]:
+        """`handed_over`: a stored operator message given to the conversation's new planner; it was shown already."""
+        from_brain = message["direction"] == "from_brain"
         brain_id, conversation_id = message["brain_id"], message["conversation_id"]
         return self._emit_event(
             conn=conn, event_type="brain.reply" if from_brain else "brain.message", severity="INFO",
@@ -588,6 +683,7 @@ class BrainsMixin:
             } if from_brain else {
                 "message_id": message["message_id"], "target_brain_id": brain_id, "run_id": message["run_id"],
                 "text": message["text"], **({"conversation_id": conversation_id} if conversation_id else {}),
+                **({"handed_over": True} if handed_over else {}),
             },
         )
 
@@ -655,20 +751,39 @@ class BrainsMixin:
                     " the operator may take it over or hand it back to that Brain, but not to another Brain (stop the"
                     " run and continue in a new conversation)"
                 )
-            conn.execute("UPDATE runs SET owner_brain_id = ? WHERE run_id = ?", (brain_id, run_id))
-            events = [self._emit_event(
-                conn=conn, event_type="run.owner_changed", severity="INFO", project_id=project_id,
-                run_id=run_id, actor_kind="human", actor_id="operator",
-                summary=f"Run '{run_id}' assigned to '{brain_id or 'operator'}'",
-                payload={"previous_owner_brain_id": previous_owner, "owner_brain_id": brain_id},
-            )]
-            if brain_id is not None:
-                events.append(self._emit_run_planning_requested(
-                    conn, project_id=project_id, run_id=run_id, title=run["title"], goal=run["goal"], brain_id=brain_id,
-                    conversation_id=conversation_id,
-                ))
+            events = self._give_run_in_tx(
+                conn, project_id=project_id, run_id=run_id, title=run["title"], goal=run["goal"], before=previous_owner,
+                brain_id=brain_id, conversation_id=conversation_id,
+            )
         self._broadcast_events(events, project_id)
         return {**run, "owner_brain_id": brain_id}
+
+    def _give_run_in_tx(
+        self, conn: Connection, *, project_id: str, run_id: str, title: str, goal: str, before: str | None,
+        brain_id: str | None, conversation_id: str | None,
+    ) -> list[dict[str, Any]]:
+        """The run goes to another planner, which is asked to carry it on, or to the operator (None)."""
+        conn.execute("UPDATE runs SET owner_brain_id = ? WHERE run_id = ?", (brain_id, run_id))
+        events = [self._emit_event(
+            conn=conn, event_type="run.owner_changed", severity="INFO", project_id=project_id,
+            run_id=run_id, actor_kind="human", actor_id="operator",
+            summary=f"Run '{run_id}' assigned to '{brain_id or 'operator'}'",
+            payload={"previous_owner_brain_id": before, "owner_brain_id": brain_id},
+        )]
+        if brain_id is not None:
+            events.append(self._emit_run_planning_requested(
+                conn, project_id=project_id, run_id=run_id, title=title, goal=goal, brain_id=brain_id,
+                conversation_id=conversation_id,
+            ))
+        return events
+
+    def open_runs_of_brain(self, brain_id: str) -> list[str]:
+        """The unfinished runs that belong to this Brain, in every project."""
+        placeholders = ",".join("?" * len(OPEN_RUN_STATUSES))
+        return [row["run_id"] for row in self.storage.query_all(
+            f"SELECT run_id FROM runs WHERE owner_brain_id = ? AND status IN ({placeholders})",
+            (brain_id, *OPEN_RUN_STATUSES),
+        )]
 
     def _require_brain_run_owner(
         self, conn: Connection, project_id: str, brain_id: str | None, *,
@@ -700,15 +815,18 @@ class BrainsMixin:
 
         A project the Brain loses while it still owns unfinished runs there is kept until they finish, so a run is
         never cut off from its Brain. Revoked or unknown Brains and unregistered projects are ignored. No token
-        changes. Returns the Brains whose projects changed, with their new list.
+        changes, except that a planner on a computer that joined this one stands down when nothing is left. Returns the
+        Brains whose projects changed, with their new list.
         """
         if not desired:
             return {}
         registered = {row["project_id"] for row in self.storage.query_all("SELECT project_id FROM projects")}
         placeholders = ", ".join("?" for _ in OPEN_RUN_STATUSES)
         changed: dict[str, list[str]] = {}
-        events = []
+        events: list[dict[str, Any]] = []
+        cleanups: list[dict[str, Any]] = []
         with self.storage.transaction() as conn:
+            joined = self._joined_brains_in_tx(conn, managed_only=True)
             for brain_id, project_ids in sorted(desired.items()):
                 row = conn.execute(
                     "SELECT project_ids_json FROM brains WHERE brain_id = ? AND revoked_at IS NULL", (brain_id,),
@@ -723,6 +841,8 @@ class BrainsMixin:
                     )
                 }
                 wanted = sorted((set(project_ids) & registered) | (busy & set(current)))
+                if not wanted and brain_id in joined:
+                    self._stand_down_in_tx(conn, brain_id, events, cleanups)
                 if wanted == sorted(current):
                     continue
                 conn.execute("UPDATE brains SET project_ids_json = ? WHERE brain_id = ?", (self.storage.dumps(wanted), brain_id))
@@ -738,6 +858,7 @@ class BrainsMixin:
                 changed[brain_id] = wanted
         if events:
             self._broadcast_events(events)
+        self._signal_diagnostics(cleanups)
         return changed
 
     def issue_brain_token(self, brain_id: str, name: str, project_ids: list[str]) -> tuple[str, bool]:
@@ -760,6 +881,12 @@ class BrainsMixin:
             conn.execute(
                 "UPDATE brains SET token_hash = ?, name = ?, project_ids_json = ? WHERE brain_id = ? AND revoked_at IS NULL",
                 (hashlib.sha256(token.encode()).hexdigest(), name, self.storage.dumps(project_ids), brain_id),
+            )
+            # Left from standing down: handed out again after this activation, it would remove the new token.
+            conn.execute(
+                "UPDATE node_diagnostics SET status = 'FAILED', finished_at = ? WHERE kind = 'unprovision_brain'"
+                " AND status IN ('PENDING', 'RUNNING') AND json_extract(payload_json, '$.brain_id') = ?",
+                (utc_now_iso(), brain_id),
             )
             event = self._emit_event(
                 conn=conn, event_type="brain.token_rotated", severity="INFO", project_id="_global",

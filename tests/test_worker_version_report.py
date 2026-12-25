@@ -15,6 +15,7 @@ from unittest.mock import Mock
 import httpx
 import pytest
 
+from helpers import NO_GAPS
 from ma_broker.scheduler import BrokerScheduler
 from ma_broker.storage import BrokerStorage
 from ma_core import version as version_mod
@@ -43,6 +44,7 @@ def base_registration(node_id: str = "node-a", **fields) -> dict:
             "capabilities": [],
             "max_concurrency": 1,
             "current_load": 0,
+            "permission_gaps": NO_GAPS,
         }],
         **fields,
     }

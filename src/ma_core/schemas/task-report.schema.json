@@ -52,6 +52,16 @@
       "maxLength": 32,
       "description": "可选：本次尝试使用的执行器推理强度，供 Studio 显示。"
     },
+    "needs_permission": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["level", "reason"],
+      "description": "可选：执行者停下来要更高的权限档时填写，状态为 BLOCKED_NEEDS_DECISION。只在认领应答带 permission 时发送。",
+      "properties": {
+        "level": { "type": "string", "enum": ["edit", "edit_net", "full"] },
+        "reason": { "type": "string", "maxLength": 300 }
+      }
+    },
     "status": {
       "type": "string",
       "enum": [

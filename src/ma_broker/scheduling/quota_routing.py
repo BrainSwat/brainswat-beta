@@ -39,7 +39,7 @@ from typing import Any
 
 from ma_core.config import utc_now_iso
 
-from ma_broker.scheduling.common import PolicyViolationError
+from ma_broker.scheduling.common import PolicyViolationError, StateConflictError
 from ma_broker.scheduling.dispatch import (
     _WORKER_STALE_AFTER_SEC,
     _node_allows_executor,
@@ -175,7 +175,7 @@ class QuotaRoutingMixin:
                     continue
                 moved = conn.execute(
                     """
-                    UPDATE tasks SET target_agent = ?, spec_json = ?, updated_at = ?
+                    UPDATE tasks SET target_agent = ?, spec_json = ?, updated_at = ?, permission_granted = NULL
                     WHERE task_id = ? AND status = 'QUEUED' AND current_lease_id IS NULL
                       AND target_agent = ? AND attempt_no = ?
                     """,
@@ -195,6 +195,110 @@ class QuotaRoutingMixin:
         if moved_ids:
             self._notify_workers_of_queued(moved_ids)
         return results
+
+    def move_quota_waits(self, *, now_ts: float | None = None) -> list[dict[str, Any]]:
+        """`quota_policy: "move"`: the operator's standing answer to "its agent is out of quota".
+
+        Unlike `route_quota_stuck_tasks` it also moves a task that already ran, to any kind of agent the project's
+        topology and the run allow: what the click on "give it to ..." does. The new agent starts from the last
+        pushed commit, without the first one's session. A task never returns to an agent it was moved away from.
+        """
+        current = now_ts if now_ts is not None else time.time()
+        chosen: list[tuple[dict[str, Any], str, str]] = []
+        with self.storage.transaction() as conn:
+            rows = conn.execute(
+                """
+                SELECT t.*, r.owner_brain_id FROM tasks t
+                JOIN runs r ON r.run_id = t.run_id
+                JOIN projects p ON p.project_id = t.project_id
+                WHERE t.status = 'QUEUED' AND t.current_lease_id IS NULL AND t.dag_approval_required = 0
+                  AND r.status = 'ACTIVE' AND p.circuit_state = 'CLOSED' AND p.archived_at IS NULL
+                  AND json_extract(p.config_json, '$.quota_policy') = 'move'
+                ORDER BY t.priority DESC, t.created_at ASC, t.rowid ASC
+                """
+            ).fetchall()
+            if not rows:
+                return []
+            reasons = self._task_waiting_reasons_in_tx(conn, rows, current)
+            executors = self._online_executors_in_tx(conn, current)
+            taken: set[str] = set()
+            for row in rows:
+                waiting = reasons.get(row["task_id"]) or {}
+                reset_ts = _utc_timestamp(waiting.get("resets_at")) if waiting.get("reason") == "quota" else None
+                # An empty account has no reset, so there is no short wait to sit out.
+                if waiting.get("reason") != "balance" and (
+                    reset_ts is None or reset_ts - current < QUOTA_REROUTE_MIN_WAIT_SEC
+                ):
+                    continue
+                target = self._quota_takeover_in_tx(conn, row, executors, taken, current)
+                if target is not None:
+                    taken.add(target)
+                    chosen.append((dict(row), target, waiting.get("resets_at")))
+        results = []
+        for row, target, resets_at in chosen:
+            try:
+                self.retry_failed_task(
+                    project_id=row["project_id"], task_id=row["task_id"], next_target_agent=target, actor_id="quota-policy",
+                )
+            except (PolicyViolationError, StateConflictError, ValueError):
+                continue  # it changed meanwhile, or the run does not allow this agent
+            with self.storage.transaction() as conn:
+                event = self._emit_event(
+                    conn=conn,
+                    event_type="task.quota_rerouted", severity="INFO", project_id=row["project_id"], run_id=row["run_id"],
+                    task_id=row["task_id"], attempt_no=int(row["attempt_no"]), actor_kind="broker", actor_id="broker",
+                    summary=f"Task '{row['task_id']}' waited for the "
+                    + (f"quota of '{row['target_agent']}' until {resets_at}" if resets_at else f"account of '{row['target_agent']}' to be topped up")
+                    + f": given to '{target}', as the project's quota policy says",
+                    payload={"reason": "quota" if resets_at else "balance", "agent_id": row["target_agent"], "from_agent": row["target_agent"],
+                             "target_agent": target, "resets_at": resets_at},
+                )
+            self._broadcast_events([event], row["project_id"])
+            self._notify_workers_of_queued([row["task_id"]])
+            results.append({"task_id": row["task_id"], "from": row["target_agent"], "to": target})
+        return results
+
+    def _quota_takeover_in_tx(
+        self, conn: Connection, row: Row, executors: dict[str, list[tuple[str, dict[str, Any]]]], taken: set[str],
+        now_ts: float,
+    ) -> str | None:
+        """An agent that can start this task now; the one with the most known quota first."""
+        left_already = {row["target_agent"]} | {
+            (self.storage.loads(event["event_json"], {}).get("payload") or {}).get("from_agent")
+            for event in conn.execute(
+                "SELECT event_json FROM events WHERE task_id = ? AND event_type = 'task.quota_rerouted'", (row["task_id"],),
+            )
+        }
+        policy = self._policy_in_tx(conn, row["project_id"])
+        access = policy.get("agent_access") or {}
+        spec = self.storage.loads(row["spec_json"])
+        home = executors.get(row["target_agent"]) or []
+        ranked: list[tuple[float, str]] = []
+        for agent_id, profiles in sorted(executors.items()):
+            if agent_id in left_already or agent_id in taken or not _covers_grants(
+                access.get(agent_id) or {}, access.get(row["target_agent"]) or {},
+            ):
+                continue
+            known = []
+            for _, executor in profiles:
+                windows = (executor.get("account") or {}).get("windows") or []
+                left = remaining_quota_percent(windows)
+                same_kind = [other for _, other in home if other.get("executor_type") == executor.get("executor_type")]
+                if (left is not None and left < QUOTA_REROUTE_MIN_REMAINING_PERCENT) \
+                        or executor.get("executor_type") == "mock" \
+                        or not all(_different_account(executor, other) for other in same_kind):
+                    break
+                known.append(-1.0 if left is None else left)
+            else:
+                moved = {**spec, "target_agent": agent_id}
+                try:
+                    self._check_topology_access(row["project_id"], moved, policy, brain_id=row["owner_brain_id"])
+                except (PolicyViolationError, ValueError):
+                    continue
+                probe = {"task_id": row["task_id"], "status": "QUEUED", "not_before": None, "target_agent": agent_id}
+                if self._task_waiting_reasons_in_tx(conn, [probe], now_ts).get(row["task_id"]) is None:
+                    ranked.append((min(known), agent_id))
+        return max(ranked, key=lambda item: item[0])[1] if ranked else None
 
     def release_quota_waits(self, *, now_ts: float | None = None) -> list[str]:
         """B181: end the quota waits that a newer reading shows to be over. Returns the released task IDs."""

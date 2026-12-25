@@ -28,11 +28,15 @@ from ma_worker.dir_import import (
     ImportRefused,
     check_import_path,
     export_to_node_directory,
+    key_file,
+    key_files_in,
     load_import_settings,
     preview_import,
     push_import,
+    snapshot_directory,
     snapshot_repo,
     sync_from_node_directory,
+    too_wide,
 )
 
 
@@ -85,6 +89,45 @@ def test_the_import_path_check_resolves_first_and_keeps_to_the_allowed_roots(pat
             assert "import.json" in refused.value.reason  # says where to allow it
     else:
         assert check_import_path(raw, roots, worker_root, pathmod=pathmod, realpath=realpath) == expected
+
+
+@pytest.mark.parametrize(("pathmod", "path", "wide"), [
+    (posixpath, "/home/me", True), (posixpath, "/home/me/", True), (posixpath, "/home", True), (posixpath, "/", True),
+    (posixpath, "/home/me/code/..", True), (posixpath, "/home/me/link", True),  # a link back to the home folder
+    (posixpath, "/home/me/code", False), (posixpath, "/home/" + "melanie", False), (posixpath, "/srv/shop", False),
+    (posixpath, "/mnt/c", True), (posixpath, "/mnt/c/Users/me", True), (posixpath, "/mnt/c/Users/me/shop", False),
+    (posixpath, "/mnt/data", False),
+    (ntpath, "C:\\Users\\ME", True), (ntpath, "c:/users", True), (ntpath, "C:\\", True), (ntpath, "D:\\", True),
+    (ntpath, "D:\\shop", False), (ntpath, "C:\\Users\\me\\shop", False),
+])
+def test_a_home_folder_or_a_whole_drive_is_never_one_project(pathmod, path, wide):
+    def realpath(some: str) -> str:
+        normal = pathmod.normpath(some)
+        return "/home/me" if normal == "/home/me/link" else normal
+
+    home = "/home/me" if pathmod is posixpath else "C:\\Users\\me"
+    assert too_wide(path, pathmod=pathmod, realpath=realpath, home=home) is wide
+
+
+def test_a_node_refuses_its_home_folder_as_a_project(node, monkeypatch):
+    home, worker = node
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("USERPROFILE", str(home))
+    with pytest.raises(ImportRefused) as refused:
+        preview_import(str(home), worker)
+    assert refused.value.code == "too_wide"
+
+
+@pytest.mark.parametrize(("rel", "key"), [
+    (".ssh/config", ".ssh/"), ("backup/.AWS/credentials", "backup/.AWS/"), (".gnupg/a/b", ".gnupg/"), (".ssh", ".ssh"),
+    (".claude/.credentials.json", ".claude/.credentials.json"), (".claude/projects/x/y.jsonl", ".claude/projects/"),
+    (".codex/auth.json", ".codex/auth.json"), ("certs/Server.PEM", "certs/Server.PEM"), ("deploy/id_ed25519", "deploy/id_ed25519"),
+    # a project's own: settings and commands of its agents, a public key, code whose name only begins like a key
+    (".claude/settings.json", None), (".claude/commands/test.md", None), (".codex/config.toml", None),
+    ("id_rsa.pub", None), ("id_mapping.py", None), ("docs/pem.md", None), ("src/projects/a.py", None),
+])
+def test_key_files_are_known_by_name(rel, key):
+    assert key_file(rel) == key
 
 
 def test_import_settings_default_to_the_home_directory_and_reject_a_broken_file(tmp_path):
@@ -159,6 +202,47 @@ def test_links_that_lead_out_of_the_directory_are_left_out(node, tmp_path):
     assert (preview["outside_link_count"], preview["outside_links"]) == (1, ["certs"])
     files = _git("--git-dir", str(snapshot_repo(worker, str(app))), "ls-tree", "-r", "--name-only", preview["commit"])
     assert files.splitlines() == ["entry.py", "main.py"]
+
+
+def test_key_files_stay_out_of_a_plain_directory_and_are_never_written_over(node, tmp_path):
+    home, worker = node
+    app = home / "app"
+    for name in ("main.py", ".ssh/id_rsa", ".claude/settings.json", ".claude/.credentials.json", "certs/server.pem"):
+        (app / name).parent.mkdir(parents=True, exist_ok=True)
+        (app / name).write_text(f"{name}\n", encoding="utf-8")
+    (app / ".gitignore").write_text("!*.pem\n", encoding="utf-8")  # stronger than any list outside the folder
+    left_out = [".claude/.credentials.json", ".ssh/", "certs/server.pem"]
+    assert key_files_in(str(app)) == left_out
+    preview = preview_import(str(app), worker)
+    assert (preview["key_files"], preview["key_file_count"], preview["file_count"]) == (left_out, 3, 3)
+    repo = snapshot_repo(worker, str(app))
+    held = _git("--git-dir", str(repo), "ls-tree", "-r", "--name-only", preview["commit"]).split()
+    assert held == [".claude/settings.json", ".gitignore", "main.py"]
+
+    # A later snapshot reads the folder the same way, so the keys do not look like deleted or new files.
+    settings = load_import_settings(worker)
+    again = snapshot_directory(str(app), settings, worker, inside_repo=None, parent=preview["commit"])
+    assert again["changed"] is False and again["key_file_count"] == 3
+    # A project from before they were left out has them, and keeps them.
+    _git("--git-dir", str(repo), "--work-tree", str(app), "add", "-f", "--all", ".", cwd=app)
+    old = _git("-c", "user.name=t", "-c", "user.email=t@example.com", "--git-dir", str(repo), "commit-tree",
+               _git("--git-dir", str(repo), "write-tree").strip(), "-m", "Import of app\n\nBrainSwat-Folder: skip-dependencies").strip()
+    assert snapshot_directory(str(app), settings, worker, inside_repo=None, parent=old)["changed"] is False
+
+    # The project makes a file of that name itself: the user's own is not written over.
+    broker = tmp_path / "broker.git"
+    _git("init", "-q", "--bare", str(broker))
+    _git("--git-dir", str(repo), "push", "-q", str(broker), f"{preview['commit']}:refs/heads/agent/integration")
+
+    def add_key(work: Path) -> None:
+        (work / "certs").mkdir()
+        (work / "certs" / "server.pem").write_text("made by an agent\n", encoding="utf-8")
+
+    keyed = _integration_commit(broker, tmp_path, "keyed", add_key)
+    with pytest.raises(ImportRefused) as refused:
+        _take_back(app, worker, broker, keyed, preview["commit"], is_git=False)
+    assert (refused.value.code, refused.value.as_dict()["blocked"]) == ("in_the_way", ["certs/server.pem"])
+    assert (app / "certs" / "server.pem").read_text(encoding="utf-8") == "certs/server.pem\n"
 
 
 def test_a_directory_over_the_limits_is_refused_before_anything_is_built(node):

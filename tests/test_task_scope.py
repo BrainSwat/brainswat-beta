@@ -19,6 +19,7 @@ from ma_broker.storage import BrokerStorage
 from ma_core.config import BrokerConfig, WorkerConfig
 from ma_core.schemas import SchemaValidationError, validate_payload
 from ma_core.task_scope import overlapping_patterns, scope_matches
+from ma_git.worktree_manager import _match_any_glob
 from ma_git.integration_merger import MergeOutcome
 from ma_git.worktree_manager import ChangedFileStat, HygieneResult
 from ma_worker.adapters.base import ExecutionEvent
@@ -366,3 +367,14 @@ def test_reject_policy_names_the_owner_brain(broker):
     other = run(broker)
     with pytest.raises(StateConflictError, match="owner brain-a"):
         submit(broker, other, task(other, "b-task", ["src/x.py"]))
+
+
+@pytest.mark.parametrize(("path", "pattern", "meant"), [
+    ("src/a.py", "src/**/*.py", True),  # `**` may stand for no folder at all, as in a scope
+    ("src/x/a.py", "src/*.py", True), ("keys/deep/b.pem", "*.pem", True),  # and a `*` guards deeper folders too
+    (".github/workflows/ci.yml", ".github/**", True),
+    ("github/workflows/ci.yml", ".github/**", False), ("env_mcp.py", ".env*", False),  # the dot is part of the name
+    ("src/a.py", "./src/a.py", True), ("docs/a.md", "src/**", False),
+])
+def test_allowed_and_forbidden_paths_count_in_both_readings_of_a_glob(path, pattern, meant):
+    assert _match_any_glob(path, [pattern]) is meant

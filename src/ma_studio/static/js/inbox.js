@@ -21,6 +21,9 @@ const INBOX_ACTION_LABELS = {
   get keep_note() { return t("inbox.action.keep_note"); },
   get run_rule_now() { return t("inbox.action.run_rule_now"); },
   get dismiss_fire() { return t("inbox.action.dismiss_fire"); },
+  get allow() { return t("inbox.action.allow"); },
+  get lower() { return t("inbox.action.lower"); },
+  get allow_continue() { return t("inbox.action.allow_continue"); },
 };
 
 function _clipInboxText(text, maxLen = 120) {
@@ -175,7 +178,7 @@ function formatInboxItem(item, ctx = {}) {
     title = t("inbox.executorPaused.title", { agent: agentId, reason: it.paused_reason || "" });
     desc = String(it.node_id || "");
   } else if (kind === "agent_quota") {
-    title = agentId ? t("inbox.agentQuota.title", { agent: agentId }) : t("inbox.agentQuota.titleFallback");
+    title = agentId ? t(it.balance ? "inbox.agentQuota.noBalance" : "inbox.agentQuota.title", { agent: agentId }) : t("inbox.agentQuota.titleFallback");
     const resetLabel = it.resets_at && typeof formatWaitingLocalTime === "function"
       ? formatWaitingLocalTime(it.resets_at, nowDate)
       : "";
@@ -218,6 +221,18 @@ function formatInboxItem(item, ctx = {}) {
     // F76: only the operator writes preferences; a Brain's note is shown as it wrote it.
     title = t("inbox.memorySuggestion.title");
     desc = _clipInboxText(it.text, 200);
+  } else if (kind === "permission") {
+    // A queued task that asks for more than its agent may do, or than its machine can hold.
+    title = t("inbox.permission.title", { task: taskTitle });
+    const gaps = (Array.isArray(reason.gaps) ? reason.gaps : []).map((gap) =>
+      t(`inbox.permission.gap.${gap === "write" && reason.level === "read" ? "change" : gap}`));
+    const level = t(`inbox.permission.level.${reason.level}`);
+    desc = [
+      reason.reason === "above_ceiling"
+        ? t("inbox.permission.aboveCeiling", { agent: agentId, level, ceiling: t(`inbox.permission.level.${reason.ceiling}`) })
+        : reason.reason === "not_supported" ? t("inbox.permission.notSupported", { agent: agentId, level }) : "",
+      gaps.length ? t("inbox.permission.gaps", { agent: agentId, gaps: gaps.join(listSep) }) : "",
+    ].filter(Boolean).join(" · ");
   } else if (kind === "brain_stalled") {
     title = typeof formatBrainStalledStatus === "function"
       ? formatBrainStalledStatus(it, { now: nowDate })

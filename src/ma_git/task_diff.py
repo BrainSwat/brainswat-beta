@@ -6,7 +6,9 @@ import os
 import re
 import subprocess
 from pathlib import Path
-from typing import TypedDict
+from typing import NotRequired, TypedDict
+
+from ma_git.commit_text import TASK_TRAILER
 
 
 MAX_FILE_PATCH_BYTES = 20 * 1024
@@ -35,11 +37,17 @@ class TaskCommits(TypedDict):
     source: str  # as in TaskDiff
 
 
+class BatchTask(TypedDict):
+    task_id: str
+    files: list[str]
+
+
 class TaskDiff(TypedDict):
     files: list[FileDiff]
     total_files: int
     truncated: bool
     source: str  # "branch", "head_commit" or "merge_commit" (B107 ③)
+    tasks: NotRequired[list[BatchTask]]  # of a whole batch only
 
 
 def _exact_pathspec(path: bytes) -> str:
@@ -143,7 +151,36 @@ def read_task_diff(
         bare_repo, branch=branch, head_commit=head_commit, base_commits=base_commits,
         integration_branch=integration_branch, merge_commit=merge_commit,
     )
-    base, head, source = commits["base"], commits["head"], commits["source"]
+    return read_diff(bare_repo, base=commits["base"], head=commits["head"], source=commits["source"])
+
+
+def read_batch(bare_repo: Path, *, target: str, integration: str) -> TaskDiff:
+    """What the integration commit would bring to `target`, the commit its code came from or goes to: its changes since
+    the two parted, and which task changed which of the files (`tasks`, in the order they came in)."""
+    git = ["git", "--no-replace-objects", "--git-dir", str(bare_repo)]
+    parted = subprocess.run([*git, "merge-base", target, integration], capture_output=True, text=True, encoding="utf-8", errors="replace",
+                            check=False, timeout=30)
+    base = parted.stdout.strip()
+    if parted.returncode != 0 or not base:
+        raise TaskDiffUnavailable("The project's code and its source have no commit in common")
+    diff = read_diff(bare_repo, base=base, head=integration, source="branch")
+    logged = subprocess.run(
+        [*git, "log", "--no-merges", "--reverse", "-z", f"--format=%x01%(trailers:key={TASK_TRAILER},valueonly)%x02", "--name-only", f"{base}..{integration}"],
+        capture_output=True, text=True, encoding="utf-8", errors="replace", check=False, timeout=30,
+    )
+    here = {file["path"] for file in diff["files"]}
+    tasks: dict[str, list[str]] = {}
+    for commit in logged.stdout.split("\x01")[1:]:
+        named, _, names = commit.partition("\x02")
+        if task_id := named.strip():
+            paths = tasks.setdefault(task_id, [])
+            paths += [name for name in (part.strip("\n") for part in names.split("\0")) if name in here and name not in paths]
+    diff["tasks"] = [{"task_id": task_id, "files": paths} for task_id, paths in tasks.items()]
+    return diff
+
+
+def read_diff(bare_repo: Path, *, base: str, head: str, source: str) -> TaskDiff:
+    """The changes between two commits, bounded in files and bytes."""
     git = ["git", "--no-replace-objects", "--git-dir", str(bare_repo)]
 
     def run(*args: str) -> subprocess.CompletedProcess[bytes]:

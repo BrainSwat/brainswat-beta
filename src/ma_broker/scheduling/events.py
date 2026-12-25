@@ -16,6 +16,8 @@ from ma_broker.scheduling.common import ACTIONABLE_EVENT_TYPES
 # INSERT so SSE cursors keep one order across both tables, even after progress is pruned.
 _NEXT_EVENT_SEQ = "(SELECT COALESCE(MAX(seq), 0) + 1 FROM sqlite_sequence WHERE name IN ('events', 'attempt_progress'))"
 _PROGRESS_LIMIT = 1000
+# Somebody waits for what the planner does with these: the operator, or a finished task's run.
+_WAKES_PLANNER = frozenset({"brain.message", "run.planning_requested", "task.submitted"})
 
 
 def matches_awaited_event(
@@ -25,6 +27,8 @@ def matches_awaited_event(
     if wanted is not None and event_type not in wanted:
         return False
     payload = event.get("payload") or {}
+    if payload.get("goes_on"):
+        return False  # the task already goes on with what the operator said: nothing to review yet
     if event_type == "run.dag_rejected":
         return brain_id is not None and payload.get("target_brain_id") == brain_id
     if (target_brain_id := payload.get("target_brain_id")) is not None:
@@ -35,13 +39,25 @@ def matches_awaited_event(
 
 
 class EventsMixin:
-    def subscribe_events(self) -> asyncio.Queue[dict[str, Any]]:
+    def subscribe_events(self, *, page: bool = False) -> asyncio.Queue[dict[str, Any]]:
         q: asyncio.Queue[dict[str, Any]] = asyncio.Queue(maxsize=256)
         self._subscribers.add(q)
+        if page:
+            self._pages.add(q)
         return q
 
     def unsubscribe_events(self, q: asyncio.Queue[dict[str, Any]]) -> None:
         self._subscribers.discard(q)
+        self._pages.discard(q)
+
+    def _tell_pages(self, signal: str, project_id: str | None) -> None:
+        """Have the open Studio pages read again now. It is no event: it is not stored, has no `seq` and never reaches
+        a Brain or a webhook. A page that misses it finds the same with its next reading."""
+        for q in list(self._pages):
+            try:
+                q.put_nowait({"event_type": signal, "project_id": project_id or "_global"})
+            except asyncio.QueueFull:
+                pass
 
     def worker_queue(self, node_id: str) -> asyncio.Queue[dict[str, Any]]:
         if node_id not in self._worker_queues:
@@ -134,6 +150,7 @@ class EventsMixin:
     def _broadcast_events(self, events: list[dict[str, Any]], project_id: str | None = None) -> None:
         # Callers broadcast after their transaction commits: the moment to wake Workers for checks queued in it.
         self._flush_merge_signals()
+        self._wake_planner_nodes(events)
         for evt in events:
             for q in list(self._subscribers):
                 try:
@@ -157,6 +174,19 @@ class EventsMixin:
                             await self.notifier.deliver_event(config, evt)
 
                     threading.Thread(target=lambda: asyncio.run(deliver()), name="webhooks", daemon=True).start()
+
+    def _wake_planner_nodes(self, events: list[dict[str, Any]]) -> None:
+        """A planner's turn starts at a poll of its Worker (`_schedule_brain_turns`). Ask for that poll now; whether a turn
+        is due, and with which events, is still decided there. The end of a turn counts too: messages may wait for it."""
+        if self._worker_queues and any(
+            evt["event_type"] in _WAKES_PLANNER
+            or (evt["event_type"] == "node.diagnostic_completed" and evt["payload"].get("kind") == "brain_turn")
+            for evt in events
+        ):
+            for row in self.storage.query_all(
+                "SELECT DISTINCT managed_node_id FROM brains WHERE managed = 1 AND revoked_at IS NULL AND managed_node_id IS NOT NULL"
+            ):
+                self._push_worker_signal(row["managed_node_id"], {"type": "brain.wake"})
 
     def _push_worker_signal(self, node_id: str, signal: dict[str, Any]) -> None:
         q = self._worker_queues.get(node_id)

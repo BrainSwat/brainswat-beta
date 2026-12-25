@@ -34,6 +34,28 @@ REPORT_WAIT_SEC = TERM_GRACE_SEC + KILL_WAIT_SEC + 3
 # The longest a call that ran out of time lasts beyond its timeout. Whoever waits for its result adds this.
 OVERRUN_SEC = REPORT_WAIT_SEC + 5
 
+# A command relayed through the Broker to the computer that connects to the Env (`ma_broker/scheduling/env_calls.py`).
+RELAY_MAX_COMMAND_SEC = 180
+RELAY_PICKUP_SEC = 30  # a Worker takes it within this, or it is withdrawn and never run
+RELAY_START_SEC = 10  # a Worker that has it later than this after asking for work does not start it
+RELAY_REPORT_SEC = 10  # the result's way back
+ENV_CHECK_SEC = 20  # a check of an Env takes up to 18 s when its login is slow
+
+
+def relay_command_sec(timeout_sec: object) -> int:
+    return max(3, min(int(timeout_sec or 30), RELAY_MAX_COMMAND_SEC))  # type: ignore[call-overload]
+
+
+def relay_run_sec(command_sec: int) -> int:
+    """How long after a Worker took it a relayed command is certainly over and its result had time to arrive."""
+    return RELAY_START_SEC + command_sec + OVERRUN_SEC + RELAY_REPORT_SEC
+
+
+def relay_call_sec(command_sec: int) -> int:
+    """How long `ma-env` waits for the Broker's answer: longer than the Broker takes at most."""
+    return RELAY_PICKUP_SEC + relay_run_sec(command_sec) + 10
+
+
 # Exit codes that, without the mark, say "there is no `sh` here" (9009 is cmd.exe's). 255 is ssh's own failure.
 _NO_SH_CODES = (*range(1, 255), 9009)
 

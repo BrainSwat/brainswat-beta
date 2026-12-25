@@ -369,7 +369,7 @@ async def test_a_proposal_is_a_start_button_that_starts_one_run(broker):
     assert loose.status_code == 400 and "conversation" in loose.text
     reply = await _reply(client, headers, "可以，要改 3 个文件", in_reply_to=asked["message_id"],
                          propose_run={"title": "两栏登录页", "goal": "登录页改两栏"})
-    assert reply["proposal"]["run_id"] is None and "not full-auto" in reply["proposal"]["note"]
+    assert reply["proposal"]["run_id"] is None and "only in the managed turn" in reply["proposal"]["note"]
     (card,) = [c for c in (await _feed(client, headers, cid))["cards"] if c["kind"] == "brain_reply"]
     assert card["proposal"] == {"title": "两栏登录页", "goal": "登录页改两栏", "run_id": None, "startable": True}
 
@@ -624,6 +624,35 @@ async def test_a_failed_task_card_names_the_checks_that_did_not_pass(broker):
         "ui", "FAILED_VERIFICATION", ["unit-tests"],
     )
     assert "AssertionError" not in str(card)
+
+
+@pytest.mark.anyio
+async def test_an_attempt_that_failed_and_is_tried_again_has_a_card_of_its_own(broker):
+    """Without it a conversation shows a failure only once every attempt is used up. The events of older batches are
+    the same, so they show it too, also those written before an event carried its report's digest."""
+    scheduler, client, headers, app = broker
+    cid = (await _create(client, headers))["conversation_id"]
+    run_id = scheduler.start_conversation_run(cid, goal="登录页")["run"]["run_id"]
+    scheduler.submit_task_dag(project_id=PROJECT, run_id=run_id, brain_id=BRAIN, tasks=[_task(run_id, "ui")])
+    (claim,) = scheduler.claim_tasks(node_id="node", executor_ids=[WORKER], max_items=1)
+    scheduler.submit_report(make_report(claim, idempotency_key="first", status="FAILED_VERIFICATION", verification_results=[
+        {**passing_result("lint"), "output_tail": "ok"},
+        {**passing_result(), "passed": False, "exit_code": 1, "output_tail": "AssertionError: 1 != 2"},
+    ]))
+    with scheduler.storage.transaction() as conn:
+        scheduler._emit_event(
+            conn=conn, event_type="task.failed_retryable", severity="WARN", project_id=PROJECT, run_id=run_id, task_id="ui",
+            attempt_no=2, actor_kind="broker", actor_id="scheduler", summary="attempt #2 failed",
+        )
+
+    feed = await _feed(client, headers, cid)
+    first, old = [card for card in feed["cards"] if card["kind"] == "attempt_failed"]
+    assert (first["task"]["task_id"], first["attempt_no"], first["report_status"], first["failed_checks"]) == (
+        "ui", 1, "FAILED_VERIFICATION", ["unit-tests"],
+    )
+    assert "AssertionError" not in str(first)
+    assert (old["attempt_no"], old["report_status"], old["failed_checks"]) == (2, None, [])
+    assert not [card for card in feed["cards"] if card["kind"] == "task_failed"]
 
 
 @pytest.mark.anyio

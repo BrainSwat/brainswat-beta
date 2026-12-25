@@ -117,6 +117,25 @@ const out = vm.runInContext(`
       kind: "pr_failed", run_id: "r1", run_title: "登录页", reason: {{ outcome: "not_found", summary: "GitHub returned HTTP 404" }},
       actions: [{{ id: "retry_pr", method: "POST", path: "/api/live/runs/r1/pull-request" }}],
     }}, {{ now }}),
+    permissionBoth: formatInboxItem({{
+      kind: "permission", run_id: "r1", task_id: "t9", task_title: "装依赖", agent_id: "win-claude", attempt_no: 1,
+      reason: {{ reason: "above_ceiling", level: "edit_net", ceiling: "edit", gaps: ["write"] }},
+      actions: ["allow", "lower"].map((decision) => ({{
+        id: decision, method: "POST", path: "/api/live/tasks/t9/permission", body: {{ decision }},
+      }})).concat([{{ id: "drop", method: "POST", path: "/api/live/tasks/t9/drop" }}]),
+    }}, {{ now }}),
+    permissionGaps: formatInboxItem({{
+      kind: "permission", run_id: "r1", task_id: "t9", task_title: "看代码", agent_id: "acp", attempt_no: 1,
+      reason: {{ reason: "not_guaranteed", level: "read", ceiling: "edit", gaps: ["write"] }},
+      actions: [{{ id: "allow", method: "POST", path: "/api/live/tasks/t9/permission", body: {{ decision: "allow" }} }},
+        {{ id: "drop", method: "POST", path: "/api/live/tasks/t9/drop" }}],
+    }}, {{ now }}),
+    needsMore: formatInboxItem({{
+      kind: "needs_decision", run_id: "r1", task_id: "t9", task_title: "装依赖", agent_id: "win-claude",
+      reason: {{ blockers: ["npm install 连不上网"] }},
+      actions: [{{ id: "allow_continue", method: "POST", path: "/api/live/tasks/t9/retry", body: {{}} }},
+        {{ id: "open_task", method: "GET", path: "/api/live/tasks/t9" }}],
+    }}, {{ now }}),
     brainStalledQuota: formatInboxItem({{
       kind: "brain_stalled", run_id: "r1", brain_id: "brain-1", reason: "quota", resume_at: resetIso,
       last_await_at: new Date(now.getTime() - 15 * 60 * 1000).toISOString(),
@@ -178,6 +197,17 @@ process.stdout.write(JSON.stringify(out));
         self.assertEqual(res["prFailed"]["title"], "没能开 PR")
         self.assertIn("找不到 GitHub 仓库", res["prFailed"]["desc"])
         self.assertEqual([a["label"] for a in res["prFailed"]["actions"]], ["重新开 PR"])
+        self.assertEqual(res["permissionBoth"]["title"], "等你同意权限：装依赖")
+        self.assertEqual(
+            res["permissionBoth"]["desc"],
+            "win-claude 要：改项目里的代码，可以联网；你给它的上限是：改项目里的代码，不联网"
+            " · win-claude 那台电脑上保证不了：不改项目外的文件",
+        )
+        self.assertEqual([a["label"] for a in res["permissionBoth"]["actions"]], ["允许", "按上限做"])
+        self.assertEqual(res["permissionBoth"]["actions"][0]["body"], {"decision": "allow"})
+        self.assertEqual(res["permissionGaps"]["desc"], "acp 那台电脑上保证不了：不改文件")
+        self.assertEqual([a["label"] for a in res["permissionGaps"]["actions"]], ["允许", "废弃"])
+        self.assertEqual([a["label"] for a in res["needsMore"]["actions"]], ["允许并接着做", "打开"])
         self.assertEqual(res["brainStalledQuota"]["title"], "Brain brain-1 额度用完，约 14:30 恢复")
         self.assertEqual([a["label"] for a in res["brainStalledQuota"]["actions"]], ["叫醒 Brain"])
 

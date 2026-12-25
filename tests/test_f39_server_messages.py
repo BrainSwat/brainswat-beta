@@ -74,7 +74,7 @@ def test_worker_env_probe_sends_its_detail_as_a_message():
 def test_studio_renders_a_worker_probe_message_and_agents_get_english(tmp_path, monkeypatch):
     app = create_unified_app(BrokerConfig(data_dir=tmp_path), auto_seed_project=False)
     sched = app.state.scheduler
-    enqueue = sched.enqueue_node_diagnostic
+    enqueue = sched.queue_env_call
     parts = [msg("probe.tcp_ok", host="h", port=22), msg("probe.env.ssh_ok", via="h")]
     probes = iter([
         {"ok": True, "detail": "old Worker text"},  # a Worker older than F39: plain text, shown as it is
@@ -82,14 +82,14 @@ def test_studio_renders_a_worker_probe_message_and_agents_get_english(tmp_path, 
         {"ok": True, "detail": text(parts, "en"), "detail_i18n": parts},
     ])
 
-    def complete(*, node_id, kind, payload):
+    def complete(*, node_id, kind, payload, hold):
         diag = enqueue(node_id=node_id, kind=kind, payload=payload)
         sched.record_diagnostic_result(diag_id=diag["diag_id"], result={
             "status": "PASSED", "checks": [{"probe": next(probes)}],
         })
         return diag
 
-    monkeypatch.setattr(sched, "enqueue_node_diagnostic", complete)
+    monkeypatch.setattr(sched, "queue_env_call", complete)
 
     async def run():
         async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://localhost") as client:

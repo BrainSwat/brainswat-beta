@@ -33,7 +33,7 @@ SERVER_NAME = "ma-broker"
 CODEX_TOOL_TIMEOUT_SEC = 330
 NO_PROXY = "127.0.0.1,localhost,100.64.0.0/10"
 VALID_SCOPES = ("user", "project")
-SUPPORTED_CLIS = ("claude", "codex", "agy", "cursor")
+SUPPORTED_CLIS = ("claude", "codex", "agy", "cursor", "dsh")
 # Tools a working Brain server must expose; checked after the handshake.
 REQUIRED_TOOLS = ("get_project_snapshot", "submit_task_dag", "await_events")
 BRAIN_ID_PATTERN = re.compile(r"^[a-z0-9][a-z0-9_-]{1,31}$")
@@ -465,6 +465,12 @@ def provision_brain(
         registered = register_codex(launch, scope, result, home=home)
     elif cli_type == "agy":
         registered = register_agy(launch, scope, result, runner=runner)
+    elif cli_type == "dsh":
+        registered = result.check(
+            "dsh_mcp_config", True,
+            f"DeepSeek Harness gets the {SERVER_NAME} tools with each managed turn; its own configuration stays as it is, "
+            "so a session you open yourself does not have them",
+        )
     else:
         registered = register_cursor(launch, scope, result, home=home)
     if not registered:
@@ -509,13 +515,30 @@ def prepare_managed_claude_config(workdir: Path, *, local_root: Path, brain_id: 
     return path
 
 
+def always_loaded_claude_config(path: Path, *, local_root: Path, brain_id: str, broker_url: str) -> Path | None:
+    """This Brain's server again, for one managed turn's own `--mcp-config` file after the project's: of two entries
+    with one name Claude Code takes the later. `alwaysLoad` keeps its tools out of the CLI's tool search, so a turn does
+    not spend a model request on looking them up. Not in the project's `.mcp.json`: other sessions there read that too."""
+    launch = managed_launch(local_root=local_root, brain_id=brain_id, broker_url=broker_url)
+    if launch is None:
+        return None
+    entry = {"type": "stdio", "command": launch.command, "args": launch.args, "env": launch.env, "alwaysLoad": True}
+    path.write_text(json.dumps({"mcpServers": {SERVER_NAME: entry}}, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    return path
+
+
+def managed_launch(*, local_root: Path, brain_id: str, broker_url: str) -> ServerLaunch | None:
+    """This Brain's server for one managed turn; None for a Brain that was not activated on this machine."""
+    token_file = local_root / "brain_tokens" / brain_id
+    return build_launch(broker_url=broker_url, token_file=token_file.resolve()) if token_file.is_file() else None
+
+
 def managed_codex_overrides(*, local_root: Path, brain_id: str, broker_url: str) -> list[str]:
     """This Brain's server as `-c key=value` options (TOML values) for one `codex exec`; empty for a Brain set up by
     hand, which has no token file here and brings its own Codex configuration."""
-    token_file = local_root / "brain_tokens" / brain_id
-    if not token_file.is_file():
+    launch = managed_launch(local_root=local_root, brain_id=brain_id, broker_url=broker_url)
+    if launch is None:
         return []
-    launch = build_launch(broker_url=broker_url, token_file=token_file.resolve())
 
     def toml(value: Any) -> str:
         return json.dumps(value, ensure_ascii=False).replace("\x7f", r"\u007f")
@@ -636,6 +659,8 @@ def remove_brain_registration(
             if name == "agy":
                 path = base / ".gemini" / "config" / "mcp_config.json"
                 action = lambda path=path: _drop_with_cli("agy", [], path, token_file, runner=runner)
+            elif name == "dsh":
+                continue  # nothing of it was written
             elif in_project and directory is None:
                 continue  # the directory is gone, and the entry with it
             elif name == "codex":

@@ -19,8 +19,9 @@ from typing import Any
 
 import httpx
 
+from ma_core.broker_tls import broker_tls
 from ma_core.security import redact_secrets
-from ma_worker.adapters.codex_adapter import sandbox_writable_root_override
+from ma_worker.adapters.codex_adapter import sandbox_writable_root_override, windows_sandbox_override
 from ma_worker.discovery import resolve_verification_program
 from ma_worker.harness import _resolve_program, prepend_worker_python, verification_env
 
@@ -34,12 +35,19 @@ _SANDBOX_DIR_NAMES = {"workspace_dir", "artifacts_dir"}
 _ARTIFACTS_FALLBACK = "the executor cannot write its report file; the Worker falls back to its final message"
 
 # Use the system shell so an interpreter that cannot start does not hide the other checks.
+# Cmdlets only: on some machines PowerShell runs in constrained language mode inside the sandbox, where a call to a
+# .NET method is an error (seen with codex-cli 0.180.0 on Windows 10).
 _WINDOWS_PROBE = r"""
 $ErrorActionPreference = 'Stop'
-[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
+try { [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false) } catch { }
 function Report($Name, $Status, $Detail) {
     $Line = ([string]$Detail) -replace '[\r\n\t]+', ' '
-    [Console]::WriteLine("BSWAT_ENV_CHECK`t$Name`t$Status`t$Line")
+    Write-Output "BSWAT_ENV_CHECK`t$Name`t$Status`t$Line"
+}
+function CheckFile($File) {
+    Set-Content -LiteralPath $File -Value 'ok' -Encoding ASCII
+    if ((Get-Content -LiteralPath $File) -ne 'ok') { throw 'file contents differed' }
+    Remove-Item -LiteralPath $File
 }
 foreach ($Name in 'python', 'node', 'git') {
     try {
@@ -50,18 +58,11 @@ foreach ($Name in 'python', 'node', 'git') {
     } catch { Report $Name fail "$Program $($_.Exception.Message)"; }
     $Program = $null
 }
-$Root = [IO.Path]::GetTempPath()
-$Dir = [IO.Path]::Combine($Root, 'bswat-env-' + [Guid]::NewGuid().ToString('N'))
-$File = [IO.Path]::Combine($Dir, 'check')
+if ($env:TMP) { $Root = $env:TMP } else { $Root = $env:TEMP }
+$Dir = "$Root\bswat-env-$(Get-Random)$(Get-Random)"
 try {
-    try {
-        [void][IO.Directory]::CreateDirectory($Dir)
-        [IO.File]::WriteAllText($File, 'ok')
-        if ([IO.File]::ReadAllText($File) -ne 'ok') { throw 'temporary file contents differed' }
-        [IO.File]::Delete($File)
-    } finally {
-        if ([IO.Directory]::Exists($Dir)) { [IO.Directory]::Delete($Dir, $true) }
-    }
+    New-Item -ItemType Directory -Path $Dir | Out-Null
+    try { CheckFile "$Dir\check" } finally { Remove-Item -LiteralPath $Dir -Recurse -Force }
     Report temp_dir ok $Root
 } catch { Report temp_dir fail "$Root $($_.Exception.Message)" }
 """
@@ -69,15 +70,14 @@ try {
 # Appended after `$ArtifactDir = '...'` when the Worker passes its folders.
 _WINDOWS_DIR_PROBE = r"""
 function CheckDir($Name, $Dir) {
-    $File = [IO.Path]::Combine($Dir, 'bswat-env-check')
     try {
-        [IO.File]::WriteAllText($File, 'ok')
-        if ([IO.File]::ReadAllText($File) -ne 'ok') { throw 'file contents differed' }
-        [IO.File]::Delete($File)
+        CheckFile "$Dir\bswat-env-check"
         Report $Name ok $Dir
     } catch {
-        if ([IO.Directory]::Exists($Dir)) { $Seen = 'visible' } else { $Seen = 'not visible' }
-        Report $Name fail "$Dir (directory $Seen): $($_.Exception.Message)"
+        $Why = $_.Exception.Message
+        $Seen = 'not visible'
+        try { if (Test-Path -LiteralPath $Dir -PathType Container) { $Seen = 'visible' } } catch { }
+        Report $Name fail "$Dir (directory $Seen): $Why"
     }
 }
 CheckDir workspace_dir (Get-Location).Path
@@ -392,7 +392,7 @@ def _run_sandbox_probe(
     env = prepend_worker_python(env)
     try:
         command = _codex_sandbox_command(program, env, cwd)
-        command.extend(["-c", "sandbox_mode=workspace-write"])
+        command.extend(["-c", "sandbox_mode=workspace-write", *windows_sandbox_override()])
         if artifact_dir is not None:
             command.extend(sandbox_writable_root_override(artifact_dir))
         # New probe folders each time: the Windows sandbox sets up their permissions before it starts.
@@ -455,7 +455,7 @@ def _local_checks(
 
 async def _broker_check(broker_url: str, transport: httpx.AsyncBaseTransport | None) -> dict[str, Any]:
     try:
-        async with httpx.AsyncClient(base_url=broker_url, transport=transport, trust_env=False, timeout=3.0) as client:
+        async with httpx.AsyncClient(base_url=broker_url, transport=transport, trust_env=False, verify=broker_tls(), timeout=3.0) as client:
             response = await client.get("/api/health")
         return _check("broker", response.status_code == 200, f"GET /api/health: HTTP {response.status_code}")
     except (httpx.HTTPError, httpx.InvalidURL) as exc:

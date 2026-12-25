@@ -172,7 +172,7 @@ def register_brain(
         principal: BrainPrincipal = Depends(resolve_brain_principal),
     ) -> dict[str, Any]:
         note = await sched.refresh_brain_quota(principal.brain_id) if refresh_quota else None
-        return {"workers": sched.list_workers(include_offline=include_offline), **({"note": note} if note else {})}
+        return {"workers": sched.list_workers_for_brain(include_offline=include_offline), **({"note": note} if note else {})}
 
     @app.get("/api/v1/brain/capacity")
     async def brain_get_capacity(
@@ -356,6 +356,7 @@ def register_brain(
                 fresh=payload.get("fresh", False),
                 from_base=payload.get("from_base", False),
                 spec_patch=payload.get("spec_patch"),
+                permission_level=payload.get("permission_level"),  # a request: only Studio's routes may grant one
             )
         except PolicyViolationError as exc:
             raise HTTPException(status_code=403, detail=str(exc)) from exc

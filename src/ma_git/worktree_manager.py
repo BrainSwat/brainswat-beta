@@ -15,10 +15,11 @@ import tempfile
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Iterable
+from typing import Any, Iterable
 
 from ma_core.security import NAMED_SECRET_PATTERNS
 from ma_core.task_scope import scope_matches
+from ma_git.commit_text import AUTHOR, commit_message
 from ma_git.git_http_gateway import configure_cross_platform_git_repo
 
 
@@ -93,6 +94,14 @@ def _link_info(path: Path) -> os.stat_result | None:
     return None
 
 
+def _remove_read_only(remove: Any, path: str, exc: BaseException) -> None:
+    """Git writes its objects read-only, which Windows does not delete."""
+    if not isinstance(exc, PermissionError):
+        raise exc
+    os.chmod(path, stat.S_IWRITE)
+    remove(path)
+
+
 def remove_tree(path: Path, *, retries: int = 4) -> bool:
     """Delete a directory (or a link in its place) without git; return whether its path is absent afterwards."""
     # Keep the last component intact: resolving a junction would delete its target.
@@ -109,7 +118,7 @@ def remove_tree(path: Path, *, retries: int = 4) -> bool:
                 else:
                     path.unlink()
             else:
-                shutil.rmtree(path)
+                shutil.rmtree(path, onexc=_remove_read_only if os.name == "nt" else None)
             return True
         except FileNotFoundError:
             if not os.path.lexists(path):
@@ -119,17 +128,17 @@ def remove_tree(path: Path, *, retries: int = 4) -> bool:
     return False
 
 
-def _match_any_glob(rel_path: str, patterns: Iterable[str]) -> bool:
-    norm = rel_path.replace("\\", "/").lstrip("./")
-    for pat in patterns:
-        p = pat.replace("\\", "/").lstrip("./")
-        if p.endswith("/**"):
-            prefix = p[:-3].rstrip("/")
-            if norm == prefix or norm.startswith(prefix + "/"):
-                return True
-        if fnmatch.fnmatch(norm, p):
-            return True
-    return False
+def _match_any_glob(path: str, patterns: Iterable[str]) -> bool:
+    """Whether a path is meant by one of the globs of `allowed_paths` or `forbidden_paths`.
+
+    A glob can be read in two ways and counts in both: as in a task's scope, where `src/**/*.py` includes `src/a.py`
+    (`scope_matches`), and as here ever since, where a `*` also spans folders, so that `*.pem` guards what lies deeper
+    (`_within_folder` in `ma_broker/scheduling/task_scope.py` cuts globs to a source's folder by that reading).
+    """
+    return any(
+        scope_matches(path, pattern) or fnmatch.fnmatch(path, pattern.removeprefix("./"))
+        for pattern in (pattern.replace("\\", "/") for pattern in patterns)
+    )
 
 
 def _added_diff_lines(patch: str) -> Iterable[tuple[str, int, str]]:
@@ -549,8 +558,11 @@ class WorktreeManager:
         title: str,
         git_env: dict[str, str] | None = None,
         incomplete_reason: str | None = None,
+        remote_url: str | None = None,
     ) -> tuple[str, bool]:
         """Auto-stage/commit remaining worktree changes and push task branch to origin.
+
+        `remote_url`: where the Broker is now, when its address may have changed since the worktree was prepared.
 
         `incomplete_reason` (e.g. "timed out") marks the commit as unfinished work kept for the next attempt (B57).
         """
@@ -561,14 +573,12 @@ class WorktreeManager:
         status_res.check_returncode()
         merging = _git(wt_path, "rev-parse", "--verify", "-q", "MERGE_HEAD").returncode == 0
         if status_res.stdout.strip() or merging:
-            message = f"[task:{task_id}][worker:{agent_id}] {title}"
-            if incomplete_reason:
-                message = f"[incomplete: {incomplete_reason}] {message}"
+            message = commit_message(title, task_id=task_id, agent_id=agent_id, incomplete=incomplete_reason)
             commit_args = ("--no-edit",) if merging and not incomplete_reason else ("-m", message)
             commit_res = _git(
                 wt_path,
                 "-c",
-                "user.name=MA Worker",
+                f"user.name={AUTHOR}",
                 "-c",
                 "user.email=worker@multi-agent.local",
                 "commit",
@@ -578,6 +588,8 @@ class WorktreeManager:
                 raise RuntimeError(f"git commit failed: {commit_res.stderr.strip()}")
 
         head_sha = _git(wt_path, "rev-parse", "HEAD").stdout.strip()
+        if remote_url:
+            _git(wt_path, "remote", "set-url", "origin", remote_url)
         push_res = _git(wt_path, "push", "-u", "origin", f"HEAD:refs/heads/{branch}", env=git_env)
         if push_res.returncode != 0:
             raise RuntimeError(f"git push failed: {push_res.stderr.strip()}")

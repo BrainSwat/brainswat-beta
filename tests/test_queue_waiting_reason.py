@@ -11,7 +11,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 import httpx
-from helpers import make_report, sample_project_cfg, sample_task
+from helpers import NO_GAPS, make_report, sample_project_cfg, sample_task
 
 from ma_brain.handoff_policy import build_compact_snapshot
 from ma_broker.scheduler import BrokerScheduler
@@ -54,6 +54,7 @@ class QueueWaitingReasonTests(unittest.TestCase):
             "agent_id": agent_id,
             "executor_type": "agy",
             "adapter_mode": "cli_exec",
+            "permission_gaps": NO_GAPS,
             "health": health,
             "capabilities": ["code_edit"],
             "max_concurrency": max_concurrency,
@@ -306,6 +307,7 @@ class QueueWaitingReasonTests(unittest.TestCase):
                     "agent_id": AGENT,
                     "executor_type": "agy",
                     "adapter_mode": "cli_exec",
+                    "permission_gaps": NO_GAPS,
                     "health": "READY",
                     "capabilities": ["code_edit"],
                     "max_concurrency": 1,

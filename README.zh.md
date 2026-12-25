@@ -12,7 +12,7 @@
   <a href="https://github.com/BrainSwat/brainswat-beta/actions/workflows/ci.yml"><img src="https://github.com/BrainSwat/brainswat-beta/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
   <a href="https://github.com/BrainSwat/brainswat-beta/releases"><img src="https://img.shields.io/github/v/release/BrainSwat/brainswat-beta?include_prereleases&label=release&labelColor=333333&color=FF6B00" alt="Latest release" /></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-666666?labelColor=333333" alt="Apache-2.0 license" /></a>
-  <img src="https://img.shields.io/badge/runs%20on-Linux%20%7C%20WSL-666666?labelColor=333333" alt="Runs on Linux and WSL" />
+  <img src="https://img.shields.io/badge/runs%20on-Linux%20%7C%20WSL%20%7C%20Windows-666666?labelColor=333333" alt="Runs on Linux, WSL and Windows" />
 </p>
 
 <p align="center">
@@ -25,93 +25,98 @@
 
 <p align="center">
   <picture>
-    <source media="(prefers-color-scheme: light)" srcset="docs/assets/readme/hero-zh-light.png" />
-    <img src="docs/assets/readme/hero-zh-dark.png" width="100%" alt="示意图：你说出目标，Brain 拆给三台机器上的 Agent，由你的测试决定能否通过，验收后的改动合入集成分支，最后由你交付" />
+    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/quickstart/workbench-dark.png" />
+    <img src="docs/assets/quickstart/workbench.png" width="100%" alt="BrainSwat 工作台：一个目标拆成四个任务，一个已合入，一个等你批准，一个在做，一个在等前面的任务" />
   </picture>
+  <br /><sub>工作台：一个目标拆成了四个任务。图里的 Agent 是用脚本演示的。</sub>
 </p>
 
-BrainSwat 协调多台机器上的 Claude Code、Codex 和 Antigravity。其中一个 Agent 担任 Brain，负责规划、分派任务和审查代码。所有改动必须先通过你的测试才能合入。
+BrainSwat 写给已经在用编程 Agent、想让几个 Agent 一起做一件事的开发者。它用你自己的账号，在你的一台或几台电脑上运行 Claude Code、Codex、Antigravity 等 Agent。你说要做什么，其中一个 Agent 当规划者，拆成任务、分派下去、审查结果。能不能通过，由你项目自己的验收命令决定；你交付之前，你的分支不会动。
 
 > [!NOTE]
-> 公开内测版。服务端支持 Linux 和 WSL，Windows 可作为执行机器接入，macOS 仅通过自动测试。
-
-## 功能
-
-- **规划与审查**：Brain 把目标拆成有依赖关系的任务，审查每次改动，不合格则退回。三个自主档位决定哪些步骤需要你批准。
-- **测试验收**：由 BrainSwat 执行你的测试命令，退出码为 0 才算通过。
-- **主分支保护**：改动先合入集成分支，再由你合并、开 PR 或导出文件。
-- **多机协作**：Windows、WSL 和 Linux 上的 Agent 接入同一个服务端，每个任务使用独立的 git 工作区。
-- **额度感知**：显示每个 Agent 的剩余额度，分派任务时一并考虑。
-- **权限控制**：在画布上设定哪些 Agent 可以处理哪些项目，以及谁可以给谁派活。
-
-完整列表见[功能全书](docs/zh/reference/features.md)。
+> 公开内测版。支持 Linux、WSL 和 Windows。直接在 Windows 上运行是新功能：Antigravity 和 OpenCode 这样完成过任务，Codex 和 Claude Code 还没有；Windows 11 没有测过。macOS 也没有测过。
 
 ## 安装
 
-需要 git 2.25 或以上版本。
+**Windows 10 或 11**：在[发布页](https://github.com/BrainSwat/brainswat-beta/releases)下载 `BrainSwat-<版本>-setup.exe`，双击安装。不需要终端、Python、Git 或管理员权限。安装包没有签名，Windows 可能会提醒你，[这时怎么做](docs/zh/guides/windows-app.md#安装)。
+
+**Linux 或 WSL**，需要 git 2.25 以上：
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/BrainSwat/brainswat-beta/main/install.sh | bash
 ```
 
-运行演示。使用模拟 Agent，无需账号：
-
-```bash
-bswat demo
-```
-
-启动服务端，然后打开 <http://127.0.0.1:8443>：
+装完终端找不到 `bswat` 时，照脚本最后几行说的做，再重开终端。然后启动：
 
 ```bash
 bswat service install --port 8443 --data-dir ~/ma-data
 ```
 
-后续步骤见[快速上手](docs/zh/quickstart.md)。
+在浏览器里打开 <http://127.0.0.1:8443>。macOS 上同一个脚本也许能用，但没有人测过。想在 Windows 上用命令行安装，见[快速上手](docs/zh/quickstart.md#1-安装)。
 
-## 任务审查
+## 开始使用
 
-每个任务都提供执行过程、检查结果和完整改动。
+1. **打开项目**：一个文件夹，或者一个 Git 地址。BrainSwat 找出你的 Agent；还没有的话，帮你安装和登录。
+2. **说要做什么**，比如「加一个深色模式开关」。
+3. **看等你决定的改动**，批准，或者打回重做。
+4. **交付**：合入你的分支、开 PR，或者把文件写回去。
 
-<p align="center">
-  <img src="docs/assets/readme/review-zh.png" width="520" alt="Studio：一个任务做完，等你验收" />
-</p>
+[快速上手](docs/zh/quickstart.md)一步一步带你走一遍。没有账号时，`bswat demo` 用模拟 Agent 演示一个任务从头到尾的过程（只有命令行版有）。
+
+## 它做什么
+
+- **规划和审查**：规划者能自己决定多少由你选：先问你、有风险才问、全程自己决定。
+- **自己验收**：BrainSwat 自己运行你的验收命令，看退出码。Agent 说「测过了」不算数。
+- **不动你的分支**：每个任务用自己的一份代码。通过的改动先合到单独的分支上，等你交付。
+- **几台电脑一起用**：Windows、WSL 和 Linux 上的 Agent 可以做同一个项目。
+- **看着额度**：每个 Agent 的卡片显示还剩多少，派活时会考虑进去。
+- **限制每个 Agent**：能做到什么程度由你定，从只读到完全放开；哪一条保证不了，会告诉你。
+
+完整列表见[功能全书](docs/zh/reference/features.md)。
 
 ## 支持的 Agent
 
-| Agent | Brain | 执行者 |
+| Agent | 能规划 | 能执行任务 |
 | --- | --- | --- |
-| Claude Code | 支持 | 支持（Windows 未测试） |
-| Codex | 支持 | 支持 |
-| Antigravity（AGY） | 仅规划，代码由你审查 | 支持 |
-| OpenCode 等 [ACP](https://agentclientprotocol.com) Agent | 不支持 | 支持（[接入方法](docs/zh/guides/acp-agents.md)） |
+| Claude Code | 能 | 能 |
+| Codex | 能 | 能 |
+| Antigravity（AGY） | 能；它看得到改动，但不运行命令 | 能 |
+| DeepSeek Harness | 能 | 能（[目前试过什么](docs/zh/guides/acp-agents.md#deepseek-harness)） |
+| OpenCode、WorkBuddy 和[其他 Agent](docs/zh/guides/acp-agents.md) | 不能 | 能 |
 
-BrainSwat 使用你自己的账号调用各厂商的官方 CLI，不保存厂商的登录凭据，不收集遥测数据。
+BrainSwat 用你自己的账号运行各厂商的官方命令行，不保存它们的登录信息，不收集遥测数据。
 
-Agent 以你的用户权限运行，没有沙箱隔离。用于正式项目前，请阅读[安全说明](SECURITY.md)（英文）和[账号与厂商条款](docs/zh/guides/brain-and-autonomy.md#账号与厂商条款)。
+Agent 和验收命令在你的电脑上用你的用户权限运行，四档权限不等于完整的沙箱。什么会发到哪里，见[隐私和数据](docs/zh/guides/privacy-and-data.md)。用在重要的项目之前，请先读[安全说明](SECURITY.md)（英文）和[账号与厂商条款](docs/zh/guides/brain-and-autonomy.md#账号与厂商条款)。
 
 ## 文档
 
 | 文档 | 内容 |
 | --- | --- |
-| [快速上手](docs/zh/quickstart.md) | 从安装到第一个任务合入 |
-| [Brain 和自主档位](docs/zh/guides/brain-and-autonomy.md) | 激活、自主档位、厂商条款 |
-| [验收](docs/zh/guides/verification.md) | 验收命令、项目依赖、交叉审查 |
-| [接入另一台机器](docs/zh/guides/add-a-machine.md) | Linux、WSL 和 Windows |
-| [接入 ACP Agent](docs/zh/guides/acp-agents.md) | OpenCode、Cursor、Grok Build、WorkBuddy、DeepSeek Harness 等；从自定义命令换成 ACP |
-| [连接 GitHub](docs/zh/guides/connect-github.md) | 从仓库创建项目、提交 PR |
-| [查看文件](docs/zh/guides/preview-files.md) | 在 Studio 里看图片、文档、网页和 Office 文件 |
-| [定时规则](docs/zh/guides/scheduled-runs.md) | 到点自动开工，目标由你写好 |
-| [探索任务](docs/zh/guides/explorations.md) | 同时试几种做法，只合入你选的那个 |
-| [环境](docs/zh/guides/environments.md) | 服务器和容器：执行命令、传文件、独占运行 |
-| [升级与备份](docs/zh/guides/upgrade-and-backup.md) | 升级、备份、后台运行 |
+| [快速上手](docs/zh/quickstart.md) | 从安装到第一次交付 |
+| [用工作台干活](docs/zh/guides/workbench.md) | 画布、对话、标签、窗口、快捷键 |
+| [规划者和自主程度](docs/zh/guides/brain-and-autonomy.md) | 由谁规划、三档自主程度、厂商条款 |
+| [四档权限](docs/zh/guides/permissions.md) | Agent 能做什么、什么时候会问你、各个 Agent 保证得了什么 |
+| [验收和审查](docs/zh/guides/verification.md) | 验收命令、项目依赖、让另一个 Agent 审查 |
+| [Windows 应用](docs/zh/guides/windows-app.md) | 安装、右下角的图标、更新、数据、卸载 |
+| [加一台电脑](docs/zh/guides/add-a-machine.md) | Linux、WSL 和 Windows |
+| [从手机或外面访问](docs/zh/guides/remote-access.md) | 手机、局域网、Tailscale 和 HTTPS |
+| [接入其他 Agent](docs/zh/guides/acp-agents.md) | OpenCode、WorkBuddy、DeepSeek Harness 等 |
+| [一个项目，几个地方的代码](docs/zh/guides/several-places.md) | 几个仓库和文件夹合成一个项目，一起交付 |
+| [GitHub 和其他 Git 网站](docs/zh/guides/connect-github.md) | 打开仓库、交付成 PR |
+| [查看文件](docs/zh/guides/preview-files.md) | 图片、文档、网页和 Office 文件 |
+| [定时开工](docs/zh/guides/scheduled-runs.md) | 到点自动开始一批任务 |
+| [几种做法都试试](docs/zh/guides/explorations.md) | 几个 Agent 用不同做法做同一件事，只合入你选的那个 |
+| [服务器和容器](docs/zh/guides/environments.md) | 让 Agent 在 SSH 主机、Docker 和 WSL 里运行命令 |
+| [隐私和数据](docs/zh/guides/privacy-and-data.md) | 什么会发到哪里、数据存在哪、怎么删掉 |
+| [升级与备份](docs/zh/guides/upgrade-and-backup.md) | 从 0.5 到 0.6、退回去、后台运行 |
 | [故障排查](docs/zh/guides/troubleshooting.md) | 常见问题、诊断包 |
-| [功能全书](docs/zh/reference/features.md) · [命令和参数](docs/zh/reference/cli.md) | 全部功能与命令行参考 |
+| [功能全书](docs/zh/reference/features.md) · [命令和参数](docs/zh/reference/cli.md) | 完整参考 |
 | [CHANGELOG](CHANGELOG.md) · [ROADMAP](docs/ROADMAP.md) | 更新记录与开发计划 |
 
 ## 参与开发
 
-见 [CONTRIBUTING.md](CONTRIBUTING.md)（英文）。问题请提交到 [Issues](https://github.com/BrainSwat/brainswat-beta/issues/new/choose)。
+见 [CONTRIBUTING.md](CONTRIBUTING.md) 和[架构说明](docs/architecture.md)（都是英文）。问题请提交到 [Issues](https://github.com/BrainSwat/brainswat-beta/issues/new/choose)。
 
 ## 许可证
 
-[Apache-2.0](LICENSE)。Studio 内含 [Geist](https://github.com/vercel/geist-font) 字体 v1.9.2（SIL Open Font License 1.1，[全文](src/ma_studio/static/fonts/OFL.txt)）和 Kazuhiko Arase 的 [qrcode-generator](src/ma_studio/static/js/vendor-qrcode.js)（MIT）。
+[Apache-2.0](LICENSE)。Studio 内含 [Geist](https://github.com/vercel/geist-font) 字体 v1.9.2（SIL Open Font License 1.1，[全文](src/ma_studio/static/fonts/OFL.txt)）和 Kazuhiko Arase 的 [qrcode-generator](src/ma_studio/static/js/vendor-qrcode.js)（MIT）。工作台还内含 [Noto Sans SC](https://github.com/notofonts/noto-cjk) 字体（SIL Open Font License 1.1），其余用到的软件包和许可证列在构建产物的 `assets/licenses.txt` 里。

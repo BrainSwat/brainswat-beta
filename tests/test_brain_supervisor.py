@@ -461,7 +461,7 @@ async def test_broker_worker_lifecycle(tmp_path, monkeypatch, fake_claude, execu
             register(sched, node_id, "mock")
             wrong_cli = await client.put(manage, json={"enabled": True})
             assert wrong_cli.status_code == 409
-            assert "Claude Code, Codex or AGY" in wrong_cli.json()["detail"]
+            assert "Claude Code, Codex, AGY or DeepSeek Harness" in wrong_cli.json()["detail"]
             register(sched, node_id, executor_type, "Resolved: /mock/bin/claude")
             started = await client.put(manage, json={"enabled": True})
             assert started.status_code == 200, started.text

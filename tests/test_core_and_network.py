@@ -392,6 +392,40 @@ class HeartbeatConflictCancelsExecutionTests(unittest.TestCase):
             asyncio.run(daemon._send_heartbeat("t-gone", "l", "EXECUTING_AGENT"))
             self.assertEqual(len(cancelled), 1)
 
+    def test_a_poll_ends_what_was_cancelled_without_waiting_for_a_heartbeat(self) -> None:
+        import asyncio
+        from dataclasses import replace
+
+        import httpx
+
+        from ma_core.config import WorkerConfig
+        from ma_worker.adapters.base import ExecutionHandle, ExecutionInvocation
+        from ma_worker.adapters.mock_adapter import MockAdapter
+        from ma_worker.daemon import WorkerDaemon
+
+        def respond(request: httpx.Request) -> httpx.Response:
+            return httpx.Response(200, json={"cancelled_leases": ["l-gone", "l-of-an-earlier-attempt"]})
+
+        async def poll(daemon) -> None:
+            await daemon.sync_remote_config_and_diagnostics()
+            await asyncio.gather(*daemon._background_tasks)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg = WorkerConfig(
+                node_id="node-a", broker_url="http://broker.test", local_root=root,
+                worker_token_ref="literal:tok", hmac_secret_ref="literal:hmac", allow_loopback_dev=True,
+            )
+            daemon = WorkerDaemon(cfg, adapters={"mock-1": MockAdapter("mock-1")}, transport=httpx.MockTransport(respond))
+            inv = ExecutionInvocation(
+                task_id="t", attempt_no=2, lease_id="l-gone", worktree_path=root, prompt_file=root / "p.md",
+                output_summary_path=root / "s.json", artifact_dir=root / "art",
+            )
+            for tid, lease in (("t-gone", "l-gone"), ("t-live", "l-live")):
+                daemon._active_handles[tid] = ExecutionHandle(tid, "mock-1", replace(inv, lease_id=lease))
+            asyncio.run(poll(daemon))
+            self.assertEqual({tid: h.cancelled for tid, h in daemon._active_handles.items()}, {"t-gone": True, "t-live": False})
+
 
 class ClaimReservesExecutorSlotTests(unittest.TestCase):
     """A claimed task holds its executor slot from the claim, not only once the executor process starts."""

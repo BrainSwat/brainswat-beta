@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import subprocess
 from pathlib import Path
+from unittest.mock import patch
 
 from helpers import make_report, passing_result, sample_task
 from test_invariants import PID, WORKER, InvariantTestCase
@@ -76,6 +77,45 @@ class CrossReviewTests(InvariantTestCase):
         bare = self.sched.config.bare_repos_dir / f"{PID}.git"
         self.assertEqual(subprocess.check_output(
             ["git", "-C", str(bare), "show", "agent/integration:src/core/a.py"], text=True), "x = 1\n")
+
+    def test_a_brain_accepts_its_own_agents_work_after_another_one_reviewed_it(self) -> None:
+        self.sched.set_cross_review(PID, [])
+        self.sched.create_brain("planner", "Planner", [PID])
+        self.sched.set_run_owner(self.run_id, "planner")
+        head = self.implement()["git"]["head_commit"]
+        turn = {"_brain_agent_id": lambda _: WORKER, "_turn_could_read_in_tx": lambda *_: True}
+        with patch.multiple(self.sched, **turn):
+            def asked() -> list[str]:
+                return [i["kind"] for i in self.sched.get_operator_inbox(PID)["items"]]
+
+            self.assertEqual(asked(), ["review"], "nobody else can accept it, so the operator is told at once")
+            with self.assertRaises(PolicyViolationError):  # the default: the operator accepts it
+                self.accept(brain_id="planner", actor_id="planner")
+            self.sched.update_brain_config("planner", self_approve_after_review=True)
+            self.assertEqual(asked(), ["review"], "no other agent is there to review it")
+            for left, items in ((0, ["review"]), (40, []), (None, [])):
+                windows = [{"name": "5h", "remaining_percent": left}]
+                online = {REVIEWER: [("linux", {"account": {"windows": windows}})]}
+                with patch.multiple(self.sched, _dispatch_targets=lambda *_: [WORKER, REVIEWER],
+                                    _online_executors_in_tx=lambda *_, online=online: online):
+                    self.assertEqual(asked(), items, left)
+            blocked = self.accept(brain_id="planner", actor_id="planner")
+            self.assertEqual((blocked["merged"], blocked["status"]), (False, "NEEDS_CROSS_REVIEW"))
+            self.run_review(head)
+            self.assertTrue(self.accept("review", brain_id="planner", actor_id="planner")["merged"])
+            self.assertTrue(self.accept(brain_id="planner", actor_id="planner")["merged"])
+
+    def test_the_operator_is_told_when_a_task_that_may_write_changed_nothing(self) -> None:
+        self.implement("impl")
+        self.submit("empty")
+        (claim,) = self.claim()
+        report = make_report(claim, idempotency_key="empty")
+        report["git"].update(
+            changed_files=[], diff_stats={"files_changed": 0, "total_additions": 0, "total_deletions": 0},
+        )
+        self.sched.submit_report(report)
+        items = {i["task_id"]: i.get("no_changes", False) for i in self.sched.get_operator_inbox(PID)["items"]}
+        self.assertEqual(items, {"impl": False, "empty": True})
 
     def test_blocking_findings_or_a_newer_head_do_not_count(self) -> None:
         head = self.implement()["git"]["head_commit"]

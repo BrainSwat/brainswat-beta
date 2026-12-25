@@ -16,7 +16,7 @@ from pathlib import Path
 
 import httpx
 from fastapi.testclient import TestClient
-from helpers import make_report, passing_result, sample_project_cfg, sample_task
+from helpers import NO_GAPS, make_report, passing_result, sample_project_cfg, sample_task
 
 from ma_broker.scheduling.common import ACTIONABLE_EVENT_TYPES
 from ma_broker.scheduling.inbox import BRAIN_RUN_ESCALATED_KINDS, INBOX_KIND_EVENTS, operator_sees
@@ -56,6 +56,7 @@ class InboxTestCase(unittest.TestCase):
     def register(self, *, windows: list[dict] | None = None, node_id: str = "node") -> None:
         executor: dict = {
             "agent_id": AGENT, "executor_type": "mock", "adapter_mode": "mock", "health": "READY",
+            "permission_gaps": NO_GAPS,
             "capabilities": ["code_edit"], "max_concurrency": 4, "current_load": 0,
         }
         if windows is not None:
@@ -424,6 +425,22 @@ class BrainRunRuleTests(InboxTestCase):
 
 
 class InboxRouteTests(InboxTestCase):
+    def test_the_totals_name_every_project_where_something_waits(self) -> None:
+        self.sched.register_project(sample_project_cfg("quiet"))
+        with TestClient(self.app, client=("127.0.0.1", 1)) as client:
+            self.assertEqual(client.get("/api/live/inbox-totals").json(), {"projects": {}})
+            self.submit("t1")
+            self.report(self.claim(), "r1")
+            # A paused agent is said in every project's own inbox, and belongs to none of them.
+            with self.sched.storage.transaction() as conn:
+                conn.execute("INSERT INTO executor_recovery (node_id, agent_id, paused_reason, paused_at) VALUES ('node', ?, 'x', ?)",
+                             (AGENT, utc_now_iso()))
+            self.assertEqual(self.sched.get_operator_inbox("quiet")["total"], 1)
+            self.assertEqual(client.get("/api/live/inbox-totals").json(), {"projects": {PID: 1}})
+            with self.sched.storage.transaction() as conn:
+                conn.execute("UPDATE projects SET archived_at = ? WHERE project_id = ?", (utc_now_iso(), PID))
+            self.assertEqual(client.get("/api/live/inbox-totals").json(), {"projects": {}})
+
     def test_resume_executor_from_inbox(self) -> None:
         self.register()
         run_id = self.make_brain_run()
@@ -483,6 +500,10 @@ class InboxRouteTests(InboxTestCase):
         self.sched.reply_from_brain(BRAIN, PID, "hello", run_id=brain_run)
         operator_run = self.sched.create_or_update_run(project_id=PID, title="Queue", goal="q")["run_id"]
         self.submit("o1", run_id=operator_run)  # node offline (no live node)
+        self.sched.submit_task_dag(project_id=PID, run_id=operator_run, tasks=[{
+            **sample_task(project_id=PID, run_id=operator_run, task_id="o2", title="Title o2", target_agent=AGENT),
+            "permission_level": "full",
+        }])
 
     def test_every_action_names_an_existing_live_route(self) -> None:
         self._populate()
@@ -490,7 +511,7 @@ class InboxRouteTests(InboxTestCase):
         kinds = {item["kind"] for item in result["items"]}
         self.assertLessEqual(
             {"review", "needs_decision", "merge_conflict", "failed_exhausted", "run_paused", "awaiting_approval",
-             "brain_message", "node_offline"},
+             "brain_message", "node_offline", "permission"},
             kinds,
         )
         self.assertEqual(result["total"], len(result["items"]))
@@ -499,7 +520,7 @@ class InboxRouteTests(InboxTestCase):
         wake_action = {"id": "x", "method": "POST", "path": f"/api/live/brains/{BRAIN}/wake"}  # brain_stalled (B65)
         actions = [a for item in result["items"] for a in item["actions"]] + [quota_action, stalled_action, wake_action]
         for item in result["items"]:
-            self.assertTrue(1 <= len(item["actions"]) <= 2, item)
+            self.assertTrue(1 <= len(item["actions"]) <= (3 if item["kind"] == "permission" else 2), item)
         routes = [r for r in self.app.routes if getattr(r, "path", "").startswith("/api/live/")]
         for action in actions:
             self.assertTrue(action["path"].startswith("/api/live/"), action)

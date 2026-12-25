@@ -3,25 +3,12 @@
 from __future__ import annotations
 
 import argparse
-import shlex
 import sys
 
 from ma_core import service
 from ma_core.config import BrokerConfig
 from ma_core.operator_auth import operator_login_url
 from ma_core.security import SecretResolutionError, resolve_secret_ref
-
-
-def service_serve_args(name: str) -> list[str] | None:
-    """The `bswat serve` options the installed background service runs with (the reverse of `service.render_unit`)."""
-    path = service.unit_path(name)
-    if not path.is_file():
-        return None
-    for line in path.read_text(encoding="utf-8").splitlines():
-        if line.startswith("ExecStart="):
-            words = [word.replace("$$", "$").replace("%%", "%") for word in shlex.split(line.partition("=")[2])]
-            return words[words.index("serve") + 1:] if "serve" in words else None
-    return None
 
 
 def _token(cfg: BrokerConfig, *, own_env: bool) -> str | None:
@@ -50,7 +37,7 @@ def main(argv: list[str]) -> int:
     )
     parser.add_argument("--name", default=service.DEFAULT_NAME, help="Service name (default: bswat)")
     args, given = parser.parse_known_args(argv)
-    installed = None if given else service_serve_args(args.name)
+    installed = None if given else service.installed_serve_args(args.name)
     cfg = resolve_config(parse_serve_args(installed if installed is not None else given))
     url = (cfg.public_url or self_url(cfg)).rstrip("/")
     if not cfg.db_path.is_file():

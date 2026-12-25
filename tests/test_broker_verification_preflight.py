@@ -5,7 +5,7 @@ from __future__ import annotations
 import time
 
 import pytest
-from helpers import make_report, passing_result, sample_project_cfg, sample_task
+from helpers import NO_GAPS, make_report, passing_result, sample_project_cfg, sample_task
 
 from ma_broker.scheduler import BrokerScheduler
 from ma_broker.scheduling.brains import BrainOwnershipError
@@ -42,6 +42,7 @@ def register(scheduler, node_id, host_os, *, agent_id=AGENT, **fields):
             "agent_id": agent_id,
             "executor_type": "mock",
             "adapter_mode": "mock",
+            "permission_gaps": NO_GAPS,
             "health": "READY",
             "capabilities": [],
             "max_concurrency": 1,

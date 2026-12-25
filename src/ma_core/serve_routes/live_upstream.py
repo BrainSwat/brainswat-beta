@@ -59,7 +59,7 @@ def run_with_credential(
 
 
 def register_live_upstream_routes(app: FastAPI, *, cfg: BrokerConfig, sched: BrokerScheduler) -> None:
-    jobs = LandJobs()
+    jobs = app.state.upstream_jobs = LandJobs()
     app.state.upstream_jobs = jobs
 
     def start_job(project_id: str, action: str, work: Callable[[Callable[[str], None], Callable[..., Any]], dict[str, Any]]) -> dict[str, Any]:
@@ -295,9 +295,8 @@ def register_live_upstream_routes(app: FastAPI, *, cfg: BrokerConfig, sched: Bro
 
         def work(progress: Callable[[str], None], on_loop: Callable[..., Any]) -> dict[str, Any]:
             pushed = run_with_credential(sched, upstream["host"], project_id, lambda credential: push(progress, credential))
-            if pushed["outcome"] == "pushed":
-                on_loop(sched.record_upstream_push, project_id, pushed)
             if pushed["outcome"] in ("pushed", "up_to_date"):
+                on_loop(sched.record_upstream_push, project_id, pushed)
                 return pushed
             outcome = {"push_rejected": "rejected", "refused": "refused"}.get(pushed["outcome"], "failed")
             return {"outcome": outcome, "code": pushed["outcome"], "message": pushed["reason"], "branch": target, "commit": commit}

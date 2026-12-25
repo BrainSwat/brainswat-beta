@@ -11,6 +11,18 @@ EXPORT_BRANCH = "agent/integration"
 EXPORT_REF = f"refs/heads/{EXPORT_BRANCH}"
 
 
+def exported_commit(source_path: str | Path) -> str | None:
+    """The commit the source repository's own integration branch is at, as an earlier export left it."""
+    try:
+        read = subprocess.run(
+            ["git", "-C", str(source_path), "rev-parse", "--verify", "--quiet", f"{EXPORT_REF}^{{commit}}"],
+            capture_output=True, text=True, encoding="utf-8", errors="replace", check=False, timeout=20,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    return read.stdout.strip() or None if read.returncode == 0 else None
+
+
 class IntegrationExportError(Exception):
     pass
 

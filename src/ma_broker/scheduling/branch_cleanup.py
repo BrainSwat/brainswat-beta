@@ -5,7 +5,7 @@ The rules, decided by the operator on 2026-12-12:
 - A merged task's branches go once the merge is final and what they showed can still be read on the integration
   branch: the task is ACCEPTED, no merge check is open for it, the Brain has reviewed an auto-merge, and no open
   review task points at it. Each branch must be reachable from the integration branch, or the task's own merge commit
-  (recorded at acceptance, or found by its `[task:<id>]` subject) must be, as after a squash merge. Branches of the
+  (recorded at acceptance, or found by the task named in it) must be, as after a squash merge. Branches of the
   task's earlier attempts go with it. Read-only tasks merge nothing and go under the same conditions.
 - A task that failed, was cancelled or was dropped keeps its branches for 7 days after it ended; retrying it reopens
   the task and restarts that clock.
@@ -112,13 +112,15 @@ class BranchCleanupMixin:
         open_checks = ", ".join("?" for _ in OPEN_MERGE_CHECK_STATUSES)
         return self.storage.query_all(
             f"""
+            WITH open_tasks AS (  -- once for the project, not once for each of its branches
+                SELECT json_extract(spec_json, '$.base_from_task') AS continues,
+                       json_extract(spec_json, '$.review_of.task_id') AS reviews
+                FROM tasks WHERE project_id = ? AND status NOT IN ({terminal})
+            )
             SELECT l.worktree_branch, t.task_id, t.status, t.updated_at, t.merge_commit, t.spec_json,
                    COALESCE(json_extract(t.spec_json, '$.explore'), 0) AS explore,
                    (SELECT p.archived_at FROM projects p WHERE p.project_id = t.project_id) AS archived_at,
-                   EXISTS (
-                     SELECT 1 FROM tasks c WHERE c.project_id = t.project_id AND c.status NOT IN ({terminal})
-                       AND json_extract(c.spec_json, '$.base_from_task') = t.task_id
-                   ) AS continued,
+                   t.task_id IN (SELECT continues FROM open_tasks WHERE continues IS NOT NULL) AS continued,
                    EXISTS (SELECT 1 FROM leases a WHERE a.task_id = t.task_id AND a.status = 'ACTIVE') AS leased,
                    EXISTS (
                      SELECT 1 FROM runs u WHERE u.run_id = t.run_id AND u.status = 'PAUSED_CIRCUIT_OPEN'
@@ -130,16 +132,13 @@ class BranchCleanupMixin:
                      SELECT json_extract(e.event_json, '$.payload.auto_merged_unreviewed') FROM events e
                      WHERE e.task_id = t.task_id AND e.event_type = 'task.accepted' ORDER BY e.seq DESC LIMIT 1
                    ), 0) AS unreviewed,
-                   EXISTS (
-                     SELECT 1 FROM tasks r WHERE r.project_id = t.project_id AND r.status NOT IN ({terminal})
-                       AND json_extract(r.spec_json, '$.review_of.task_id') = t.task_id
-                   ) AS reviewing
+                   t.task_id IN (SELECT reviews FROM open_tasks WHERE reviews IS NOT NULL) AS reviewing
             FROM leases l JOIN tasks t ON t.task_id = l.task_id
             WHERE t.project_id = ? AND l.worktree_branch IS NOT NULL AND l.branch_deleted_at IS NULL
             GROUP BY t.task_id, l.worktree_branch
             ORDER BY t.task_id, l.worktree_branch
             """,
-            (*TERMINAL_TASK_STATUSES, *OPEN_MERGE_CHECK_STATUSES, *TERMINAL_TASK_STATUSES, project_id),
+            (project_id, *TERMINAL_TASK_STATUSES, *OPEN_MERGE_CHECK_STATUSES, project_id),
         )
 
     def _sweep_project_branches(self, project_id: str, config_json: str, now: float, *, dry_run: bool) -> Counter:

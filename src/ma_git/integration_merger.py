@@ -7,6 +7,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Iterable
 
+from ma_git.commit_text import AUTHOR, commit_message
 from ma_git.git_http_gateway import configure_cross_platform_git_repo
 
 
@@ -97,14 +98,14 @@ def accept_and_merge_branch(
     if verify_ref.returncode != 0:
         return MergeOutcome(merged=False, error_message=f"Task branch '{remote_task_ref}' not found in bare repo")
 
-    commit_msg = f"[task:{task_id}][worker:{agent_id}] {title}"
+    commit_msg = commit_message(title, task_id=task_id, agent_id=agent_id)
     if merge_strategy == "squash":
         merge_res = _git(clone_dir, "merge", "--squash", remote_task_ref)
         if merge_res.returncode == 0:
             commit_res = _git(
                 clone_dir,
                 "-c",
-                "user.name=MA Brain",
+                f"user.name={AUTHOR}",
                 "-c",
                 "user.email=brain@multi-agent.local",
                 "commit",
@@ -117,7 +118,7 @@ def accept_and_merge_branch(
         merge_res = _git(
             clone_dir,
             "-c",
-            "user.name=MA Brain",
+            f"user.name={AUTHOR}",
             "-c",
             "user.email=brain@multi-agent.local",
             "merge",

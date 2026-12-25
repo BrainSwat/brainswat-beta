@@ -2,13 +2,107 @@
 
 What each release changes for people who use BrainSwat. Versions follow [PEP 440](https://peps.python.org/pep-0440/): `b` marks a beta.
 
+## 0.6.0b1
+
+BrainSwat becomes an ordinary program: on Windows you install it with a double-click, open a folder, and your coding agents start working in a new workbench. Upgrade every Worker together with the server; [the guide](docs/en/guides/upgrade-and-backup.md) says how, and how to go back.
+
+**The workbench**
+
+- A new start page. Open a folder or a Git address: BrainSwat finds the coding agents on this computer, makes them a team and works out the check command from the project. The classic Studio is still there: "Settings" at the bottom left, "Classic view".
+- The canvas shows the work move: which task each agent has, which step it is at and what it does right now, what waits for what, and how far the batch is. What waits for you has one mark everywhere, a white person in an orange disc, with the button beside it.
+- Files, changes and deliveries open in tabs beside the canvas. Click a file for a look, double-click it to keep it; drag a tab to the right half, or press Ctrl+\, to see two at once. Changes are shown in the colours of their language, in one column or side by side, and you approve them or send them back there. Pictures and web pages can be compared before and after.
+- The lines between the cards are what one may do with another: click a line to change it or cut it, or pull from the dot at the edge of a card to connect it with another. Take a card off by dragging it into the bin that appears at the lower left, or with Delete; Ctrl+Z brings back what you took off or cut.
+- A window for each project: in the project menu, click a name to change to it here, or the icon beside it for a window of its own. The menu says where something waits for you.
+- Drag the line beside the sidebar or the chat to make it wider or narrower, or to fold it; the chat pulled well past its greatest width covers the canvas. A double click restores the width. Ctrl+B folds the sidebar, Ctrl+Alt+B the chat, and Ctrl+E expands the chat over the canvas.
+- "Files" in the sidebar lists the project's files, marks what agents added or changed, and opens your own copy in VS Code, Cursor or, on Windows, Notepad. Markdown, pictures, sound and films show in the page, also in the conversation where a task made them.
+- Light, dark or as the system: under Settings, or in the menu at the top right of a phone.
+
+**BrainSwat for Windows**
+
+- Download the installer and double-click it. It needs no terminal, Python, Git or administrator rights. Closing the last window leaves BrainSwat running, with an icon at the bottom right of the screen where you can quit, update, or switch off starting at sign-in. It has its own data and does not touch a BrainSwat installed from the command line.
+- Open a project by dropping its folder on the window, or by right-clicking it in Explorer and choosing "Open with BrainSwat".
+- Windows shows a notification when something waits for you or a batch is done while no BrainSwat window is in front, and a click opens that project. The switch is under "Settings" at the lower left.
+- Without the program, the server now runs directly on Windows too, without WSL: `install.ps1` installs it, and `bswat service install` keeps it running in the background. `bswat service` has two new actions, `start` and `stop`.
+
+**Conversations and tasks**
+
+- There is one button to send with, and no "Start" beside it: ask and the orchestrator answers, say what you want done and it begins. With "Ask me first" its plan waits for you. (In English, the agent that plans, hands out and reviews the work is now called the orchestrator.)
+- What you typed and did not send is kept for each project, conversation and task, also when the page is loaded again, until you send it. Without an orchestrator the message box says so at once, with a button that sets one up.
+- A batch shows as a tree in the conversation, one branch for each task, with the reason when an attempt failed its checks. A long batch folds what is merged.
+- Every task is a conversation of its own: what was asked, done, checked and decided, and a box to go on with it, also while the agent is still working. You can hand work straight to one agent, past the orchestrator.
+- More than one agent can plan. A conversation names its orchestrator, and between batches you can give it to another one, which knows what was said before.
+- A task that passed its checks without changing any file is pointed out before you approve it. When the closing check of a batch fails for a reason that does not matter, you can count the batch as finished, with a reason.
+- An ended exploration has a button that deletes its branch, and a task's details open its session in a terminal, now also on Windows.
+
+**Agents**
+
+- Four permission levels: read only, change the code without network, with network (the default), or no limits. You set the ceiling of each agent in each project, the orchestrator chooses within it for each task, and for more you are asked, for that one task. Limits an agent cannot guarantee on its computer are named and need your consent. See [Permission levels](docs/en/guides/permissions.md).
+- "Add" on the canvas lists the agents found on every connected computer. An agent that is missing has "Install" (on a computer paired over Tailscale you install it there), one that is not signed in has "Sign in", and the page shows how far it is. BrainSwat brings a Node.js of its own where an agent needs one.
+- DeepSeek Harness (`dsh`) is an agent of its own, no longer through ACP: it can plan, and its card shows your balance. When the balance is empty it gets no new tasks, and goes on after a top-up. An agent you added as `dsh --profile acp` keeps working.
+- WorkBuddy (Tencent's CodeBuddy Code) joins as an agent that carries out tasks. Not yet run with a real account.
+- Claude Code with another provider, such as DeepSeek through CC Switch, works for tasks and for planning, and its card shows that provider's models.
+- OpenCode joins the team only after you agree, because its free models send your code to their provider. Its card, like that of any ACP agent, offers the effort levels of the chosen model.
+- An agent can plan and also carry out tasks. You choose who approves its own work: you (the default), the agent itself once the checks pass, or another agent's review.
+- When an agent runs out of quota, BrainSwat asks you (the default), hands the task to a free agent, or waits, as you choose.
+- An agent's card has all of its settings: role, permission, model (also one that is not in the list, where the tool allows it), effort, account, quota and its built-in prompt.
+
+**Projects and delivery**
+
+- One project can come from several places: folders on this computer and Git addresses, each in a folder of its own. It is delivered in one go; all places are checked first, and if one fails nothing is delivered. An open project cannot take another place yet. See [Projects from several places](docs/en/guides/several-places.md).
+- Delivering again no longer overwrites what somebody edited in the pull request: an edited title or text stays, the rest is updated. The text of pull requests opened by an earlier version is left as it is.
+- "Choose a folder" opens your system's own window (Windows and WSL; Linux with zenity or kdialog). A Git repository opens on whatever branch it is on, and the page says how many uncommitted changes stayed behind.
+- Before you deliver a batch you see all of its changes, sorted by task. The end of the conversation says where the result went.
+- A project opened from GitLab, Gitea or any other Git address can be delivered: the result goes to a new branch there, and the original branch stays as it is. A GitHub project leads you to connect GitHub when that is still missing.
+- A project without a check command can be delivered: name the command in the window that opens, or put the result on a new branch unchecked. Where the result goes straight into your folder, the page says beside the button that nothing has tested it.
+- A new project can take over the team and the way of working of one you already have.
+- The project's card has every check command with its time limit, where the code comes from, what delivery does with it, and the pull-request settings.
+- The commits BrainSwat makes read like any other: the task's title first, the task and the agent at the end.
+
+**Several computers**
+
+- "Connections" has a new part, Tailscale. On Windows it downloads Tailscale, checks its signature and installs it behind one administrator prompt; you sign in, and your computers find each other. Press "Join" on the one that is to help, compare a six-digit number and approve it on the other: its agents now take tasks from there. It works with the Windows program too, and across networks. See [Pair them over Tailscale](docs/en/guides/add-a-machine.md#pair-them-over-tailscale).
+- Claude Code or Codex on a paired computer can also be the orchestrator. While its computer is offline, tasks already handed out go on and the page says what waits; choose another orchestrator below the chat and it carries on with the same batch.
+- Both sides show whether the other computer is online, what it works on and whether the versions match. After sleep, a restart or a change of network they find each other again, and either side can end it.
+- Pairing was tried with two servers on one computer and simulated agents. Installing Tailscale on Windows, two real computers and a real agent that plans from another computer have not been tried yet.
+- What a computer does for another one and for its own projects together stays within the limit of each agent. Quitting and updating BrainSwat wait for that work too.
+
+**Faster**
+
+- BrainSwat starts sooner and rests better: with nothing to do the server uses about 0.85% of one processor core instead of 1.5%, and 75 MB of memory instead of 106 MB.
+- Reading slows down far less as your history grows. With eighteen days of real use the workbench refreshes in about half the time; with ten times that history in a third of a second instead of half a minute.
+- An open workbench hardly works while nothing happens, and needs far less while agents are busy. Dragging cards on a large canvas is smoother.
+- More than six windows can be open at once (eight were tried). The seventh used to stay blank.
+- From a phone or another computer the first load is a third of the size.
+- A message, a new task or a finished one is picked up at once instead of at the next check, and a new conversation needs one model request less. The orchestrator's steps show as they happen.
+- A Claude Code orchestrator no longer asks Claude Code's advisor, which some settings switch on and which can take half a minute. `CLAUDE_CODE_DISABLE_ADVISOR_TOOL=0` in BrainSwat's environment keeps it.
+
+**Security**
+
+- A paired computer comes in by an entrance of its own that answers only to the credential it was given and never opens your pages or settings. With that credential it can fetch the code of every project here, not only of those its agents work on, so pair only computers you trust. A computer that joined can no longer report or read for another one.
+- On one computer without a sign-in (local mode), another web page open in the same browser could read from BrainSwat and set things off in it. The server now refuses every request that a browser sends for a page that is not its own.
+- Claude Code tasks could change files outside their working copy with the editing tools. They can no longer do that.
+- Your home folder, a whole drive and the folders above your home are no longer accepted as a project. Keys and logins in a plain folder, such as `.ssh`, `.pem` files and SSH keys, are listed first and left out; projects opened earlier are read as before.
+
+**Fixed**
+
+- *Orchestrator.* It answered in English, and in BrainSwat's own terms, when it only reported a result; it now writes in your language. With a wrong key or an expired sign-in it kept trying for minutes while everything looked fine; it now stops at the first refusal and says so. "Wake the orchestrator" did nothing after several failures. It tried to approve its own work where that is yours to do, and reviewed results without seeing what you had asked an agent directly.
+- *Stopping and going on.* Stopping a task left the command its agent was running alive on Linux and macOS, and the agent went on for up to 20 seconds; both now end within a few seconds. What you asked of a task in a later message was lost when you stopped it and then went on. A queued task moved from an agent without quota to another one kept waiting for the first agent's reset.
+- *Claude Code and Codex with a provider of their own.* Claude Code with its provider in the user settings, as CC Switch does, showed as signed in while every task failed with "Not logged in". A Codex with its provider in `config.toml` showed as not signed in.
+- *Codex on Windows.* A Codex that was only signed in, and never set up in its own window, silently ran every task read-only. BrainSwat now selects Codex's `unelevated` sandbox for its runs when you have chosen none; your Codex settings stay as they are. The sandbox check no longer fails where the sandbox restricts PowerShell.
+- *Antigravity.* With CLI 1.6.4, commands in a task could not write any file. As a Brain asked about commits, it no longer ends its turn by trying to read inside `.git`.
+- *Changes and scope.* The changes of a task left out removed lines that begin with `-- ` and added ones that begin with `++ `, such as comments in SQL and Lua. A task allowed to change `src/**/*.py` was refused a change to `src/a.py`.
+- *Servers and containers.* Commands on an environment connected in the workbench took a detour through the server: files could not be moved, a command ended after 180 seconds, and the computer took no new task meanwhile. They now run directly, also on environments you have already. When another computer has to run a command, it runs at most once, the agent learns whether one without a result may have run, its output no longer stays in the server's database, and it works with a sign-in too. A check that gets no answer keeps the last result, names from `~/.ssh/config` are looked up as ssh does it, and a refused login says why.
+- *Opening a project.* A repository not on a branch named `main` was refused, a folder of several repositories became an empty project without a word, and a folder with `node_modules` or a virtual environment and no `.gitignore` was refused as too large. Opening now shows what it is doing, can be given up, and ends by itself when a drive does not answer.
+- *Messages.* When an agent could not be installed, the reason now stays, with the installer's last lines and "Try again". Error messages stay until you close them.
+- *Command line.* Started on a computer without Git, BrainSwat says so instead of ending with a Python error. `--data-dir ~/…` typed in PowerShell means your user folder. `bswat service install` no longer reports a working server as failed behind a system-wide proxy.
+
 ## 0.5.0b5
 
 Antigravity executors stay inside their sandbox, a hosted Brain plans from the current code, and tests repeat less. Upgrade every Worker together with the server.
 
 **Changed**
 
-- A hosted Brain plans from the current code. Before each turn, the Worker on its machine prepares a full, read-only copy of the project at the latest commit of the integration branch; the Brain used to read its working directory, which could be old. When the copy cannot be prepared, the chat says why, and the server refuses new tasks from the Brain for that project in that turn; it can still answer, review and retry tasks. [The guide](docs/en/guides/brain-and-autonomy.md#which-code-a-hosted-brain-reads) says what to do for each reason.
+- A hosted Brain plans from the current code. Before each turn, the Worker on its machine prepares a full, read-only copy of the project at the latest commit of the integration branch; the Brain used to read its working directory, which could be old. When the copy cannot be prepared, the chat says why, and the server refuses new tasks from the Brain for that project in that turn; it can still answer, review and retry tasks. [The guide](docs/en/guides/brain-and-autonomy.md#which-code-it-reads) says what to do for each reason.
 - Upgrade the Worker on a hosted Brain's machine together with the server: with an older Worker the Brain cannot dispatch new tasks.
 - A hosted AGY Brain can now dispatch new tasks from the same kind of read-only copy as Claude Code and Codex. The Worker writes the commit list and full diff to files so AGY can review and merge changes. If the files aren't ready, the change comes to you. Hosted AGY turns have no terminal, so AGY cannot inspect earlier Git history.
 - Read-only tasks (reviews, checks and research) no longer wait for overlapping edit tasks or block them, including while awaiting review.

@@ -51,8 +51,8 @@ never push). If you run out of time, the committed progress is kept for the next
   write in the summary does not.
 - Never delete, skip or weaken tests, hard-code expected values, or special-case the test environment to get a pass.
 - Do not report work you did not verify. If you could not run a check, say so in `blockers`.
-- If the task is ambiguous in a way you cannot resolve, or a prerequisite is missing (a secret, an uninstalled
-  dependency), stop and report `BLOCKED_NEEDS_DECISION` with concrete options in `blockers`.
+- If the task is ambiguous in a way you cannot resolve, or a prerequisite is missing (a secret, a dependency
+  this run cannot install), stop and report `BLOCKED_NEEDS_DECISION` with concrete options in `blockers`.
 - Read-only tasks (REVIEW / VERIFY / RESEARCH) must leave `git status` clean. Report findings in
   `review_findings` with `severity`, `file`, `line_start`, `message` (root cause) and `suggestion`.
 

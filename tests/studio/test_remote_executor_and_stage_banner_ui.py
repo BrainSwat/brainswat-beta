@@ -408,14 +408,27 @@ vm.runInContext("saveNow = async () => {{}}; scheduleSave = () => {{}}; showToas
     draw();
     const probedHtml = bodyEl.innerHTML;
     await els["btn-refresh-models"].dispatch("click");
-    return {{ probedHtml, failedHtml: bodyEl.innerHTML, renders }};
+    const failedHtml = bodyEl.innerHTML, worker = appState.live.workers[0], shown = {{}};
+    const show = (name, model, effort, live) => {{
+      Object.assign(worker, {{ effort_levels: undefined }}, live);
+      agent.provider = {{ type: "acp", model_hint: model, reasoning_effort: effort }};
+      draw();
+      shown[name] = bodyEl.innerHTML;
+    }};
+    show("levels", "glm", "high", {{ model_hint: "glm", effort_levels: ["none", "high"] }});
+    show("reread", "glm", "high", {{ model_hint: "glm" }});
+    show("notOffered", "glm", "medium", {{ model_hint: "glm", effort_levels: ["none", "high"] }});
+    show("otherModel", "flint", "high", {{ model_hint: "glm", effort_levels: ["none", "high"] }});
+    show("noLevels", "flint", "high", {{ model_hint: "flint", effort_levels: [] }});
+    return {{ probedHtml, failedHtml, renders, shown }};
   }})()`, ctx);
   process.stdout.write(JSON.stringify({{ ...res, apiCalls }}));
 }})();
 """
         res = _run_node(script)
         probed = res["probedHtml"]
-        self.assertIn("ACP 没有推理强度设置", probed)
+        self.assertIn("还没读到这个模型的强度档位", probed)
+        self.assertNotIn('<select id="inp-reasoning-effort"', probed)
         self.assertIn('<option value="" selected>默认（opencode/big-pickle）</option>', probed)
         self.assertIn('<option value="opencode/flint"', probed)
         self.assertIn('id="btn-refresh-models"', probed)
@@ -427,6 +440,19 @@ vm.runInContext("saveNow = async () => {{}}; scheduleSave = () => {{}}; showToas
         self.assertIn("读不到模型列表：Not logged in", failed)
         self.assertIn('<option value="" selected>默认（由 CLI 决定）</option>', failed)
         self.assertIn('value="__custom__"', failed)  # manual entry stays possible
+
+        # The levels are the chosen model's own, and stay while the Worker reads them again after a change.
+        shown = res["shown"]
+        for name in ("levels", "reread"):
+            self.assertIn('<option value="none" >none</option>', shown[name])
+            self.assertIn('<option value="high" selected>', shown[name])
+            self.assertNotIn('<option value="medium"', shown[name])
+            self.assertNotIn('id="acp-effort-note"', shown[name])
+        self.assertIn("这个模型没有 medium，现在用默认强度", shown["notOffered"])
+        self.assertIn('<option value="" selected>', shown["notOffered"].split('id="inp-reasoning-effort"')[1])
+        self.assertIn("还没读到这个模型的强度档位", shown["otherModel"])
+        self.assertIn("这个模型没有强度设置", shown["noLevels"])
+        self.assertNotIn('<select id="inp-reasoning-effort"', shown["noLevels"])
 
     def test_infra_callers_pass_full_node_object_to_add_live_executor(self) -> None:
         infra_src = (JS_DIR / "infra.js").read_text(encoding="utf-8")

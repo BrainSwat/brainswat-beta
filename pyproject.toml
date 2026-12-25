@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "brainswat"
-version = "0.5.0b5"
+version = "0.6.0b1"
 description = "BrainSwat: a Brain-led squad of coding agents across your machines. Cross-machine multi-agent orchestration framework with Tailscale split-tunnel verification, Git Smart HTTP sync, MCP brain control plane, and Visual Topology Studio."
 readme = "README.md"
 license = "Apache-2.0"
@@ -47,8 +47,8 @@ where = ["src"]
 # F3: everything read at runtime ships in the wheel.
 [tool.setuptools.package-data]
 ma_core = ["schemas/*.json", "project_template.json"]
-ma_worker = ["templates/*.md"]
-ma_studio = ["static/*.html", "static/*.css", "static/js/*.js", "static/fonts/*", "static/brand/*.svg"]
+ma_worker = ["templates/*.md", "*.mjs"]
+ma_studio = ["static/*.html", "static/*.css", "static/js/*.js", "static/app/*.html", "static/app/assets/*", "static/fonts/*", "static/brand/*.svg"]
 
 [tool.pytest.ini_options]
 pythonpath = ["src"]

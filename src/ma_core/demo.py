@@ -409,12 +409,14 @@ def _serve(args: argparse.Namespace, data_dir: Path, state: dict[str, Any]) -> i
             server.should_exit = True
             return
         _say()
-        _say(f"Done. Look at the run in the Studio: {base_url}")
+        # The workbench follows the agents on a project's canvas, and the demo has none there; the classic view lists the run.
+        _say(f"Done. The run, its task and the checks: {base_url}/index.html")
+        _say("For a project of your own: stop this one and run `bswat serve`.")
         removes = args.data_dir is None and not args.keep
         _say("The server keeps running; press Ctrl-C to stop it" + (" and remove the data directory." if removes else "."))
         if not args.no_browser:
             try:
-                webbrowser.open(base_url)
+                webbrowser.open(f"{base_url}/index.html")
             except Exception:
                 pass
 

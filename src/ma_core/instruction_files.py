@@ -11,12 +11,16 @@ import re
 
 # The file each CLI loads from its working directory on its own. Claude gets the `.local` variant so the block
 # never lands in a checked-in CLAUDE.md; AGY (verified 2026-12-05) reads both AGENTS.md and GEMINI.md, and GEMINI.md
-# leaves a project's own AGENTS.md alone. OpenCode (an ACP agent) reads AGENTS.md.
+# leaves a project's own AGENTS.md alone. OpenCode (an ACP agent) reads AGENTS.md. DeepSeek Harness reads AGENTS.md and
+# AGENTS.local.md (verified with 0.3.0-rc.4). WorkBuddy's command line, `codebuddy`, reads AGENTS.md and CODEBUDDY.local.md
+# (verified with 2.191.6).
 INSTRUCTION_FILE_BY_CLI = {
     "claude": "CLAUDE.local.md",
     "codex": "AGENTS.md",
     "agy": "GEMINI.md",
     "opencode": "AGENTS.md",
+    "dsh": "AGENTS.local.md",
+    "codebuddy": "CODEBUDDY.local.md",
 }
 
 # A Worker that can remove such a block from a file (`remove_instructions` diagnostic).
@@ -45,13 +49,15 @@ BEGIN_RE = re.compile(r"<!--\s*MA:TOPOLOGY:BEGIN\b[^>]*-->")
 END_RE = re.compile(r"<!--\s*MA:TOPOLOGY:END\s*-->")
 
 
+def cli_name(cli: str | None) -> str:
+    """The program a CLI name or path names: `codebuddy` for `C:\\npm\\codebuddy.cmd`."""
+    return re.sub(r"\.(?:exe|cmd)$", "", re.split(r"[\\/]", str(cli or "").strip())[-1].lower())
+
+
 def instruction_file_for_cli(cli: str | None) -> str | None:
     """Instruction file for a CLI name or binary path (`claude`, `/usr/bin/codex`, ...); None when unknown."""
-    name = re.split(r"[\\/]", str(cli or "").strip())[-1].lower()
-    name = name[:-4] if name.endswith(".exe") else name
-    if name == "claude_code":
-        name = "claude"
-    return INSTRUCTION_FILE_BY_CLI.get(name)
+    name = cli_name(cli)
+    return INSTRUCTION_FILE_BY_CLI.get("claude" if name == "claude_code" else name)
 
 
 def valid_instruction_filename(name: str | None) -> bool:

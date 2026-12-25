@@ -1,6 +1,6 @@
 # Good First Tasks
 
-This page lists self-contained tasks for first-time contributors (human or coding agent) that can be completed on one machine without any paid agent CLI subscription. Before you start, read [CONTRIBUTING.md](../CONTRIBUTING.md) for environment setup, the seven invariants, test conventions, and pull request requirements. Each card is written to stand on its own; the ROADMAP ID in parentheses is just a cross-reference.
+This page lists self-contained tasks for first-time contributors (human or coding agent) that can be completed on one machine without any paid agent CLI subscription. Before you start, read [CONTRIBUTING.md](../CONTRIBUTING.md) for environment setup, the seven invariants, test conventions, and pull request requirements; [architecture.md](architecture.md) says how the parts fit together. Each card is written to stand on its own; the ROADMAP ID in parentheses is just a cross-reference.
 
 ---
 
@@ -38,6 +38,7 @@ This page lists self-contained tasks for first-time contributors (human or codin
 - **Done when**:
   - A helper in `src/ma_worker/project_prepare.py` detects whether the worktree's changes since the last prepare run touch any of the default dependency manifest/lockfile patterns.
   - `_verify_task()` in `src/ma_worker/daemon.py` re-runs `_prepare_project()` before `harness.run_checks()` when a dependency file changed, and skips re-running prepare when only ordinary source/test files changed.
+  - The sentence in `docs/en/guides/verification.md` and `docs/zh/guides/verification.md` that says the environment is not prepared again during a task is corrected.
   - A failed re-prepare surfaces as a failed `prepare: ...` verification result (matching the existing deferred-prepare path) so the executor can fix it in a fix round.
   - Tests in `tests/test_f59_project_prepare.py` cover both cases (manifest edited -> prepare re-runs; normal file edited -> prepare does not re-run) and would fail if the change were reverted.
   - These checks pass:
@@ -49,6 +50,7 @@ This page lists self-contained tasks for first-time contributors (human or codin
   - `src/ma_worker/project_prepare.py`
   - `src/ma_worker/daemon.py`
   - `tests/test_f59_project_prepare.py`
+  - `docs/en/guides/verification.md`, `docs/zh/guides/verification.md`
 - **Environment**: `free` (single machine, Python 3.12 + git 2.25+)
 - **Size**: `medium` — requires tracking worktree file state across execution and fix rounds and testing the Worker daemon path without breaking existing prepare-lock behavior.
 
@@ -56,7 +58,7 @@ This page lists self-contained tasks for first-time contributors (human or codin
 
 ## 3. Add a shared template git repository fixture to speed up tests (ROADMAP: B117)
 
-- **Goal**: Roughly 50 places across `tests/` initialize a throwaway git repository from scratch (`git init`, `git config`, `git add`, `git commit`) in every test function. Spawning multiple git subprocesses per test adds significant overhead, especially on Windows CI. Add a session-scoped template git repository helper/fixture in `tests/conftest.py` and `tests/helpers.py` that builds a minimal committed repository once per test session (compatible with git 2.25+: no `git init --initial-branch`), copies it into each test's `tmp_path` via `shutil.copytree()`, and migrates a focused group of git-heavy test files (such as `tests/test_baseline_sync.py`, `tests/test_delivery.py`, and `tests/test_f59_project_prepare.py`) to use it.
+- **Goal**: About 70 places in some 35 files under `tests/` create a throwaway git repository from scratch (`git init`, `git config`, `git add`, `git commit`), most of them once per test. Spawning multiple git subprocesses per test adds significant overhead, especially on Windows CI. Add a session-scoped template git repository helper/fixture in `tests/conftest.py` and `tests/helpers.py` that builds a minimal committed repository once per test session (compatible with git 2.25+: no `git init --initial-branch`), copies it into each test's `tmp_path` via `shutil.copytree()`, and migrates a focused group of git-heavy test files (such as `tests/test_baseline_sync.py`, `tests/test_delivery.py`, and `tests/test_f59_project_prepare.py`) to use it.
 - **Done when**:
   - `tests/conftest.py` / `tests/helpers.py` provides a reusable helper that copies a session-scoped template git repository into a test's temporary directory so each test gets an isolated repository with no shared mutable state.
   - The migrated test files pass in both serial and parallel (`-n auto`) runs, and leave no files or caches behind in the repository.

@@ -103,6 +103,7 @@ def test_successful_managed_turn_settles_the_run(scheduler, tmp_path):
         }],
     })
     scheduler.set_brain_managed(BRAIN, enabled=True, workdir=str(tmp_path))
+    scheduler.post_operator_message(BRAIN, PROJECT, "hello")
     (turn,) = scheduler.schedule_brain_turns()
     run_id = _new_run(scheduler)
     _cancel_dag(scheduler, run_id, "cancelled")

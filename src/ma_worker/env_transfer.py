@@ -817,8 +817,8 @@ def register_transfer_tools(
     @mcp.tool(
         description=(
             "Copy a file or directory from your task worktree to a path under an authorized Env's work directory "
-            "(needs the exec permission). Relative Env paths are taken from the work directory. Use this, or "
-            "sync_dir_to_env, to move code; never paste file contents through exec_on_env."
+            "(needs the exec permission; not for a `relayed` Env). Relative Env paths are taken from the work directory. "
+            "Use this, or sync_dir_to_env, to move code; never paste file contents through exec_on_env."
         ),
         annotations=annotations,
     )
@@ -831,8 +831,8 @@ def register_transfer_tools(
     @mcp.tool(
         description=(
             "Make a directory under an authorized Env's work directory match a directory in your task worktree, "
-            "sending only files whose size or SHA-256 differ (needs the exec permission). Files on the Env that are "
-            "not in the source are kept unless delete_extra is true. The .git directory is never sent."
+            "sending only files whose size or SHA-256 differ (needs the exec permission; not for a `relayed` Env). Files on "
+            "the Env that are not in the source are kept unless delete_extra is true. The .git directory is never sent."
         ),
         annotations=ToolAnnotations(
             read_only_hint=False, destructive_hint=True, idempotent_hint=True, open_world_hint=False,
@@ -849,8 +849,8 @@ def register_transfer_tools(
     @mcp.tool(
         description=(
             "Copy a file or directory under an authorized Env's work directory into a directory of your task worktree "
-            "(needs the exec permission). Downloaded files become part of your change and are committed unless "
-            "they are git-ignored, so download what is not part of the change into .ma-tmp/, which is never committed."
+            "(needs the exec permission; not for a `relayed` Env). Downloaded files become part of your change and are "
+            "committed unless they are git-ignored, so download what is not part of the change into .ma-tmp/, which is never committed."
         ),
         annotations=annotations,
     )

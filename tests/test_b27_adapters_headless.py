@@ -12,7 +12,9 @@ import json
 import os
 import subprocess
 import sys
+import threading
 from dataclasses import replace
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from unittest.mock import patch
 
@@ -27,6 +29,7 @@ from ma_worker.adapters.base import (
     summary_from_message,
     summary_mtime,
 )
+from ma_worker.adapters import codex_adapter
 from ma_worker.adapters.codex_adapter import APPROVAL_POLICY_OVERRIDE
 
 FINAL = {
@@ -52,6 +55,35 @@ def invocation(tmp_path: Path) -> ExecutionInvocation:
 
 def _pairs(cmd: list[str], flag: str) -> list[str]:
     return [cmd[i + 1] for i, arg in enumerate(cmd[:-1]) if arg == flag]
+
+
+# --- B190 ------------------------------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("config,chosen", [
+    (None, False), ("", False), ('model = "m"\n[features]\nprefer_mxc = true\n', False),
+    ('[windows]\nsandbox = "elevated"\n', True), ("[features]\nelevated_windows_sandbox = true\n", True),
+    ('[windows]\nsandbox = "unelevated"\n', True), ("not toml", True),
+])
+def test_codex_on_windows_can_write_when_the_user_chose_no_sandbox(tmp_path, monkeypatch, invocation, config, chosen):
+    monkeypatch.setenv("CODEX_HOME", str(tmp_path))
+    if config is not None:
+        (tmp_path / "config.toml").write_text(config, encoding="utf-8")
+    adapter, option = CodexCliAdapter("cx"), 'windows.sandbox="unelevated"'
+    writing = replace(invocation, sandbox_mode="workspace-write")
+    followup = replace(writing, resume_session_id="s-1", followup_prompt="fix it")
+    monkeypatch.setattr(codex_adapter, "ON_WINDOWS", True)
+    for run in (writing, followup):
+        assert (option in _pairs(adapter.build_command(run), "-c")) is not chosen
+    assert option not in adapter.build_command(invocation)  # read-only works without a choice
+    # Only the elevated sandbox closes the network there.
+    closed = config is not None and "elevated" in config and "unelevated" not in config
+    assert codex_adapter.permission_gaps() == {
+        "read": [], "edit": [] if closed else ["network"], "edit_net": [], "full": [],
+    }
+    monkeypatch.setattr(codex_adapter, "ON_WINDOWS", False)
+    assert option not in adapter.build_command(writing)
+    assert not any(codex_adapter.permission_gaps().values())
 
 
 # --- B187 ------------------------------------------------------------------------------------------------------
@@ -119,6 +151,66 @@ def test_codex_workspace_write_keeps_summary_root_and_approval_policy(invocation
     assert APPROVAL_POLICY_OVERRIDE in _pairs(resume, "-c")
     assert f"sandbox_workspace_write.writable_roots={json.dumps([summary_dir])}" in _pairs(resume, "-c")
     assert resume[-2:] == ["thread-1", "-"]
+
+
+@pytest.mark.parametrize("resume", [False, True], ids=["first run", "resume"])
+@pytest.mark.parametrize(("level", "mode", "network"), [
+    ("read", "read-only", None), ("edit", "workspace-write", "false"), ("edit_net", "workspace-write", "true"),
+    ("full", "danger-full-access", None),
+])
+def test_codex_states_what_a_level_means(invocation, tmp_path, level, mode, network, resume):
+    cache = str(tmp_path / "cache")
+    run = replace(invocation, sandbox_mode="workspace-write", permission_level=level,
+                  project_env={"BSWAT_PROJECT_CACHE": cache})
+    if resume:
+        run = replace(run, resume_session_id="thread-1", followup_prompt="fix it")
+    adapter = CodexCliAdapter("c1")
+    cmd = adapter.build_command(run)
+    options = dict(value.split("=", 1) for value in _pairs(cmd, "-c"))
+    assert (json.loads(options["sandbox_mode"]) if resume else _pairs(cmd, "--sandbox")[0]) == mode
+    assert options.get("sandbox_workspace_write.network_access") == network
+    assert "--add-dir" not in cmd  # it would add to the directories the user's own configuration names
+    # An install at `edit_net` may fill the project's prepared environment and keeps its downloads there.
+    report = str(invocation.output_summary_path.parent)
+    roots = {"edit": [report], "edit_net": [report, cache]}.get(level)
+    assert json.loads(options.get("sandbox_workspace_write.writable_roots", "null")) == roots
+    env = adapter._launch_env(run)
+    packages = {"edit": run.worktree_path.resolve() / ".ma-tmp", "edit_net": Path(cache)}.get(level)
+    if packages:
+        assert env["npm_config_cache"] == str(packages / "packages" / "npm")
+        assert env["UV_CACHE_DIR"] == str(packages / "packages" / "uv")
+    else:
+        assert env.get("UV_CACHE_DIR") == os.environ.get("UV_CACHE_DIR")
+
+
+@pytest.mark.skipif(os.environ.get("MA_TEST_CODEX_SANDBOX", "").strip() != "1",
+                    reason="uses the installed Codex CLI's sandbox (no model): set MA_TEST_CODEX_SANDBOX=1 to run")
+@pytest.mark.parametrize("level", ["edit", "edit_net", "full"])
+def test_the_real_codex_sandbox_holds_a_level(invocation, tmp_path, monkeypatch, level):
+    monkeypatch.setenv("CODEX_HOME", str(tmp_path))
+    server = ThreadingHTTPServer(("127.0.0.1", 0), BaseHTTPRequestHandler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    script = tmp_path / "wt" / "try.py"
+    script.write_text(f"""import json, socket
+held = {{}}
+for name, path in {{"in": "in.txt", "report": "../art/x", "outside": "../outside.txt"}}.items():
+    try: open(path, "w").close(); held[name] = True
+    except OSError: held[name] = False
+try: socket.create_connection(("127.0.0.1", {server.server_port}), 5).close(); held["network"] = True
+except OSError: held["network"] = False
+print(json.dumps(held))
+""", encoding="utf-8")
+    run = replace(invocation, sandbox_mode="workspace-write", permission_level=level,
+                  resume_session_id="thread-1", followup_prompt="fix it")  # there every option is a `-c`
+    options = [part for value in _pairs(CodexCliAdapter("c1").build_command(run), "-c") for part in ("-c", value)]
+    # Codex leaves the system's temporary directory writable, and this test lives there.
+    options += [f"-csandbox_workspace_write.{key}=true" for key in ("exclude_slash_tmp", "exclude_tmpdir_env_var")]
+    result = subprocess.run(["codex", "sandbox", *options, "--", sys.executable, "try.py"],
+                            cwd=run.worktree_path, capture_output=True, text=True, timeout=60)
+    server.shutdown()
+    assert json.loads(result.stdout or "null") == {
+        "in": True, "report": True, "outside": level == "full", "network": level != "edit",
+    }, result.stderr
 
 
 def test_agy_read_only_uses_plan_mode_without_outside_root(invocation):

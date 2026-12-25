@@ -24,7 +24,9 @@ KNOWN_PROVIDER_TYPES = (
     "claude_code",
     "codex",
     "agy",
+    "dsh",
     "opencode",
+    "workbuddy",
     "acp",
     "cursor",
     "aider",
@@ -121,6 +123,7 @@ vm.runInContext(`
   appState.live.workers = [
     {{ agent_id: "codex-1", executor_type: "codex", health: "READY" }},
     {{ agent_id: "oc-cmd", executor_type: "acp", command: ["opencode", "acp"], health: "READY" }},
+    {{ agent_id: "wb-cmd", executor_type: "acp", command: ["codebuddy", "--acp"], health: "READY" }},
   ];
 
   const glyphKeys = Object.keys(AGENT_ICON_GLYPHS);
@@ -136,6 +139,7 @@ vm.runInContext(`
     claudeAgent: agentIconForAgent(appState.data.inventory.agents[0]),
     openCodeByName: agentIconForAgent(appState.data.inventory.agents[1]),
     openCodeByCmd: agentIconForAgent("oc-cmd"),
+    workBuddyByCmd: agentIconForAgent("wb-cmd"),
     genericAcp: agentIconForAgent(appState.data.inventory.agents[2]),
     codexById: agentIconForAgent("codex-1"),
     nullSafe: agentIconForAgent(null),
@@ -173,6 +177,7 @@ process.stdout.write(JSON.stringify(ctx.__out));
         self.assertIn('title="OpenCode"', res["openCodeByName"])
         self.assertIn('data-agent-icon="opencode"', res["openCodeByCmd"])
         self.assertIn('title="OpenCode"', res["openCodeByCmd"])
+        self.assertIn('title="WorkBuddy"', res["workBuddyByCmd"])
 
         self.assertIn('data-agent-icon="acp"', res["genericAcp"])
         self.assertIn('title="ACP"', res["genericAcp"])

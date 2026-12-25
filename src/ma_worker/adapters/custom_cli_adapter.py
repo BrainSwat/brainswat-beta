@@ -18,10 +18,12 @@ from ma_worker.adapters.base import (
     ExecutionInvocation,
     ExecutorAdapter,
     ExecutorOutputSummary,
+    UNCONFINED_GAPS,
     WorkerCapabilityProfile,
     executor_launch,
     finalize_file_summary,
     fresh_followup_prompt,
+    permission_request,
     read_summary_file,
 )
 from ma_worker.discovery import discover_cli_models, discover_cli_version
@@ -60,6 +62,10 @@ class CustomCliAdapter(ExecutorAdapter):
         self.auth_mode = mode if mode in ("subscription", "api") else "unknown"
         self.capabilities = capabilities or ["code_edit", "shell_exec"]
 
+    @property
+    def program(self) -> str:
+        return self.probe_binary or (shlex.split(self.command_template) or [""])[0]
+
     async def probe_account(self) -> ExecutorAccount:
         return account_result("config", self.auth_mode)
 
@@ -79,6 +85,7 @@ class CustomCliAdapter(ExecutorAdapter):
             available_models=await asyncio.to_thread(discover_cli_models, "custom", binary) if found else [],
             cli_version=await asyncio.to_thread(discover_cli_version, found) if found else "",
             health_detail=f"Resolved: {found}" if found else f"Binary '{binary}' not found",
+            permission_gaps=UNCONFINED_GAPS,
         )
 
     def render_command(self, invocation: ExecutionInvocation) -> str:
@@ -198,6 +205,7 @@ class CustomCliAdapter(ExecutorAdapter):
                 summary=str(raw.get("summary", "")),
                 review_findings=raw.get("review_findings", []),
                 blockers=raw.get("blockers", []),
+                needs_permission=permission_request(raw),
                 **metadata,
             ))
         return ExecutorOutputSummary(

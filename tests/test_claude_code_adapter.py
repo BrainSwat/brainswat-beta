@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import subprocess
 import sys
 from dataclasses import replace
 from pathlib import Path
@@ -13,11 +14,14 @@ from ma_broker.scheduler import BrokerScheduler
 from ma_broker.storage import BrokerStorage
 from ma_core.config import BrokerConfig, WorkerConfig, utc_now_iso
 from ma_core.schemas import validate_payload
-from ma_worker.adapters import ClaudeCodeCliAdapter, CustomCliAdapter, ExecutionInvocation
+from ma_worker.adapters import ClaudeCodeCliAdapter, CustomCliAdapter, ExecutionInvocation, claude_code_adapter
+from ma_worker.adapters.claude_code_adapter import DEFAULT_ALLOWED_TOOLS
 from ma_worker.brain_turns import turn_command
 from ma_worker.daemon import WorkerDaemon, build_adapters_from_config
 from ma_worker.discovery import discover_host_tools
+from ma_worker.progress import workspace_diff_stats
 
+EMPTY_TREE = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
 
 STREAM = [
     {"type": "system", "subtype": "init", "session_id": "round-1", "model": "claude-actual"},
@@ -80,6 +84,7 @@ sys.exit(int(os.environ.get("FAKE_CLAUDE_EXIT", 0)))
         monkeypatch.setattr(account, "spawn_managed_process", spawn_with_fake)
         monkeypatch.setattr(discovery.subprocess, "run", run_with_fake)
     monkeypatch.setenv("FAKE_CLAUDE_LOG", str(log))
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(tmp_path / "no-user-settings"))
     monkeypatch.setenv("FAKE_CLAUDE_AUTH", '{"loggedIn": true, "authMethod": "claude.ai"}')
     monkeypatch.setenv("FAKE_CLAUDE_STREAM", "\n".join(map(json.dumps, STREAM)))
 
@@ -119,7 +124,7 @@ def test_execute_and_resume(fake_claude, invocation):
     async def exercise():
         profile = await adapter.probe()
         assert (profile.executor_type, profile.adapter_mode) == ("claude_code", "cli_exec")
-        assert profile.available_models == ["sonnet", "opus"]
+        assert profile.available_models == ["sonnet", "opus", "haiku"]
         assert profile.to_registration_dict()["models_exhaustive"] is False
         assert profile.to_registration_dict()["cli_version"] == "2.1.0 (Claude Code)"
         await adapter.probe()  # Uses the cached help and version.
@@ -153,9 +158,9 @@ def test_execute_and_resume(fake_claude, invocation):
     assert args[args.index("--effort") + 1] == "high"
     assert args[args.index("--permission-mode") + 1] == "acceptEdits"
     assert args[args.index("--add-dir") + 1] == str(invocation.artifact_dir)
-    assert {"Read", "Edit", "Write", "Glob", "Grep", "Bash(git status:*)", "Bash(pytest:*)"} <= set(
-        args[args.index("--allowedTools") + 1:]
-    )
+    allowed = set(args[args.index("--allowedTools") + 1:])
+    assert {"Read", "Glob", "Grep", "Bash(git status:*)", "Bash(pytest:*)"} <= allowed
+    assert not allowed & {"Edit", "Write"}  # bare, they allow writing outside the worktree too
     assert "--resume" not in args
     assert initial["prompt"] == "Original task instructions"
     assert Path(initial["cwd"]) == invocation.worktree_path
@@ -193,6 +198,131 @@ def test_verification_bash_rules_extend_configured_tools(invocation):
         'Bash(npm run "lint|format":*)',
         'Bash(python -c "print 1")', 'Bash(bash -lc "npm run test")',
     ]
+
+
+NO_WEB = {"deny": ["WebFetch", "WebSearch"]}
+OWN_PROGRAMS_OFF = {"disableAllHooks": True, "apiKeyHelper": ""}
+
+
+def _with_level(adapter, invocation, level, *, sandbox):
+    adapter._sandbox_missing = {True: "", False: "none", None: None}[sandbox]  # what the probe found
+    args = adapter.build_command(replace(invocation, permission_level=level))
+    tools = args[args.index("--allowedTools") + 1:] if "--allowedTools" in args else []
+    settings = json.loads(args[args.index("--settings") + 1]) if "--settings" in args else {}
+    return args[args.index("--permission-mode") + 1], settings, set(tools)
+
+
+def test_levels_with_an_os_sandbox(invocation, tmp_path):
+    repo = tmp_path / "repo"
+    git_dir = repo / ".git" / "worktrees" / "w"
+    git_dir.mkdir(parents=True)
+    (repo / ".git" / "objects").mkdir()
+    (repo / ".git" / "HEAD").write_text("ref: refs/heads/main\n", encoding="utf-8")
+    (git_dir / "commondir").write_text("../..\n", encoding="utf-8")
+    (invocation.worktree_path / ".git").write_text(f"gitdir: {git_dir}\n", encoding="utf-8")
+    invocation = replace(invocation, project_env={"BSWAT_PROJECT_CACHE": "/cache/p"})
+    adapter, report = ClaudeCodeCliAdapter(), str(invocation.artifact_dir)
+    without = {key: _with_level(adapter, invocation, "", sandbox=key) for key in (True, False)}
+    assert without[True] == without[False] == ("acceptEdits", {}, set(DEFAULT_ALLOWED_TOOLS))
+
+    for level, denied, network, writable in (
+        ("edit", NO_WEB, {"allowedDomains": [], "strictAllowlist": True}, [report]),
+        ("edit_net", {}, {"allowedDomains": ["*"]}, [report, "/cache/p"]),
+    ):
+        mode, settings, tools = _with_level(adapter, invocation, level, sandbox=True)
+        assert mode == "acceptEdits"
+        assert settings == {
+            "permissions": {"blockWritesOutsideWorkingDirectories": True, **denied}, **OWN_PROGRAMS_OFF,
+            "sandbox": {
+                "enabled": True, "failIfUnavailable": True, "allowUnsandboxedCommands": False,
+                "autoAllowBashIfSandboxed": True, "network": network,
+                "filesystem": {"allowWrite": writable, "denyWrite": [str((repo / ".git").resolve())]},
+            },
+        }
+        assert tools - set(DEFAULT_ALLOWED_TOOLS) == ({"WebFetch", "WebSearch"} if level == "edit_net" else set())
+    adapter._sandbox_missing = ""
+    packages = str(Path("/cache/p/packages/uv"))
+    assert adapter._launch_env(replace(invocation, permission_level="edit_net"))["UV_CACHE_DIR"] == packages
+
+
+def test_levels_without_an_os_sandbox(invocation):
+    adapter = ClaudeCodeCliAdapter()
+    outside_blocked = {"permissions": {"blockWritesOutsideWorkingDirectories": True}}
+    assert _with_level(adapter, invocation, "edit", sandbox=False) == (
+        "acceptEdits", {"permissions": {**outside_blocked["permissions"], **NO_WEB}}, set(DEFAULT_ALLOWED_TOOLS),
+    )
+    mode, settings, tools = _with_level(adapter, invocation, "edit_net", sandbox=False)
+    assert (mode, settings) == ("acceptEdits", outside_blocked)
+    assert {"WebFetch", "WebSearch", "Bash(npm:*)", "Bash(uv:*)", "Bash(python -m pip:*)"} <= tools
+    # A list of the user's own stays as written.
+    own = ClaudeCodeCliAdapter(allowed_tools=["Read", "Write"])
+    assert _with_level(own, invocation, "edit_net", sandbox=False)[2] == {"Read", "Write"}
+
+    for sandbox in (True, False):
+        assert _with_level(adapter, invocation, "read", sandbox=sandbox) == ("dontAsk", OWN_PROGRAMS_OFF, set())
+        assert _with_level(adapter, invocation, "full", sandbox=sandbox)[:2] == ("bypassPermissions", {})
+    # Before any probe a run asks for the sandbox: the CLI refuses to start without one.
+    assert _with_level(adapter, invocation, "edit", sandbox=None)[1]["sandbox"]["failIfUnavailable"]
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="bubblewrap is Linux only")
+@pytest.mark.parametrize(("version", "bwrap", "socat", "held"), [
+    ("2.1.325 (Claude Code)", "exit 0", True, True),
+    ("2.1.324 (Claude Code)", "exit 0", True, False),  # its sandbox does not protect a linked worktree
+    ("2.1.358 (Claude Code)", "exit 1", True, False),  # installed, but the machine does not let it work
+    ("2.1.358 (Claude Code)", "exit 0", False, False),
+])
+def test_gaps_follow_the_sandbox_this_machine_really_has(tmp_path, monkeypatch, version, bwrap, socat, held):
+    monkeypatch.setattr(claude_code_adapter, "_sandbox_checks", {})
+    monkeypatch.setattr(claude_code_adapter, "discover_cli_version", lambda exe: version)
+    monkeypatch.setattr(claude_code_adapter, "discover_cli_models", lambda *args: [])
+    monkeypatch.setattr(os, "geteuid", lambda: 1000)
+    calls = tmp_path / "calls"
+    programs = {"claude": "exit 0", "bwrap": f"echo x >> {calls}; {bwrap}", **({"socat": ""} if socat else {})}
+    for name, body in programs.items():
+        (tmp_path / name).write_text(f"#!/bin/sh\n{body}\n", encoding="utf-8")
+        (tmp_path / name).chmod(0o755)
+    monkeypatch.setenv("PATH", str(tmp_path))
+    adapter = ClaudeCodeCliAdapter()
+    profile = asyncio.run(adapter.probe())
+    asyncio.run(adapter.probe())
+    gaps = {"edit": [], "edit_net": []} if held else {"edit": ["write", "network"], "edit_net": ["write"]}
+    assert profile.permission_gaps == {"read": [], "full": [], **gaps}
+    assert ("without a sandbox" in profile.health_detail) is not held
+    assert not calls.exists() or calls.read_text(encoding="utf-8") == "x\n"  # tried once, then remembered
+    # A version that cannot be read for once does not turn a confined executor into an unconfined one.
+    monkeypatch.setattr(claude_code_adapter, "discover_cli_version", lambda exe: "")
+    assert asyncio.run(adapter.probe()).permission_gaps == profile.permission_gaps
+    monkeypatch.setattr(os, "geteuid", lambda: 0)  # the CLI does not skip its checks for root
+    assert "full" not in asyncio.run(adapter.probe()).permission_gaps
+
+
+@pytest.mark.skipif(os.name == "nt", reason="the sandbox is not available on Windows")
+def test_placeholders_of_a_killed_sandbox_do_not_stay_in_the_worktree(fake_claude, invocation):
+    binary, calls = fake_claude
+    worktree = invocation.worktree_path
+    (worktree / ".claude").mkdir()
+    subprocess.run(["git", "init", "-q"], cwd=worktree, check=True)
+    for name in (".tracked", ".bashrc", ".claude/settings.json", ".gitkeep"):
+        (worktree / name).touch()
+        (worktree / name).chmod(0o644 if name == ".gitkeep" else 0o666)
+    subprocess.run(["git", "add", ".tracked"], cwd=worktree, check=True)
+    assert workspace_diff_stats(worktree, EMPTY_TREE)["files_changed"] == 2  # .tracked and .gitkeep
+    adapter = ClaudeCodeCliAdapter(claude_bin=str(binary))
+    adapter._sandbox_missing = ""
+
+    async def exercise():
+        handle = await adapter.start(replace(invocation, permission_level="edit"))
+        assert not (worktree / ".bashrc").exists()
+        (worktree / ".zshrc").touch()
+        (worktree / ".zshrc").chmod(0o666)
+        async for _ in adapter.stream_events(handle):
+            pass
+
+    asyncio.run(exercise())
+    assert sorted(p.name for p in worktree.iterdir()) == [".claude", ".git", ".gitkeep", ".tracked"]
+    assert not any((worktree / ".claude").iterdir())
+    assert "ignore them" in calls()[-1]["prompt"]
 
 
 @pytest.mark.parametrize("invalid_segment", ["x\ny", "x\ry", "(x", "x)", "`x`", "$(x)"])

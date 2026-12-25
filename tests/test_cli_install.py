@@ -51,8 +51,8 @@ def test_operator_only(broker):
 @pytest.mark.parametrize(("host", "origin", "status"), [
     ("127.0.0.1:8443", "http://127.0.0.1:8443", 400),  # past the gate: this CLI does not exist
     ("localhost:8443", "http://localhost:8443", 400),
-    ("127.0.0.1:8443", "https://evil.example", 401),
-    ("evil.example", "http://evil.example", 401),  # a site whose name points at this machine
+    ("127.0.0.1:8443", "https://evil.example", 403),
+    ("evil.example", "http://evil.example", 403),  # a site whose name points at this machine
     ("127.0.0.1:8443", None, 401),
 ])
 def test_local_studio_page_needs_no_token(tmp_path, host, origin, status):
@@ -189,6 +189,18 @@ def test_missing_prerequisite(installer):
     assert not passed and "missing_prerequisite: curl" in summary and not installer.calls
 
 
+def test_deepseek_harness_is_installed_with_npm_only_where_its_node_is_new_enough(installer, monkeypatch):
+    installer.paths.update(node="node", npm="npm")
+    versions = {"node": "v20.20.2"}
+    probe = discovery._probe_version
+    monkeypatch.setattr(discovery, "_probe_version", lambda path, *a, **k: versions.get(path) or probe(path, *a, **k))
+    passed, summary, _ = cli_install.run_cli_install("install_cli", "dsh")
+    assert not passed and "needs Node.js 24.22.3" in summary and "nodejs.org" in summary and not installer.calls
+    versions["node"] = "v24.24.0"  # updated meanwhile: the answer above is not remembered
+    cli_install.run_cli_install("install_cli", "dsh")
+    assert installer.calls == [["npm", "install", "-g", "@deepseek-ai/dsh"]]
+
+
 def test_failure_tail_only(installer):
     installer.code = 1
     passed, summary, tail = cli_install.run_cli_install("install_cli", "codex")
@@ -208,12 +220,33 @@ def test_login_discovery(monkeypatch, codex, claude, agy, expected):
         "agy login --status": (agy, "", "Not signed in" if agy == 1 else ""),
     }
     monkeypatch.setattr(discovery.shutil, "which", lambda name: name if name in ("codex", "claude", "agy") else None)
-    monkeypatch.setattr(discovery, "_probe_version", lambda path: "1")
+    monkeypatch.setattr(discovery, "_tool_version", lambda path: "1")
+    monkeypatch.setattr(discovery, "_SIGNED_IN", {})
     monkeypatch.setattr(subprocess, "run", lambda argv, **kw: subprocess.CompletedProcess(argv, *signals[" ".join(argv)]))
     tools = {t["binary"]: t for t in discovery.discover_host_tools(include_mock=False)}
     for binary, command, state in zip(("codex", "claude", "agy"), ("codex login", "claude auth login", "agy login"), expected):
         assert tools[binary]["login_command"] == command
         assert tools[binary]["login_state"] == state
+
+
+def test_a_sign_in_is_not_asked_for_at_every_registration(monkeypatch, tmp_path):
+    asked, now, login = [], [1000.0], ["logged_in"]
+    monkeypatch.setenv("CODEX_HOME", str(tmp_path))
+    monkeypatch.setattr(discovery, "_SIGNED_IN", {})
+    monkeypatch.setattr(discovery, "monotonic", lambda: now[0])
+    monkeypatch.setattr(discovery, "_login_state", lambda cli, path: asked.append(cli) or login[0])
+
+    def state():
+        return discovery._reported_login_state("codex", "codex")
+
+    assert [state(), state(), len(asked)] == ["logged_in", "logged_in", 1]
+    login[0] = "logged_out"
+    (tmp_path / "auth.json").write_text("{}")  # signed out, or in as someone else: asked at once
+    assert [state(), state(), len(asked)] == ["logged_out", "logged_out", 3]  # and as long as nobody is signed in
+    login[0] = "logged_in"
+    assert [state(), state(), len(asked)] == ["logged_in", "logged_in", 4]
+    now[0] += 121
+    assert (state(), len(asked)) == ("logged_in", 5)
 
 
 def test_unsupported_command_reports_vendor_docs(monkeypatch):
@@ -226,7 +259,7 @@ def test_unsupported_command_reports_vendor_docs(monkeypatch):
 def test_discovery_reports_host_support(monkeypatch):
     monkeypatch.setattr(cli_install.platform, "system", lambda: "Linux")
     monkeypatch.setattr(discovery.shutil, "which", lambda name: name if name == "codex" else None)
-    monkeypatch.setattr(discovery, "_probe_version", lambda path: "1")
+    monkeypatch.setattr(discovery, "_tool_version", lambda path: "1")
     monkeypatch.setattr(discovery, "_login_state", lambda *args: "unknown")
     table = cli_install.COMMANDS["linux"]
     docs = table["update_cli"]["agy"].docs

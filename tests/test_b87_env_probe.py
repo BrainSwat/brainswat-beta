@@ -157,6 +157,7 @@ def test_no_registry_read_on_non_windows(tmp_path, fake_harness, monkeypatch):
 
 @pytest.mark.parametrize("mode", ["missing", "unsupported", "timeout", "windows_error", "works"])
 def test_codex_sandbox_probe(tmp_path, monkeypatch, mode):
+    monkeypatch.setattr(env_probe, "windows_sandbox_override", list)
     argv_history = []
 
     def run(argv, **kwargs):

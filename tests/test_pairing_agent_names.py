@@ -130,3 +130,15 @@ def test_the_windows_side_of_a_wsl_server_becomes_its_own_node(sched):
     assert node("windows") == "my-pc-windows"  # pairing the same machine again does not add a third node
     assert node("linux") == "my-pc-linux"  # the built-in Worker has no credentials of its own, so it is never replaced
     assert configured(sched, "my-pc") == []
+
+
+@pytest.mark.parametrize("command, given, program", [
+    ("aider --yes {prompt_file}", None, "aider"),
+    ('"C:\\Program Files\\Tool\\tool.exe" run', None, "C:\\Program Files\\Tool\\tool.exe"),
+    ("sh -c 'aider --yes'", "aider", "aider"),
+])
+def test_a_custom_agent_without_a_program_name_is_looked_for_by_its_command(sched, command, given, program):
+    """The Worker reports an agent offline when it does not find this program."""
+    pair(sched, "broker-host", tools=())
+    entry = {"agent_id": "helper", "executor_type": "custom", "command_template": command, **({"binary": given} if given else {})}
+    assert sched.upsert_node_executor("broker-host", entry)["executor"]["binary"] == program

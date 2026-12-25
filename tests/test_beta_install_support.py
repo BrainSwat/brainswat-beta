@@ -11,6 +11,7 @@ import shutil
 import sqlite3
 import subprocess
 import sys
+import time
 import zipfile
 from contextlib import closing
 from pathlib import Path
@@ -19,7 +20,7 @@ from types import SimpleNamespace
 import pytest
 from fastapi.testclient import TestClient
 
-from ma_core import diagnostics, serve, service, upgrade_backup
+from ma_core import diagnostics, serve, service, upgrade_backup, windows_service
 from ma_core.config import BrokerConfig
 from ma_core.security import redact_url_tokens
 from ma_worker.worker_log import console_log
@@ -144,6 +145,7 @@ def systemd(tmp_path, monkeypatch):
     """systemctl is recorded, never run: the developer's own service must not be touched."""
     monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
     monkeypatch.setenv("WSL_DISTRO_NAME", "Ubuntu")
+    monkeypatch.setattr(service, "ON_WINDOWS", False)
     calls: list[tuple[str, ...]] = []
 
     def fake(*args):
@@ -200,7 +202,12 @@ def test_login_finds_the_installed_service_and_prints_its_link(tmp_path, systemd
 def test_service_start_check_uses_the_address_the_server_listens_on(monkeypatch):
     """B145: with `--host <address>` nothing listens on 127.0.0.1, and a working service was reported as failed."""
     asked = []
-    monkeypatch.setattr(service.urllib.request, "urlopen", lambda url, timeout: asked.append(url) or (_ for _ in ()).throw(OSError()))
+
+    def refuse(url, timeout):
+        asked.append(url)
+        raise OSError
+
+    monkeypatch.setattr(service.urllib.request, "build_opener", lambda *handlers: SimpleNamespace(open=refuse))
     monkeypatch.setattr(service, "_systemctl", lambda *args: SimpleNamespace(returncode=0))
     assert service._wait_until_up("http://100.64.0.9:8443", "x") is False
     assert asked == ["http://100.64.0.9:8443/api/health"]
@@ -210,6 +217,94 @@ def test_service_install_refuses_a_port_another_server_holds(systemd, monkeypatc
     monkeypatch.setattr(service, "_port_in_use", lambda url: True)
     assert service.main(["install", "--port", "8555"]) == 1
     assert "8555 is already in use" in capsys.readouterr().err and not service.unit_path("bswat").exists()
+
+
+@pytest.fixture
+def windows(tmp_path, monkeypatch):
+    """The Windows service with a recorded supervisor: no registry entry is written and no process is started."""
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path / "AppData"))
+    monkeypatch.setattr(service, "ON_WINDOWS", True)
+    monkeypatch.setattr(service, "_port_in_use", lambda url: False)
+    monkeypatch.setattr(service, "_wait_until_up", lambda url, name, failed: True)
+    state = SimpleNamespace(running=False, calls=[])
+
+    def call(action, running=None):
+        def run(name):
+            state.calls.append(action)
+            if running is not None:
+                state.running = running
+            return True
+        return run
+
+    for action, running in (("start", True), ("stop", False), ("enable_at_sign_in", None), ("disable_at_sign_in", None)):
+        monkeypatch.setattr(windows_service, action, call(action, running))
+    monkeypatch.setattr(windows_service, "is_running", lambda name: state.running)
+    monkeypatch.setattr(windows_service, "starts_at_sign_in", lambda name: True)
+    return state
+
+
+def test_windows_service_keeps_the_options_for_sign_in_and_login(tmp_path, windows, monkeypatch, capsys):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("HTTPS_PROXY", "http://proxy.example:1")
+    install = ["service", "install", "--port", "8555", "--data-dir", "数据 dir"]
+    assert serve.main(install) == 0 and windows.calls == ["enable_at_sign_in", "start"]
+    # `localhost` can lead to a server inside WSL on the same machine.
+    assert "http://127.0.0.1:8555" in capsys.readouterr().out
+    stored = windows_service.read_definition("bswat")
+    assert stored["serve_args"][-1] == str(tmp_path / "数据 dir")  # absolute: sign-in starts it elsewhere
+    assert stored["env"]["HTTPS_PROXY"] == "http://proxy.example:1" and "PATH" not in stored["env"]
+    assert serve.main(["service", "status"]) == 0 and "8555" in capsys.readouterr().out
+
+    (tmp_path / "数据 dir").mkdir()
+    (tmp_path / "数据 dir" / "broker.db").touch()
+    assert serve.main(["login"]) == 0 and "http://127.0.0.1:8555/" in capsys.readouterr().out
+
+    windows.calls.clear()
+    assert serve.main(install) == 0 and windows.calls == ["stop", "enable_at_sign_in", "start"]  # new options apply
+    windows.calls.clear()
+    assert serve.main(["service", "stop"]) == 0 and serve.main(["service", "status"]) == 3
+    assert serve.main(["service", "uninstall"]) == 0 and windows.calls == ["stop", "stop", "disable_at_sign_in"]
+    assert windows_service.read_definition("bswat") is None
+    assert serve.main(["service", "restart"]) == 1 and "service install" in capsys.readouterr().err
+
+
+def test_windows_service_leaves_a_file_it_did_not_write(windows, capsys):
+    path = windows_service.definition_path("bswat")
+    path.parent.mkdir(parents=True)
+    path.write_text('{"serve_args": []}', encoding="utf-8")
+    assert serve.main(["service", "install"]) == 1 and serve.main(["service", "uninstall"]) == 1
+    assert path.read_text(encoding="utf-8") == '{"serve_args": []}' and windows.calls == []
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows job objects and the registry")
+def test_windows_supervisor_restarts_a_failed_server_and_stops_it_when_asked(tmp_path, monkeypatch):
+    """The real supervisor with a stand-in for the server. Nothing is written to the registry."""
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path / "AppData"))
+    package = tmp_path / "stand_in" / "ma_core"
+    package.mkdir(parents=True)
+    (package / "__init__.py").touch()
+    (package / "serve.py").write_text(
+        "import pathlib, signal, sys, time\n"
+        "runs = pathlib.Path(sys.argv[1]); first = not runs.exists(); runs.open('a').write('run ')\n"
+        "if first: sys.exit('broken start')\n"
+        "def end(*_):\n    runs.open('a').write('asked'); sys.exit(0)\n"
+        "signal.signal(signal.SIGBREAK, end)\n"
+        "while True: time.sleep(0.05)\n", encoding="utf-8")
+    name, runs = f"test-{os.getpid()}", tmp_path / "runs"
+    windows_service.write_definition(name, [str(runs)], {"PYTHONPATH": str(package.parent)}, tmp_path / "logs")
+    script = f"import ma_core.windows_service as w; w.RESTART_DELAY_SEC = 0.1; w.main([{name!r}])"
+    env = {**os.environ, "PYTHONPATH": str(ROOT / "src")}
+    supervisor = subprocess.Popen([str(Path(sys.executable).with_name("pythonw.exe")), "-c", script], env=env)
+    try:
+        deadline = time.monotonic() + 60
+        while not (runs.exists() and runs.read_text() == "run run ") and time.monotonic() < deadline:
+            time.sleep(0.1)
+        time.sleep(1)  # the stand-in installs its signal handler
+        assert windows_service.is_running(name) and windows_service.stop(name)
+        assert runs.read_text() == "run run asked"  # asked to end, not killed
+        assert "broken start" in (tmp_path / "logs" / "service.log").read_text(encoding="utf-8")
+    finally:
+        supervisor.kill()
 
 
 # ---- install script

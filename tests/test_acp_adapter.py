@@ -6,6 +6,7 @@ import asyncio
 import json
 import re
 import sys
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -15,7 +16,7 @@ from ma_broker.storage import BrokerStorage
 from ma_core.config import BrokerConfig, WorkerConfig, utc_now_iso
 from ma_core.schemas import validate_payload
 from ma_worker.adapters import AcpAdapter, ExecutionHandle, ExecutionInvocation
-from ma_worker.adapters.acp_adapter import RECORD_ENV
+from ma_worker.adapters.acp_adapter import RECORD_ENV, _Round
 from ma_worker.daemon import build_adapters_from_config
 from ma_worker.discovery import discover_host_tools
 
@@ -130,18 +131,110 @@ def test_configured_model_is_applied_through_the_session_option_or_refused(invoc
     assert len(received("session/prompt")) == 1  # the refused model never reached a prompt
 
 
-def test_permission_requests_are_answered_from_the_task_scope(invocation, agent):
+GLM, FLINT = "opencode/iceman-free", "opencode/flint-v1.1-free"  # two models of the recorded session
+
+
+@pytest.mark.parametrize(("model", "card", "task", "scenario", "sent", "used", "note"), [
+    (GLM, "high", "", {}, ["high"], "high", ""),
+    (GLM, "high", "low", {}, ["low"], "low", ""),
+    (GLM, "", "", {}, [], "", ""),
+    (GLM, "max", "", {}, [], "", "offers no effort 'max'; it runs with its default"),
+    (GLM, "high", "medium", {}, ["high"], "high", "offers no effort 'medium'; it runs with high"),
+    (FLINT, "high", "", {}, [], "", "offers no effort 'high'; it runs with its default"),
+    (GLM, "high", "", {"refuse_effort": True}, ["high"], "", "refused effort 'high'"),
+])
+def test_effort_is_set_only_when_the_model_offers_it_and_never_fails_a_task(
+    invocation, agent, model, card, task, scenario, sent, used, note,
+):
     make, received = agent
+    adapter = make({"efforts": {GLM: ["low", "high"]}, **scenario}, model_hint=model, reasoning_effort=card)
+
+    async def run():
+        handle = await adapter.start(replace(invocation, reasoning_effort=task))
+        return await run_round(adapter, handle), await adapter.collect_summary(handle)
+
+    events, summary = asyncio.run(run())
+    assert events[-1].kind == "finished"
+    changes = [m["params"] for m in received("session/set_config_option")]
+    assert [c["value"] for c in changes if c["configId"] == "effort"] == sent
+    assert (summary.model, summary.reasoning_effort) == (model, used)
+    notes = [e.message for e in events if "effort" in e.message]
+    assert len(notes) == bool(note) and note in "".join(notes)
+
+
+def test_fix_round_leaves_the_level_an_earlier_round_set(invocation, agent):
+    make, received = agent
+    adapter = make({"efforts": {GLM: ["low", "high"]}}, model_hint=GLM)
+    state = _Round(invocation, asyncio.Queue(), session_id="s-1")
+
+    class Connection:
+        calls: list = []
+
+        async def call(self, method, params, _timeout):
+            self.calls.append((method, params["value"]))
+
+    options = [{"id": "effort", "category": "thought_level", "currentValue": "low",
+                "options": [{"value": v} for v in ("low", "high", "default")]}]
+    assert asyncio.run(adapter._apply_effort(Connection(), state, options)) == ""
+    assert Connection.calls == [("session/set_config_option", "default")]
+
+
+def test_model_probe_reads_the_configured_models_effort_levels_and_puts_the_model_back(agent):
+    make, received = agent
+    scenario = {"efforts": {GLM: ["low", "high"]}}
+
+    def probed(**kwargs):
+        adapter = make(scenario, **kwargs)
+        before = asyncio.run(adapter.probe()).to_registration_dict()
+        assert "effort_levels" not in before and before["reasoning_effort"] == kwargs.get("reasoning_effort", "")
+        asyncio.run(adapter.probe_models())
+        return asyncio.run(adapter.probe()).to_registration_dict()
+
+    profile = probed(model_hint=GLM, reasoning_effort="high")
+    assert (profile["effort_levels"], profile["reasoning_effort"]) == (["low", "high"], "high")
+    assert [m["params"]["value"] for m in received("session/set_config_option")] == [GLM, "opencode/big-pickle"]
+    assert received()[-1]["method"] == "session/close" and not received("session/prompt")
+    # A level the model lacks is not reported as the executor's effort: tasks do not run with it.
+    assert probed(model_hint=GLM, reasoning_effort="max")["reasoning_effort"] == ""
+    assert probed(model_hint=FLINT, reasoning_effort="high")["effort_levels"] == []
+    assert "effort_levels" not in probed(model_hint="custom/unlisted")
+
+
+def ask(kind: str, path: str) -> dict:
     options = [
         {"optionId": "always", "name": "Always", "kind": "allow_always"},
         {"optionId": "once", "name": "Allow", "kind": "allow_once"},
         {"optionId": "no", "name": "Reject", "kind": "reject_once"},
     ]
+    call = {"toolCallId": "t1", "kind": kind, "locations": [{"path": path}]}
+    return {"method": "session/request_permission", "params": {"toolCall": call, "options": options}}
 
-    def ask(kind: str, path: str) -> dict:
-        call = {"toolCallId": "t1", "kind": kind, "locations": [{"path": path}]}
-        return {"method": "session/request_permission", "params": {"toolCall": call, "options": options}}
 
+@pytest.mark.parametrize(("level", "answers"), [
+    ("", "once no once once"), ("read", "no no no once"), ("edit", "once no once no"),
+    ("edit_net", "once no once once"), ("full", "once once once once"),
+])
+def test_permission_requests_are_answered_from_the_level(invocation, agent, level, answers):
+    make, received = agent
+    adapter = make({"requests": [
+        ask("edit", str(invocation.worktree_path / "src" / "a.py")),
+        ask("edit", str(invocation.worktree_path.parent / "elsewhere.txt")), ask("execute", ""), ask("fetch", ""),
+    ]})
+
+    async def run():
+        return await run_round(adapter, await adapter.start(replace(invocation, permission_level=level)))
+
+    assert asyncio.run(run())[-1].kind == "finished"
+    given = [m["result"]["outcome"] for m in received() if str(m.get("id", "")).startswith("agent-")]
+    assert [answer.get("optionId") for answer in given] == answers.split()
+    # Nothing holds an agent to these answers, so the profile promises none of the limits.
+    assert asyncio.run(adapter.probe()).permission_gaps == {
+        "read": ["write"], "edit": ["write", "network"], "edit_net": ["write"], "full": [],
+    }
+
+
+def test_permission_requests_are_answered_from_the_task_scope(invocation, agent):
+    make, received = agent
     worktree = invocation.worktree_path
     adapter = make({"requests": [
         ask("edit", str(worktree / "src" / "a.py")),              # inside scope.paths
@@ -311,7 +404,9 @@ def test_acp_executor_is_configured_by_its_launch_command(tmp_path):
         scheduler.pair_worker_node(pairing_token=pairing["pairing_token"], node_id="node-1", discovered_tools=[])
         saved = scheduler.upsert_node_executor("node-1", {
             "agent_id": "opencode-1", "executor_type": "acp", "command": "opencode acp", "model_hint": "m1",
+            "reasoning_effort": "Minimal",
         })["executor"]
+        assert saved["reasoning_effort"] == "minimal"  # an ACP agent names its own levels
         assert (saved["command"], saved["binary"]) == (["opencode", "acp"], "opencode")
         with pytest.raises(ValueError, match="requires command"):
             scheduler.upsert_node_executor("node-1", {"agent_id": "acp-2", "executor_type": "acp"})
@@ -322,7 +417,7 @@ def test_acp_executor_is_configured_by_its_launch_command(tmp_path):
         WorkerConfig(local_root=tmp_path / "worker", enabled_executors=[saved])
     ).values()
     assert isinstance(adapter, AcpAdapter)
-    assert (adapter.command, adapter.model_hint) == (["opencode", "acp"], "m1")
+    assert (adapter.command, adapter.model_hint, adapter.reasoning_effort) == (["opencode", "acp"], "m1", "minimal")
     assert adapter.instruction_file == "AGENTS.md"  # OpenCode reads AGENTS.md
 
 
@@ -344,6 +439,26 @@ def test_model_probe_lists_models_and_default_without_prompting(agent):
     # The same directory every time, so an agent that records each directory as a project records one.
     asyncio.run(make().probe_models())
     assert [m["params"]["cwd"] for m in received("session/new")] == [new["params"]["cwd"]] * 2
+
+
+def test_a_reconfigured_executor_keeps_the_models_read_before_until_it_reads_them_again(tmp_path):
+    from ma_worker.daemon import WorkerDaemon
+
+    def entry(**fields):
+        return {"agent_id": "acp-1", "executor_type": "acp", "command": MOCK_COMMAND, "enabled": True, **fields}
+
+    daemon = WorkerDaemon(WorkerConfig(node_id="n-1", local_root=tmp_path, enabled_executors=[entry(model_hint="a")]))
+    old = daemon.adapters["acp-1"]
+    old._models, old._effort_levels = ["a", "b"], ["low"]
+    seen = []
+    for fields in ({"model_hint": "a", "reasoning_effort": "low"}, {"model_hint": "b"},
+                   {"model_hint": "b", "command": [*MOCK_COMMAND, "--other"]}):
+        assert daemon.apply_dynamic_executors([entry(**fields)], managed=True)
+        adapter = daemon.adapters["acp-1"]
+        assert adapter.model_probe_due()
+        seen.append((adapter._models, adapter._effort_levels))
+    # Another model has levels of its own, and another command is another agent.
+    assert seen == [(["a", "b"], ["low"]), (["a", "b"], None), ([], None)]
 
 
 @pytest.mark.parametrize(

@@ -6,7 +6,7 @@ from unittest.mock import patch
 
 import pytest
 
-from helpers import make_report, sample_project_cfg, sample_task
+from helpers import NO_GAPS, make_report, sample_project_cfg, sample_task
 from ma_broker.scheduler import BrokerScheduler
 from ma_broker.scheduling.brains import BrainOwnershipError
 from ma_broker.scheduling.common import PolicyViolationError, StateConflictError
@@ -137,6 +137,7 @@ def test_operator_can_reassign_to_a_registered_executor(broker):
         "schema_version": "1.0", "node_id": "new-node", "host_os": "windows", "reported_at": utc_now_iso(),
         "executors": [{
             "agent_id": NEXT_AGENT, "executor_type": "mock", "adapter_mode": "mock", "health": "READY",
+            "permission_gaps": NO_GAPS,
             "capabilities": [], "max_concurrency": 1, "current_load": 0,
         }],
     })

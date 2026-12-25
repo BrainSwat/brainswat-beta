@@ -1,8 +1,13 @@
 """B107: bare repository defaults and one-time import refs."""
 
+import os
+import subprocess
+from pathlib import Path
+
 import pytest
 
 from helpers import sample_project_cfg
+from ma_git import git_http_gateway
 from ma_git.git_http_gateway import init_bare_repo
 from ma_git.worktree_manager import WorktreeManager
 from test_project_import import anyio_backend, git, server  # noqa: F401
@@ -67,3 +72,22 @@ def test_base_repo_repairs_origin_head_after_old_default_branch_is_deleted(tmp_p
     assert manager.ensure_base_repo("shop", str(bare)) == clone
     assert git(clone, "symbolic-ref", "refs/remotes/origin/HEAD") == f"refs/remotes/origin/{integration}"
     assert git(clone, "for-each-ref", "refs/remotes/origin/main") == ""
+
+
+@pytest.mark.parametrize("system, path", [("nt", ["/prefix/bin", "/usr/bin"]), ("posix", ["/usr/bin"])])
+def test_the_backend_finds_the_libraries_of_a_git_without_an_installer(monkeypatch, system, path):
+    """MinGit keeps its DLLs in <prefix>/bin; started on its own, git-http-backend.exe does not look there."""
+    backend, env = Path("/prefix/libexec/git-core/git-http-backend.exe"), {"PATH": "/usr/bin"}
+    monkeypatch.setattr(os, "name", system)
+    git_http_gateway._add_git_libraries(env, backend)
+    monkeypatch.undo()
+    assert [Path(entry).as_posix() for entry in env["PATH"].split(os.pathsep)] == path
+
+
+def test_what_a_deletion_left_of_a_repository_is_completed(tmp_path):
+    left = tmp_path / "bare" / "shop.git" / "objects" / "49"
+    left.mkdir(parents=True)
+    (left / "5c4132ad88d19dbf2e9010c82d01a7c7500bc0").write_bytes(b"old")
+    bare = init_bare_repo(tmp_path / "bare", "shop", integration_branch="agent/integration")
+    head = subprocess.run(["git", "--git-dir", str(bare), "rev-parse", "--verify", "agent/integration"], capture_output=True)
+    assert head.returncode == 0

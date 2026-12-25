@@ -19,7 +19,7 @@ from ma_core.serve import create_unified_app
 from ma_studio.policy_compiler import compile_topology_policy
 from ma_worker import env_mcp, env_remote
 from ma_worker.env_lock import EnvLockClient, env_lock, env_lock_client, run_with_env_lock, write_env_lock_context
-from tests.helpers import sample_project_cfg, sample_studio_state, sample_task
+from tests.helpers import NO_GAPS, mock_executor, sample_project_cfg, sample_studio_state, sample_task
 
 AGENT = "agent-a"
 ENV = {"id": "env-1", "name": "bench", "env_type": "local", "worker_node_id": "node-1", "permission": "exec"}
@@ -42,7 +42,8 @@ def broker(tmp_path: Path):
     sched.register_project(sample_project_cfg("demo"))
     sched.set_topology_policy(project_id="demo", policy=_policy())
     sched.register_worker({
-        "schema_version": "1.0", "node_id": "node-1", "host_os": "linux", "reported_at": utc_now_iso(), "executors": [],
+        "schema_version": "1.0", "node_id": "node-1", "host_os": "linux", "reported_at": utc_now_iso(),
+        "executors": [mock_executor(AGENT)],
     })
     run_id = sched.create_or_update_run(project_id="demo", goal="g")["run_id"]
     tasks = [sample_task(project_id="demo", run_id=run_id, task_id=t, title=f"Task {t}", target_agent=AGENT) for t in ("t1", "t2", "t3")]
@@ -119,6 +120,7 @@ def test_a_brains_snapshot_says_who_could_take_work_now_and_where_a_command_runs
         "schema_version": "1.0", "node_id": "node-1", "host_os": "linux", "reported_at": utc_now_iso(),
         "executors": [{
             "agent_id": agent, "executor_type": "mock", "adapter_mode": "cli_exec", "health_detail": "",
+            "permission_gaps": NO_GAPS,
             "health": "OFFLINE" if agent == "down-1" else "READY", "capabilities": [], "current_load": 0,
             "max_concurrency": 3,  # the fixture's three tasks hold every slot of AGENT
         } for agent in targets[:-1]],

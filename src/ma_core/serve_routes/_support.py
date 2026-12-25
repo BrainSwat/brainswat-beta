@@ -2,28 +2,41 @@
 
 from __future__ import annotations
 
-import asyncio
 import json
 import platform
-from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Request
 
 from ma_broker.scheduler import BrokerScheduler
+from ma_broker.scheduling.brain_turns import OWN_FOLDER_CAPABILITY
 import ma_studio
 from ma_core.config import PROJECT_TEMPLATE_FILE, BrokerConfig
-from ma_core.messages import tr
+from ma_core.messages import current_lang, tr
+from ma_core.operator_auth import decide, from_local_studio_page
 
 
 STUDIO_DIR = Path(ma_studio.__file__).resolve().parent
 STATIC_DIR = STUDIO_DIR / "static"
 
+from ma_studio.auto_team import PLANNER_CLI  # noqa: E402
 from ma_studio.compiler import GATEWAY_HINT_KEY, compile_agent_prompt  # noqa: E402
 from ma_studio.models import StudioStore, canvases_by_project, resolve_project_canvases  # noqa: E402
 from ma_studio.policy_compiler import canvas_project_cards, compile_project_policies  # noqa: E402
 from ma_studio.sync_engine import compile_brain_instructions, is_brain_agent  # noqa: E402
+
+
+def require_operator(app: FastAPI, cfg: BrokerConfig, request: Request) -> None:
+    """Stricter than the rest of Studio, which trusts loopback: local mode accepts only the Studio page itself."""
+    if from_local_studio_page(cfg, dict(request.headers), request.url.scheme):
+        return
+    auth = decide(
+        local_only=False, token=app.state.operator_token, method=request.method, path=request.url.path,
+        query_string="", client_host="", headers=dict(request.headers), scheme=request.url.scheme,
+    )
+    if not auth.allowed:
+        raise HTTPException(status_code=auth.status, detail=auth.message)
 
 
 def _brain_gateway_url(config: BrokerConfig) -> str | None:
@@ -160,7 +173,8 @@ def _publish_canvas_policies(
         if current and not current.get("revoked"):
             sched.set_topology_policy(project_id, revoked_policy(project_id, current))
     if only_project_id is None:
-        sched.sync_brain_projects(brain_projects_from_canvases(state))
+        # A planner on another computer that is on no canvas any more keeps nothing, not even its token.
+        sched.sync_brain_projects({**dict.fromkeys(sched.joined_brains(), []), **brain_projects_from_canvases(state)})
     return published
 
 
@@ -274,27 +288,8 @@ def revoked_policy(project_id: str, previous: dict[str, Any] | None = None) -> d
     }
 
 
-def _env_worker_node_id(binding: Any, get_embedded_node_id: Callable[[], str | None]) -> str | None:
-    node_id = str(binding or "").strip()
-    return get_embedded_node_id() if node_id in ("", "broker-local") else node_id
-
-
 def _unhosted_env_error(env_id: str) -> str:
     return tr("probe.unhosted", env_id=env_id)
-
-
-async def _wait_for_env_diagnostic(
-    sched: BrokerScheduler, *, node_id: str, kind: str, payload: dict[str, Any], timeout_sec: float,
-) -> dict[str, Any] | None:
-    diag_id = sched.enqueue_node_diagnostic(node_id=node_id, kind=kind, payload=payload)["diag_id"]
-    loop = asyncio.get_running_loop()
-    deadline = loop.time() + timeout_sec
-    while loop.time() < deadline:
-        diag = sched.get_diagnostic(diag_id)
-        if diag and diag.get("status") in ("PASSED", "FAILED"):
-            return diag
-        await asyncio.sleep(0.2)
-    return None
 
 
 def _seed_default_project(app: FastAPI, broker_base_url: str) -> None:
@@ -448,6 +443,76 @@ def _is_ssh_config_alias(alias: str) -> bool:
     return False
 
 
+def operator_task_language() -> str:
+    """The task language a project starts with: the one the operator uses Studio in. Its card can change it."""
+    return "zh-CN" if current_lang() == "zh" else "en"
+
+
+def project_card_entity(project: dict[str, Any], *, path: str = "") -> dict[str, Any]:
+    """The Studio inventory entry of a project registered in the Broker."""
+    pid, git_cfg = project["project_id"], project["config"]["git"]
+    return {
+        "id": f"dir-{pid}",
+        "kind": "project",
+        "name": project.get("name") or pid,
+        "summary_hint": project["config"].get("description") or "Project registered in Broker",
+        "project_id": pid,
+        "path": path,
+        "git_remote": git_cfg.get("bare_repo_url", ""),
+        "integration_branch": git_cfg.get("integration_branch", "agent/integration"),
+        "protected_branches": list(git_cfg.get("protected_branches", ["main"])),
+        "worktree_mode": True,
+        "base_prompt": "",
+    }
+
+
+def planner_refusal(node: dict[str, Any] | None, executor_type: str, *, here: bool) -> dict[str, str] | None:
+    """Why the operator cannot make this agent a planner, as a code and a text; None when they can. `node` is its computer
+    as `list_workers` or `list_nodes_overview` has it, `here`: it is this one."""
+    code = None
+    if executor_type not in PLANNER_CLI:
+        code = "cannot_plan"
+    elif not here and executor_type == "agy":  # one set of planner tools per computer, for that computer's own projects
+        code = "cannot_plan_elsewhere"
+    elif node is None or node["node_status"] != "ONLINE":
+        code = "planner_offline"
+    elif not here and OWN_FOLDER_CAPABILITY not in (node.get("worker_capabilities") or []):
+        code = "planner_elsewhere"  # its Worker needs a folder that exists there and an address, and nobody here knows them
+    elif any(tool.get("executor_type") == executor_type and tool.get("login_state") == "logged_out"
+             for tool in node.get("discovered_tools") or []):
+        code = "planner_signed_out"
+    return {"code": code, "text": tr(f"team.{code}")} if code else None
+
+
+def queue_brain_activation(
+    store: StudioStore, sched: BrokerScheduler, *, brain_id: str, name: str, node_id: str, agent_id: str | None,
+    project_ids: list[str], broker_url: str, cli_type: str, scope: str, project_dir: str | None,
+) -> dict[str, Any]:
+    """Issue the Brain's own token and have the Worker register and test its MCP server (F2). The token travels inside
+    the diagnostic and is not in the returned view. Raises StateConflictError or ValueError."""
+    token, created = sched.issue_brain_token(brain_id, name[:80], project_ids)
+    # F61: once its agent is a Brain on a canvas, the Brain covers the projects of all those canvases.
+    covered = brain_projects_from_canvases(store.get_state(), {brain_id: agent_id}).get(brain_id) if agent_id else None
+    if covered:
+        project_ids = sched.sync_brain_projects({brain_id: covered}).get(brain_id, project_ids)
+    diag = sched.enqueue_node_diagnostic(
+        node_id=node_id,
+        kind="provision_brain",
+        agent_id=agent_id,
+        payload={
+            "broker_url": broker_url,
+            "cli_type": cli_type,
+            "scope": scope,
+            "project_dir": project_dir,
+            "brain_id": brain_id,
+            "brain_token": token,
+            # B103: the address the Brain's duties print for fetching from another machine, if any.
+            "gateway_url": _brain_gateway_url(sched.config),
+        },
+    )
+    return {**diag, "brain_id": brain_id, "brain_created": created, "project_ids": project_ids}
+
+
 def _place_registered_projects(store: StudioStore, sched: Any) -> None:
     """Show the Broker's projects on a blank-slate canvas (F1).
 
@@ -466,20 +531,7 @@ def _place_registered_projects(store: StudioStore, sched: Any) -> None:
             pid = project["project_id"]
             if pid in by_project:
                 continue
-            git_cfg = project["config"]["git"]
-            entry = {
-                "id": f"dir-{pid}",
-                "kind": "project",
-                "name": project.get("name") or pid,
-                "summary_hint": project["config"].get("description") or "Project registered in Broker",
-                "project_id": pid,
-                "path": "",
-                "git_remote": git_cfg.get("bare_repo_url", ""),
-                "integration_branch": git_cfg.get("integration_branch", "agent/integration"),
-                "protected_branches": list(git_cfg.get("protected_branches", ["main"])),
-                "worktree_mode": True,
-                "base_prompt": "",
-            }
+            entry = project_card_entity(project)
             if any(d.get("id") == entry["id"] for d in project_entities):
                 continue
             project_entities.append(entry)

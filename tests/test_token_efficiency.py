@@ -15,6 +15,7 @@ import subprocess
 import tempfile
 import textwrap
 import unittest
+from dataclasses import replace
 from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
@@ -26,6 +27,7 @@ from helpers import make_report, python_cli, sample_project_cfg, sample_studio_s
 from ma_brain.handoff_policy import build_compact_snapshot, compact_event, compact_report, compact_workers
 from ma_brain.mcp_server import BrokerBrainClient, create_mcp_server
 from ma_broker.scheduler import ACTIONABLE_EVENT_TYPES, BrokerScheduler
+from ma_broker.scheduling.task_permission import PERMISSION_GUIDANCE
 from ma_broker.server import MAX_EVENTS_PER_AWAIT, create_broker_app
 from ma_broker.storage import BrokerStorage
 from ma_core.config import BrokerConfig, WorkerConfig
@@ -216,6 +218,41 @@ class CompactViewTests(unittest.TestCase):
             **compact, "tasks": [], "accepted_tasks_collapsed": 11,
         })
 
+    def test_the_permission_paragraph_is_constant_and_pushes_no_task_out(self) -> None:
+        """It is read at the start of every turn: a change here is paid for by every planner, so make it on purpose."""
+        self.assertEqual(PERMISSION_GUIDANCE, (
+            "A task spec may name a `permission_level`: `read` (changes no file), `edit` (changes code, its commands "
+            "have no network), `edit_net` (the same with network) or `full` (no limits on that machine). Mostly leave "
+            "it out: work on code then runs with network, and reviews, checks and research read-only. Name `edit` for "
+            "work that needs no network, and a higher level only when the work cannot be done without it. At a level "
+            "listed for an agent in `asks_first` the task waits for the user first, because that agent cannot hold the "
+            "level's limits on its machine: name it there only when the limit matters. Above an "
+            "agent's `max_permission` (given here when it is not `edit_net`) the task waits until the user allows it; "
+            "an agent at `read` only looks, so give it no code to change. When an agent stopped with "
+            "`needs_permission`, `retry_task` with `permission_level` lets it go on from where it was."
+        ))
+        snapshot = {
+            "project_id": PID, "circuit_state": "CLOSED", "consecutive_failures": 0,
+            "tasks_summary": [
+                {"task_id": f"t{i}", "title": f"Task {i}", "target_agent": "codex-1", "status": "QUEUED", "attempt_no": 1}
+                for i in range(20)
+            ],
+        }
+        self.assertEqual(
+            build_compact_snapshot({**snapshot, "permission_levels": PERMISSION_GUIDANCE}, max_bytes=1200),
+            {**build_compact_snapshot(snapshot, max_bytes=1200), "permission_levels": PERMISSION_GUIDANCE},
+        )
+
+    def test_a_planner_can_name_a_permission_level_in_the_tools(self) -> None:
+        client = BrokerBrainClient()
+        mcp = create_mcp_server(client)
+        retry = next(t for t in asyncio.run(mcp.list_tools()) if t.name == "retry_task")
+        self.assertIn("`permission_level` changes what the task may do from here on.", retry.description)
+        self.assertIn("permission_level", retry.input_schema["properties"])
+        with patch.object(client, "call", return_value={}) as call:
+            asyncio.run(mcp.call_tool("retry_task", {"project_id": PID, "task_id": "t1", "permission_level": "edit_net"}))
+        self.assertEqual(call.call_args.kwargs.get("json_body", call.call_args.args[-1])["permission_level"], "edit_net")
+
     def test_pending_planning_runs_fit_the_snapshot_budget(self) -> None:
         snapshot = {
             "project_id": PID, "circuit_state": "CLOSED", "consecutive_failures": 0,
@@ -262,6 +299,7 @@ class CompactViewTests(unittest.TestCase):
                             "agent_id": "codex-1", "executor_type": "codex", "health": "READY",
                             "health_detail": "Resolved binary: /usr/bin/codex", "capabilities": ["code_edit"],
                             "current_load": 1, "max_concurrency": 2, "supported_sandboxes": ["workspace-write"],
+                            "ceiling": "edit", "permission_gaps": {"read": [], "edit": ["write"]},
                             "available_models": [f"m{i}" for i in range(30)],
                         }
                     ],
@@ -277,6 +315,8 @@ class CompactViewTests(unittest.TestCase):
         self.assertEqual(ex["agent_id"], "codex-1")
         self.assertNotIn("worker_id", ex)
         self.assertEqual(ex["load"], "1/2")
+        self.assertNotIn("max_permission", ex, "it is set per project, and this view knows no project")
+        self.assertNotIn("permission_gaps", ex, "that is the operator's to judge")
         self.assertNotIn("health_detail", ex, "only shown when the executor is not READY")
         self.assertEqual(len(ex["available_models"]), 8)
         dumped = json.dumps(view)
@@ -551,7 +591,9 @@ class AgyFixRoundTests(unittest.TestCase):
             self.assertEqual(settings["toolPermission"], "proceed-in-sandbox")
             allow = settings["permissions"]["allow"]
             self.assertEqual(allow[:2], ["mcp(ma-env/*)", "read_url(*)"])  # B73; the sandbox's network (B189)
-            self.assertTrue(all(rule.startswith("read_file(") for rule in allow[2:]), allow)
+            # agy 1.6.4: without such a rule its commands cannot write the worktree. An older Broker names no level.
+            own = [f"write_file({path})" for path in (self.inv.worktree_path, self.inv.artifact_dir)]
+            self.assertEqual([rule for rule in allow[2:] if not rule.startswith("read_file(")], own)
             self.assertEqual(argv[argv.index("--add-dir") + 1], str(self.inv.artifact_dir))
 
     def test_without_a_sandbox_commands_stay_allowed_and_the_profile_says_so(self) -> None:
@@ -566,6 +608,40 @@ class AgyFixRoundTests(unittest.TestCase):
         with patch("ma_worker.adapters.agy_adapter.shutil.which", lambda name, *a, **k: name):
             detail = asyncio.run(self.adapter.probe()).health_detail
         self.assertIn("without a sandbox on this machine: cannot create the sandbox's user namespace", detail)
+
+    def _at_level(self, level: str) -> tuple[list[str], dict]:
+        """The rounds of a run at a level: whether each asked for the sandbox, and the settings, equal for both."""
+        self.inv = replace(self.inv, sandbox_mode="workspace-write", permission_level=level)
+        asyncio.run(self._run_two_rounds())
+        first, second = self.calls()[-2:]
+        settings = [json.loads(argv[argv.index("--settings") + 1]) for argv in (first, second)]
+        self.assertEqual(settings[0], settings[1])
+        return ["--sandbox" in argv for argv in (first, second)], settings[0]
+
+    def test_a_level_decides_the_network_the_writable_directories_and_the_sandbox(self) -> None:
+        own = [f"write_file({path})" for path in (self.inv.worktree_path, self.inv.artifact_dir)]
+        for level, network in (("edit", []), ("edit_net", ["read_url(*)"])):
+            sandbox, settings = self._at_level(level)
+            allow = [rule for rule in settings["permissions"]["allow"] if not rule.startswith("read_file(")]
+            self.assertEqual((sandbox, settings["toolPermission"]), ([True, True], "proceed-in-sandbox"))
+            self.assertEqual(allow, ["mcp(ma-env/*)", *network, *own])
+        sandbox, settings = self._at_level("full")  # the one run that takes `command(*)` where there is a sandbox
+        self.assertEqual((sandbox, "toolPermission" in settings), ([False, False], False))
+        self.assertLessEqual({"command(*)", "write_file(*)", "read_url(*)"}, set(settings["permissions"]["allow"]))
+        self.assertNotIn("Command sandbox", self.prompt_of(self.calls()[-2]))
+        self.assertEqual(self._at_level("read")[1]["permissions"]["allow"][:2], ["mcp(ma-env/*)", "read_url(*)"])
+        with patch("ma_worker.adapters.agy_adapter.shutil.which", lambda name, *a, **k: name):
+            gaps = asyncio.run(self.adapter.probe()).permission_gaps
+        self.assertEqual(gaps, {"read": [], "edit": [], "edit_net": [], "full": []})
+
+    def test_levels_without_a_sandbox_report_what_they_cannot_hold(self) -> None:
+        os.environ["FAKE_AGY_NO_SANDBOX"] = "1"
+        self.addCleanup(os.environ.pop, "FAKE_AGY_NO_SANDBOX", None)
+        self.assertEqual(self._at_level("edit")[1], {"permissions": {"allow": ["command(*)", "mcp(ma-env/*)"]}})
+        self.assertIn("read_url(*)", self._at_level("edit_net")[1]["permissions"]["allow"])
+        with patch("ma_worker.adapters.agy_adapter.shutil.which", lambda name, *a, **k: name):
+            gaps = asyncio.run(self.adapter.probe()).permission_gaps
+        self.assertEqual(gaps, {"read": ["write"], "edit": ["write", "network"], "edit_net": ["write"], "full": []})
 
     def test_a_proxy_in_the_git_configuration_is_named_in_the_prompt(self) -> None:
         worktree = self.inv.worktree_path

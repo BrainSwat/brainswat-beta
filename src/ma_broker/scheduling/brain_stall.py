@@ -20,6 +20,9 @@ Brain). One stall episode lasts until the Brain calls `await_events` again (`sta
 sent, by the watchdog or the operator); within it there is no second automatic wake, and the inbox item stays. When
 the Worker reports that the session's last message is a provider usage limit (`quota_detail`, `quota_resume_at`),
 the item says `reason="quota"` with `resume_at`, and the automatic wake waits until that time (never without one).
+
+A Brain that runs turn by turn (`brain_turns.py`) stops when its breaker opens. It gets the same item, with the reason
+`stopped`, `limit` or `sign_in` and the CLI's own words, and the same wake: exactly one more turn, never an automatic one.
 """
 
 from __future__ import annotations
@@ -30,7 +33,7 @@ from datetime import datetime, timezone
 from sqlite3 import Connection
 from typing import Any
 
-from ma_broker.scheduling.brain_turns import INTERACTIVE_HEARTBEAT_SEC
+from ma_broker.scheduling.brain_turns import INTERACTIVE_HEARTBEAT_SEC, stopped_reason
 from ma_broker.scheduling.common import StateConflictError
 from ma_broker.scheduling.inbox import _action, _q
 from ma_core.config import utc_now_iso
@@ -199,9 +202,25 @@ class BrainStallMixin:
     def _inbox_brain_stalled_items(
         self, project_id: str, runs: dict[str, Any], now: float,
     ) -> list[dict[str, Any]]:
-        """One `brain_stalled` item per stalled Brain that serves this project, while work is still waiting."""
+        """One `brain_stalled` item per stalled Brain that serves this project, while work is still waiting, and one per
+        Brain whose turns are stopped: it takes nothing up until the operator wakes it."""
         out: list[dict[str, Any]] = []
         with self.storage.transaction() as conn:
+            for brain in map(dict, conn.execute(
+                "SELECT * FROM brains WHERE turn_executor IS NOT NULL AND driver_state = 'CIRCUIT_OPEN'"
+                " AND revoked_at IS NULL ORDER BY brain_id",
+            ).fetchall()):
+                stopped = stopped_reason(brain)
+                if stopped is None or project_id not in (self.storage.loads(brain["project_ids_json"], []) or []):
+                    continue
+                at = epoch_iso(brain["turn_finished_at"])
+                out.append({
+                    "kind": "brain_stalled", "run_id": None, "task_id": None, "brain_id": brain["brain_id"],
+                    "reason": "sign_in" if stopped["sign_in"] else "limit" if stopped["limit"] else "stopped",
+                    "paused_reason": stopped["reason"], "resume_at": None, "last_await_at": at, "sort_at": at,
+                    "action": {"kind": "wake_brain", "brain_id": brain["brain_id"]},
+                    "actions": [_action("wake_brain", "POST", f"/api/live/brains/{_q(brain['brain_id'])}/wake")],
+                })
             rows = conn.execute(
                 "SELECT * FROM brains WHERE stalled_since IS NOT NULL AND revoked_at IS NULL ORDER BY brain_id",
             ).fetchall()
@@ -236,6 +255,8 @@ class BrainStallMixin:
     ) -> dict[str, Any]:
         """Stop and resume a managed Claude background Brain's session with a wake prompt (one restart).
 
+        A Brain that runs turn by turn and has stopped, or waits before its next try, gets one more turn at once.
+
         `automatic` is the pending work when the watchdog wakes the Brain: the stall episode then stays open (the
         inbox item remains until the Brain awaits again) and the operator gets a `brain.wakeup_started` event.
         """
@@ -247,7 +268,13 @@ class BrainStallMixin:
             if row is None or row["revoked_at"]:
                 raise LookupError(f"Brain '{brain_id}' not found")
             brain = dict(row)
-            if not brain["managed"] or brain["turn_executor"] or not brain["driver_diag_id"]:
+            if brain["managed"] and brain["turn_executor"]:
+                if brain["driver_state"] not in ("CIRCUIT_OPEN", "FAILED"):
+                    raise StateConflictError(f"Brain '{brain_id}' has not stopped; nothing to wake")
+                self._one_more_turn_in_tx(conn, brain_id, msg("brain.retry_operator"))
+                return {"kind": "brain_turns", "brain_id": brain_id, "node_id": brain["managed_node_id"],
+                        "status": "IDLE", "driver_state": "IDLE"}
+            if not brain["managed"] or not brain["driver_diag_id"]:
                 raise StateConflictError(f"Brain '{brain_id}' is not a managed Claude background session; nothing to wake")
             if not brain["session_id"]:
                 raise StateConflictError(f"Brain '{brain_id}' has no recorded session to resume; restart it instead")

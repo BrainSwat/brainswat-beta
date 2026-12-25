@@ -3,8 +3,9 @@
 File bytes go from the Broker's own repository straight to the operator's browser. They never enter an event, the
 database, a Brain's tools or a Worker's report (invariant 4).
 
-A request names a file by task, attempt and side (before / after), or by project and branch (integration / main). The
-commit is always worked out here; a request cannot name one.
+A request names a file by task, attempt and side (before / after), or by project and branch: `integration` is the newest
+code (with the side `before`: as it was before the batch that waits to be delivered), `main` what is delivered already.
+The commit is always worked out here; a request cannot name one.
 """
 
 from __future__ import annotations
@@ -18,10 +19,12 @@ from urllib.parse import quote
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 
+from ma_broker.scheduler import BrokerScheduler
 from ma_core import file_preview, integrations
 from ma_core.config import BrokerConfig
 from ma_core.office_preview import OfficeError
-from ma_git.repo_files import Blob, RepoFileError, branch_head, find_blob, list_folder, read_blob, stream_blob
+from ma_core.serve_routes.live_sync import batch_base, main_branch
+from ma_git.repo_files import Blob, RepoFileError, branch_head, find_blob, list_folder, merge_base, read_blob, stream_blob
 from ma_git.task_diff import TaskDiffUnavailable, resolve_task_commits
 
 T = TypeVar("T")
@@ -97,24 +100,37 @@ def _byte_range(header: str, size: int) -> tuple[int, int] | None:
     return start, end
 
 
-def register_live_file_routes(app: FastAPI, *, cfg: BrokerConfig) -> None:
-    def project_branch(project_id: str, ref: str) -> tuple[Path, str]:
-        row = app.state.storage.query_one("SELECT config_json FROM projects WHERE project_id = ?", (project_id,))
-        if row is None:
+def register_live_file_routes(app: FastAPI, *, cfg: BrokerConfig, sched: BrokerScheduler) -> None:
+    def project_commit(project_id: str, ref: str, side: str = "after") -> tuple[Path, str, str]:
+        """The project's repository, the branch as it is called, and its commit; 404 when there is none. Blocks on Git."""
+        project = sched.get_project(project_id)
+        if not project:
             raise HTTPException(status_code=404, detail="Project not found")
-        git = app.state.storage.loads(row["config_json"])["git"]
-        branch = (git.get("protected_branches") or ["main"])[0] if ref == "main" else git.get("integration_branch", "agent/integration")
-        return cfg.bare_repos_dir / f"{project_id}.git", branch.removeprefix("refs/heads/")
+        repo = cfg.bare_repos_dir / f"{project_id}.git"
+        main, newest = main_branch(project), str(project["config"]["git"].get("integration_branch", "agent/integration")).removeprefix("refs/heads/")
+        branch = main if ref == "main" else newest
+        if ref == "integration" and side == "after":
+            commit = branch_head(repo, branch)
+        else:
+            # The Broker's own copy need not have the branch the code came from, and what it has may be old.
+            try:
+                commit = batch_base(sched, project)
+            except (ValueError, OSError):  # its folder is gone, or its branch
+                commit = None
+            commit = commit or branch_head(repo, main)
+            head = branch_head(repo, newest)
+            if commit and head and ref == "integration":
+                commit = merge_base(repo, commit, head)
+        if commit is None:
+            raise HTTPException(status_code=404, detail={"code": "no_branch", "branch": branch, "message": f"The project has no branch {branch}"})
+        return repo, branch, commit
 
     def open_commit(project_id: str, task_id: str | None, attempt_no: int | None, side: str, ref: str) -> tuple[Path, str]:
         if task_id:
             commits = with_task_commits(
                 app, cfg, resolve_task_commits, project_id=project_id, task_id=task_id, attempt_no=attempt_no)
             return cfg.bare_repos_dir / f"{project_id}.git", commits["base" if side == "before" else "head"]
-        repo, branch = project_branch(project_id, ref)
-        commit = branch_head(repo, branch)
-        if commit is None:
-            raise HTTPException(status_code=404, detail=f"The project has no branch {branch}")
+        repo, _, commit = project_commit(project_id, ref, side)
         return repo, commit
 
     def open_file(repo: Path, commit: str, path: str) -> Blob:
@@ -142,7 +158,7 @@ def register_live_file_routes(app: FastAPI, *, cfg: BrokerConfig) -> None:
         repo, commit = open_commit(project_id, task_id, attempt_no, side, ref)
         blob = open_file(repo, commit, path)
         kind, limit = file_preview.file_kind(path), file_preview.size_limit(path)
-        info: dict[str, Any] = {"path": path, "kind": kind, "size": blob.size, "commit": commit, "limit": limit}
+        info: dict[str, Any] = {"path": path, "kind": kind, "size": blob.size, "commit": commit, "oid": blob.oid, "limit": limit}
         if blob.symlink:
             info["kind"] = "symlink"
         elif blob.size > limit:
@@ -241,10 +257,7 @@ def register_live_file_routes(app: FastAPI, *, cfg: BrokerConfig) -> None:
 
     @app.get("/api/live/files/tree")
     def live_file_tree(project_id: str, folder: str = "", ref: Ref = "integration") -> JSONResponse:
-        repo, branch = project_branch(project_id, ref)
-        commit = branch_head(repo, branch)
-        if commit is None:
-            raise HTTPException(status_code=404, detail={"code": "no_branch", "branch": branch, "message": f"The project has no branch {branch}"})
+        repo, branch, commit = project_commit(project_id, ref)
         try:
             entries, truncated = list_folder(repo, commit, folder)
         except RepoFileError as exc:
@@ -278,6 +291,6 @@ def register_live_file_routes(app: FastAPI, *, cfg: BrokerConfig) -> None:
                 kind = file_preview.file_kind(change["path"])
                 if kind != "other" and change.get("change_type") != "D":
                     files.append({"task_id": row["task_id"], "title": row["title"], "attempt_no": row["attempt_no"],
-                                  "path": change["path"], "kind": kind, "merged": bool(row["merge_commit"])})
+                                  "path": change["path"], "kind": kind, "change_type": change.get("change_type"), "merged": bool(row["merge_commit"])})
         files.sort(key=lambda item: item["kind"] == "markdown")  # text notes last: every run writes some
         return JSONResponse({"files": files[:50], "total": len(files)}, headers={"Cache-Control": "no-store"})

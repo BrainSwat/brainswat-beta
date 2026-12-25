@@ -13,8 +13,8 @@ from fastapi.responses import JSONResponse
 from ma_broker.scheduler import BrokerScheduler, StateConflictError
 from ma_broker.scheduling.nodes import AccountRefreshRateLimitError
 from ma_core.config import BrokerConfig
-from ma_core.operator_auth import decide, from_local_studio_page
 from ma_core.release import ReleaseUnavailable, find_release
+from ma_core.serve_routes._support import require_operator
 from ma_core.version import build_id, package_version
 
 
@@ -62,7 +62,7 @@ def register_live_node_routes(
         nodes = sched.list_nodes_overview()
         for node in nodes:
             node_id = node["node_id"]
-            reason = unavailable if release is None else sched.worker_upgrade_unavailable_reason(
+            reason = unavailable if release is None and not node["tailnet"] else sched.worker_upgrade_unavailable_reason(
                 node_id, node, release=release, embedded_node_id=embedded_node_id,
             )
             node.update(
@@ -80,19 +80,8 @@ def register_live_node_routes(
             "nodes": nodes,
         }
 
-    def require_operator(request: Request) -> None:
-        # Stricter than the rest of Studio, which trusts loopback: local mode accepts only the Studio page itself.
-        if from_local_studio_page(cfg, dict(request.headers), request.url.scheme):
-            return
-        auth = decide(
-            local_only=False, token=app.state.operator_token, method=request.method, path=request.url.path,
-            query_string="", client_host="", headers=dict(request.headers), scheme=request.url.scheme,
-        )
-        if not auth.allowed:
-            raise HTTPException(status_code=auth.status, detail=auth.message)
-
     def queue_cli(node_id: str, cli: str, kind: str, request: Request) -> dict[str, Any]:
-        require_operator(request)
+        require_operator(app, cfg, request)
         try:
             return sched.enqueue_node_diagnostic(
                 node_id=node_id, kind=kind, payload={"cli": cli}, operator_cli_request=True,
@@ -113,7 +102,7 @@ def register_live_node_routes(
     @app.post("/api/live/nodes/{node_id}/upgrade")
     async def live_upgrade_worker(node_id: str, request: Request) -> dict[str, Any]:
         """Queue an upgrade_worker diagnostic for a remote node using the Broker's staged release."""
-        require_operator(request)
+        require_operator(app, cfg, request)
         try:
             release = await asyncio.to_thread(find_release, cfg.data_dir)
             return sched.request_worker_upgrade(node_id, release=release, embedded_node_id=get_embedded_node_id())

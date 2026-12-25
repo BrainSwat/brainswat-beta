@@ -49,6 +49,46 @@ def _process_group_alive(pgid: int) -> bool:
     return True
 
 
+def _process_table() -> dict[int, tuple[int, int, bool]]:
+    """Every process on this POSIX machine as `pid: (parent, group, still running)`; empty when it cannot be read."""
+    table: dict[int, tuple[int, int, bool]] = {}
+    try:
+        if Path("/proc/self/stat").exists():
+            for entry in os.scandir("/proc"):
+                if entry.name.isdigit():
+                    try:  # The name in parentheses may hold spaces and parentheses of its own.
+                        stat = Path(entry.path, "stat").read_bytes().rpartition(b")")[2].split()
+                        table[int(entry.name)] = (int(stat[1]), int(stat[2]), stat[0] != b"Z")
+                    except (OSError, IndexError, ValueError):
+                        continue  # It has just ended.
+            return table
+        listed = subprocess.run(["ps", "-A", "-o", "pid=,ppid=,pgid=,stat="], capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=2.0)
+        for line in listed.stdout.splitlines():
+            pid, parent, group, state = line.split(None, 3)
+            table[int(pid)] = (int(parent), int(group), not state.startswith("Z"))
+    except (OSError, ValueError, subprocess.SubprocessError):
+        logger.debug("Could not list the processes of this machine", exc_info=True)
+    return table
+
+
+def _other_groups_below(pid: int) -> tuple[set[int], set[int]]:
+    """The groups and the single processes that the process `pid` started, directly or not, outside its own group.
+
+    Agent CLIs run each command in a session of its own, which killing the CLI's group does not reach.
+    """
+    table = _process_table()
+    below, found = set(), {pid}
+    while found:
+        found = {child for child, (parent, _, _) in table.items() if parent in found} - below - {pid}
+        below |= found
+    groups = {table[one][1] for one in below} & below
+    return groups, {one for one in below if table[one][1] not in groups | {pid}}
+
+
+def _process_alive(pid: int) -> bool:
+    return _process_table().get(pid, (0, 0, False))[2]
+
+
 @dataclass
 class ManagedProcess:
     proc: asyncio.subprocess.Process
@@ -61,7 +101,8 @@ class ManagedProcess:
         """Cleanly terminate the entire spawned process tree (including nested builds/servers).
 
         Waits a bounded time (TREE_EXIT_WAIT_SEC) and records in `tree_exited` whether the whole tree is gone:
-        on Windows every process in the Job Object, on POSIX every member of the process group.
+        on Windows every process in the Job Object, on POSIX every member of the process group and of the groups that
+        the processes below it opened.
         """
         loop = asyncio.get_running_loop()
         deadline = loop.time() + TREE_EXIT_WAIT_SEC
@@ -85,6 +126,15 @@ class ManagedProcess:
         elif not IS_WINDOWS:
             # start_new_session=True made the executor the leader of its own process group.
             pgid = self.proc.pid
+            # Looked up first: once the executor is gone nothing links them to it. Not after it was reaped, when its
+            # number may belong to a stranger.
+            groups, singles = _other_groups_below(pgid) if self.proc.returncode is None else (set(), set())
+            for kill, numbers in ((os.killpg, groups), (os.kill, singles)):
+                for number in numbers:
+                    try:
+                        kill(number, signal.SIGKILL)
+                    except (ProcessLookupError, PermissionError):
+                        pass
             try:
                 os.killpg(pgid, signal.SIGKILL)
             except (ProcessLookupError, PermissionError):
@@ -106,9 +156,12 @@ class ManagedProcess:
             # Cleanup must return even if the process has not exited by the deadline.
             logger.debug("Timed out waiting for PID %s to exit", self.proc.pid, exc_info=True)
         if not IS_WINDOWS:
-            while _process_group_alive(pgid) and loop.time() < deadline:
+            def running() -> bool:
+                return any(map(_process_group_alive, (pgid, *groups))) or any(map(_process_alive, singles))
+
+            while running() and loop.time() < deadline:
                 await asyncio.sleep(0.05)
-            tree_exited = self.proc.returncode is not None and not _process_group_alive(pgid)
+            tree_exited = self.proc.returncode is not None and not running()
         # A later call (reap after a timeout) cannot see the closed job again; a confirmed exit stays confirmed.
         self.tree_exited = self.tree_exited is True or (tree_exited and self.proc.returncode is not None)
 

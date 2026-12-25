@@ -7,8 +7,10 @@ import contextlib
 import hmac
 import json
 import logging
+import os
 import re
 import shlex
+import subprocess
 import sys
 import uuid
 from pathlib import Path
@@ -20,33 +22,37 @@ from pydantic import BaseModel, ConfigDict, StrictBool
 from sse_starlette.sse import EventSourceResponse
 
 from ma_broker.scheduler import BrokerScheduler, PolicyViolationError, StateConflictError
+from ma_broker.scheduling.brains import IDENTIFIER_PATTERN
 from ma_broker.scheduling.common import decode_task_escalation
 from ma_broker.scheduling.cross_review import InvalidReviewReferenceError
 from ma_broker.scheduling.explore import InvalidExplorationReferenceError
 from ma_broker.scheduling.project_deletion import ProjectDeletionBlocked
-from ma_broker.scheduling.projects import is_repository_at
+from ma_broker.scheduling.projects import checked_out_branch, is_repository_at, uncommitted_at
 from ma_core.config import BrokerConfig, utc_now_iso
 from ma_core import terminal_launch
 from ma_core.operator_auth import LOOPBACK_HOSTS, same_origin
 from ma_core.schemas import SchemaValidationError
 from ma_core.serve_routes._support import (
-    _brain_gateway_url,
     _publish_brain_instructions,
     _publish_canvas_policies,
     remove_project_from_studio,
     _require_registered_project,
-    brain_projects_from_canvases,
+    planner_refusal,
     load_project_template,
     new_project_manifest,
+    queue_brain_activation,
 )
 from ma_core.land_jobs import LandJobBusy, LandJobs
 from ma_core.messages import localize, msg, text, tr
 from ma_core.serve_routes.live_files import with_task_commits
+from ma_core.serve_routes.live_folder import register_live_folder_routes
+from ma_core.serve_routes.live_open_folder import can_choose_folder, register_live_open_folder_routes
 from ma_core.serve_routes.live_upstream import run_with_credential, upstream_http_error
 from ma_git.upstream import RESULT_BRANCH_PREFIX, UpstreamError, normalize_upstream_url, probe_upstream
-from ma_git.integration_export import EXPORT_BRANCH, EXPORT_REF
+from ma_git.integration_export import EXPORT_BRANCH, EXPORT_REF, exported_commit
 from ma_git.land_main import land_main
 from ma_network.tailscale_doctor import tailscale_self_status
+from ma_worker.dir_import import key_files_in, repositories_in, too_wide
 from ma_worker.harness import VerificationHarness
 from ma_git.task_diff import TaskDiff, read_task_diff
 
@@ -76,6 +82,7 @@ class UpdateBrainConfigRequest(BaseModel):
     allow_self_edit: StrictBool | None = None
     allow_self_approve: StrictBool | None = None
     allow_effort_choice: StrictBool | None = None
+    self_approve_after_review: StrictBool | None = None
 
 
 class SetRunOwnerRequest(BaseModel):
@@ -92,6 +99,19 @@ class ApproveDagRequest(BaseModel):
 
 class RejectDagRequest(BaseModel):
     feedback: str
+
+
+class TaskPermissionRequest(BaseModel):
+    decision: Literal["allow", "lower"]
+
+
+class AgentPermissionRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    ceiling: str | None = None
+    accept: str | None = None  # a level: what the agent cannot hold at it is accepted from now on
+    withdraw: str | None = None  # a level: what was accepted at it is not any more, so its next task asks again
+    confirm: StrictBool = False  # required with the ceiling `full`
 
 
 class OperatorMessageRequest(BaseModel):
@@ -226,32 +246,16 @@ def register_live_run_routes(
         if unknown:
             raise HTTPException(status_code=400, detail=f"Unknown project(s): {', '.join(unknown)}")
         try:
-            token, created = sched.issue_brain_token(brain_id, str(body.get("name") or brain_id)[:80], project_ids)
+            return queue_brain_activation(
+                store, sched, brain_id=brain_id, name=str(body.get("name") or brain_id), node_id=node_id,
+                agent_id=str(body.get("agent_id") or "") or None, project_ids=project_ids,
+                broker_url=str(body.get("broker_url") or broker_url), cli_type=str(body.get("cli_type") or ""),
+                scope=str(body.get("scope") or "user"), project_dir=str(body.get("project_dir") or "") or None,
+            )
         except StateConflictError as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
-        # F61: once its agent is a Brain on a canvas, the Brain covers the projects of all those canvases.
-        agent_id = str(body.get("agent_id") or "")
-        covered = brain_projects_from_canvases(store.get_state(), {brain_id: agent_id}).get(brain_id) if agent_id else None
-        if covered:
-            project_ids = sched.sync_brain_projects({brain_id: covered}).get(brain_id, project_ids)
-        diag = sched.enqueue_node_diagnostic(
-            node_id=node_id,
-            kind="provision_brain",
-            agent_id=str(body.get("agent_id") or "") or None,
-            payload={
-                "broker_url": str(body.get("broker_url") or broker_url),
-                "cli_type": str(body.get("cli_type") or ""),
-                "scope": str(body.get("scope") or "user"),
-                "project_dir": str(body.get("project_dir") or "") or None,
-                "brain_id": brain_id,
-                "brain_token": token,
-                # B103: the address the Brain's duties print for fetching from another machine, if any.
-                "gateway_url": _brain_gateway_url(cfg),
-            },
-        )
-        return {**diag, "brain_id": brain_id, "brain_created": created, "project_ids": project_ids}
 
     @app.get("/api/live/runs/{run_id}/reports")
     async def live_run_reports(run_id: str) -> dict[str, Any]:
@@ -288,6 +292,35 @@ def register_live_run_routes(
             "max_total_attempts_per_run": limits["max_total_attempts_per_run"],
             "max_retries_per_task": limits["max_retries_per_task"],
         }}
+
+    @app.get("/api/live/folders")
+    async def live_folders(path: str = "") -> dict[str, Any]:
+        """The folders inside one on this computer, for picking a project instead of typing its path: names and
+        whether each is a Git repository, never files. Without `path`, the user's home folder."""
+        def look() -> dict[str, Any]:
+            folder = Path(path).expanduser() if path.strip() else Path.home()
+            if not folder.is_absolute() or not folder.is_dir():
+                raise ValueError(tr("import.no_folder", path=path))
+            names = []
+            with os.scandir(folder) as entries:
+                for entry in entries:
+                    with contextlib.suppress(OSError):
+                        if not entry.name.startswith((".", "$")) and entry.is_dir():
+                            names.append({"name": entry.name, "git": os.path.lexists(os.path.join(entry.path, ".git"))})
+            drives = os.listdrives() if os.name == "nt" else []
+            return {
+                "path": str(folder), "parent": None if folder.parent == folder else str(folder.parent),
+                "git": os.path.lexists(folder / ".git"), "drives": drives, "home": str(Path.home()),
+                "wide": too_wide(str(folder)),  # to look through, never to open as a project
+                "folders": sorted(names, key=lambda item: item["name"].casefold())[:1000],
+            }
+
+        try:
+            return await asyncio.wait_for(asyncio.to_thread(look), timeout=8)
+        except TimeoutError as exc:
+            raise HTTPException(status_code=504, detail=tr("import.folder_slow")) from exc
+        except (OSError, ValueError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     @app.post("/api/live/projects")
     async def live_create_project(body: dict[str, Any]) -> dict[str, Any]:
@@ -335,6 +368,44 @@ def register_live_run_routes(
             upstream = {"url": url, "branch": branch}
             if sched.get_project(project_id):  # created while the address was being asked
                 raise HTTPException(status_code=409, detail=f"Project '{project_id}' already exists; bind it instead")
+        nested = body.get("repositories")  # "together": the repositories inside the folder are one project
+        folder_path = str(body.get("path") or "").strip() if source == "path" else ""
+        if folder_path and str(body.get("branch") or "").strip() and await asyncio.to_thread(too_wide, folder_path):
+            raise HTTPException(status_code=400, detail=tr("import.too_wide"))
+        if source == "path" and not str(body.get("branch") or "").strip():
+            # No branch named: the one checked out. Checked before anything is created, so a folder that cannot be
+            # opened leaves no project behind.
+            path = str(body.get("path") or "")
+
+            def look() -> tuple[str | None, list[str], list[str]]:
+                folder = Path(path).expanduser()
+                if not folder.is_absolute() or not folder.is_dir():
+                    raise ValueError(tr("import.no_folder", path=path))
+                if too_wide(str(folder)):
+                    raise ValueError(tr("import.too_wide"))
+                found = checked_out_branch(str(folder))
+                if found:
+                    return found, [], []
+                inside = repositories_in(str(folder))
+                told = body.get("key_files") == "left_out" or (inside and nested != "together")
+                return None, inside, [] if told else key_files_in(str(folder))
+
+            try:
+                found, inside, keys = await asyncio.wait_for(asyncio.to_thread(look), timeout=60)
+            except (TimeoutError, subprocess.TimeoutExpired) as exc:
+                raise HTTPException(status_code=504, detail=tr("import.folder_slow")) from exc
+            except (OSError, ValueError) as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
+            if inside and nested != "together":
+                raise HTTPException(status_code=409, detail={
+                    "code": "several_repositories", "repositories": inside[:50],
+                    "message": tr("import.several", count=len(inside)),
+                })
+            if keys:  # said once; they stay out of the project either way
+                raise HTTPException(status_code=409, detail={
+                    "code": "key_files", "files": keys, "message": tr("import.keys", names=", ".join(keys[:5])),
+                })
+            branch = found or branch
         try:
             manifest = new_project_manifest(
                 project_id, name=str(body.get("name") or "").strip(), branch=branch,
@@ -366,8 +437,13 @@ def register_live_run_routes(
             try:
                 path = str(body.get("path") or "")
                 # Off the loop: a plain directory is snapshotted first, which reads every file (B135).
-                staged = await asyncio.to_thread(sched.stage_local_import, project_id, branch=branch, source_path=path)
+                staged = await asyncio.to_thread(
+                    sched.stage_local_import, project_id, branch=branch, source_path=path,
+                    include_nested=nested == "together",
+                )
                 result["import"] = sched.import_project_code(project_id, branch=branch, source_path=path, staged=staged)
+                if staged["is_git"]:
+                    result["uncommitted"] = await asyncio.to_thread(uncommitted_at, staged["path"])
             except (StateConflictError, ValueError) as exc:
                 # The project stays, waiting for its code: retry the import or push instead.
                 result["import_error"] = str(exc)
@@ -389,6 +465,8 @@ def register_live_run_routes(
         (`project_source`); a Studio card's path is only shown. A node source (F60) means a directory on another
         machine, where the Broker host's paths mean nothing."""
         source = sched.project_source(project_id)
+        if source and source["kind"] == "several":
+            raise HTTPException(status_code=409, detail=tr("sources.one_only"))
         if source and source["kind"] == "node_dir":
             raise HTTPException(
                 status_code=400,
@@ -633,13 +711,23 @@ def register_live_run_routes(
                 ))
                 return outcome.all_required_passed, outcome.results
 
-            return land_main(
+            landed = land_main(
                 cfg.bare_repos_dir / f"{project_id}.git",
                 source_path=source_path, integration_branch=integration_branch, main_branch=main_branch,
                 job_id=job_id, work_root=cfg.data_dir / "land-main", verify=verify, progress=progress,
                 # Scheduler events go to asyncio queues, so the sync runs on the server's loop, not this thread.
                 sync_back=lambda: asyncio.run_coroutine_threadsafe(sync_back(), loop).result(timeout=120),
             )
+            if landed.get("outcome") == "landed":
+                async def note() -> None:
+                    sched.record_landing(project_id, branch=main_branch, path=source_path,
+                                         commit=landed["main_commit"], actor_id="operator")
+
+                try:  # before the job counts as done, so the page finds it; without it the landing is no less real
+                    asyncio.run_coroutine_threadsafe(note(), loop).result(timeout=30)
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning("The landing of %s was not recorded: %r", project_id, exc)
+            return landed
 
         try:
             return land_jobs.start(project_id, runner)
@@ -671,11 +759,15 @@ def register_live_run_routes(
             return sched.get_github_pr(project_id)
         except LookupError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except StateConflictError as exc:  # several sources: each has its own setting (`.../sources/{id}/github-pr`)
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
 
     @app.put("/api/live/projects/{project_id}/github-pr")
     async def live_set_github_pr(project_id: str, body: dict[str, Any]) -> dict[str, Any]:
         try:
             return sched.set_github_pr(project_id, body)
+        except StateConflictError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
         except ValueError:
             # Schema errors can quote an invalid literal credential.
             raise HTTPException(status_code=400, detail="Invalid GitHub PR settings. Use an env: or file: reference.") from None
@@ -703,11 +795,15 @@ def register_live_run_routes(
         kind is checked with the precondition its own route applies, so a delivery offered here is one that route
         accepts. `kind` names the route the click calls (pull_request: POST runs/{run_id}/pull-request; land:
         POST integration/land-main; write_back: POST integration/export; node_export: POST
-        integration/export-to-node), or is None when there is nowhere to deliver to."""
+        integration/export-to-node), or is None when there is nowhere to deliver to. `details.own_branch`: where no
+        pull request or landing is possible, the branch of its own that takes the result all the same. `ahead`, for a
+        project from an address: what it lacks of the result, counted here without asking its host."""
         project = sched.get_project(project_id)
         if not project:
             raise HTTPException(status_code=404, detail=f"Project '{project_id}' not found")
         source = sched.project_source(project_id)
+        if source and source["kind"] == "several":  # the click calls POST projects/{id}/deliveries
+            return sched.several_delivery_plan(project_id)
         kind = {"upstream": "pull_request", "local_dir": "land", "node_dir": "node_export"}.get((source or {}).get("kind"))
         if kind == "land" and not source["is_git"]:
             kind = "write_back"
@@ -724,6 +820,18 @@ def register_live_run_routes(
         if kind == "pull_request":
             target = sched.pull_request_target(project)
             plan["details"] = {"host": target["host"], "repository": target["repository"], "base": target["base"]}
+            if project["config"].get("upstream") and target["reason"] != "address":
+                upstream = sched.project_upstream(project_id)
+                plan["ahead"] = sched.baseline_counts(
+                    project_id, sched.upstream_local_commit(project_id, upstream["local_branch"]))["ahead"]
+            if target["reason"] in ("other_host", "local_upstream") and project["integration_commit"]:
+                # No pull request there, but a branch of its own (POST upstream/push) can be merged by hand.
+                last = sched.last_upstream_push(project_id, upstream["push_branch"])
+                plan["details"]["own_branch"] = {
+                    "branch": upstream["push_branch"], "base": upstream["branch"], "address": upstream["url"],
+                    "up_to_date": bool(last and last["commit"] == project["integration_commit"]),
+                }
+                plan["last"] = last and {"at": last["at"], "kind": "push", "branch": last["branch"]}
             if not target["available"]:
                 return refuse(f"pr_{target['reason']}", target["message"])
             if not target["enabled"]:
@@ -796,18 +904,30 @@ def register_live_run_routes(
         try:
             land_preconditions(project_id, project)
         except HTTPException as exc:
-            code = "no_verification" if not land_commands(project["config"]) else "land"
-            return refuse(code, exc.detail)
+            if land_commands(project["config"]):
+                return refuse("land", exc.detail)
+            # Nothing may go into the main branch unchecked, but a branch of its own takes nothing away from it
+            # (POST integration/export). `up_to_date`: that branch has this result already.
+            plan["details"]["own_branch"] = {
+                "branch": EXPORT_BRANCH, "up_to_date": exported_commit(source["path"]) == project["integration_commit"],
+            }
+            return refuse("no_verification", exc.detail)
         job = land_jobs.get(project_id)
         if job and job.get("status") == "running":
             return refuse("busy", tr("land.already_running", branch=main_branch))
         return {**plan, "available": True}
 
+    app.state.delivery_plan = delivery_plan
+
     @app.get("/api/live/projects/{project_id}/delivery")
     async def live_project_delivery(project_id: str, response: Response, run_id: str | None = None) -> dict[str, Any]:
         """B135: the one "Deliver" action's descriptor (`delivery_plan`), for its tooltip and its confirmation."""
         response.headers["Cache-Control"] = "no-store"
-        return await asyncio.to_thread(delivery_plan, project_id, run_id or None)
+        def look() -> dict[str, Any]:
+            plan = delivery_plan(project_id, run_id or None)
+            return {**plan, "last": sched.last_delivery(project_id)} if plan.get("kind") in ("land", "write_back") else plan
+
+        return await asyncio.to_thread(look)
 
     @app.put("/api/live/projects/{project_id}/post-merge-verification")
     async def live_set_post_merge_verification(body: dict[str, Any], project_id: str) -> dict[str, Any]:
@@ -886,6 +1006,14 @@ def register_live_run_routes(
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
+    @app.put("/api/live/projects/{project_id}/quota-policy")
+    async def live_set_quota_policy(body: dict[str, Any], project_id: str) -> dict[str, Any]:
+        """What happens to a task whose agent is out of quota: 'ask' the operator, 'move' it, or 'wait'."""
+        try:
+            return sched.set_quota_policy(project_id, body.get("policy"))
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
     @app.put("/api/live/projects/{project_id}/cross-review")
     async def live_set_cross_review(body: dict[str, Any], project_id: str) -> dict[str, Any]:
         paths = body.get("paths", [])
@@ -895,6 +1023,9 @@ def register_live_run_routes(
             return sched.set_cross_review(project_id, paths)
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    register_live_folder_routes(app, sched=sched, get_embedded_node_id=get_embedded_node_id)
+    register_live_open_folder_routes(app, sched=sched)
 
     @app.post("/api/live/sessions/terminal")
     async def live_session_terminal(request: Request, body: dict[str, Any] | None = None) -> dict[str, Any]:
@@ -915,8 +1046,18 @@ def register_live_run_routes(
             raise HTTPException(status_code=409, detail=str(exc)) from exc
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
+        node = next((w for w in sched.list_workers(include_offline=True) if w["node_id"] == target["node_id"]), {})
+        on_windows = str(node.get("host_os") or "").lower() == "windows"
+        embedded = get_embedded_node_id()
+        if req.get("task_id") and not req.get("brain_id") and target["node_id"] and target["node_id"] == embedded:
+            # Claude Code finds a session only from the folder it ran in: the task's worktree, while it is there.
+            worktree = app.state.embedded_worker.worktree_mgr.short_worktree_path(
+                req["project_id"], req["task_id"], target["attempt_no"],
+            )
+            if worktree.is_dir():
+                target["cwd"] = str(worktree)
         result: dict[str, Any] = {
-            "command": terminal_launch.display_command(target["argv"], target["cwd"]),
+            "command": terminal_launch.display_command(target["argv"], target["cwd"], windows=on_windows),
             "launched": False,
             "reason": "",
         }
@@ -924,7 +1065,6 @@ def register_live_run_routes(
             return result
         client = request.client.host if request.client else ""
         headers = {k.lower(): v for k, v in request.headers.items()}
-        embedded = get_embedded_node_id()
         if not same_origin(headers, request.url.scheme):
             raise HTTPException(status_code=403, detail="Cross-origin request rejected")
         if client not in LOOPBACK_HOSTS:
@@ -944,12 +1084,14 @@ def register_live_run_routes(
 
     @app.get("/api/live/snapshot")
     async def live_snapshot(
-        canvas_id: str | None = None, project_id: str | None = None, include_archived: bool = False,
+        request: Request, canvas_id: str | None = None, project_id: str | None = None, include_archived: bool = False,
     ) -> dict[str, Any]:
         projects = sched.list_projects(include_archived=include_archived)
-        worker_nodes = sched.list_workers(include_offline=True)
         pid = _resolve_live_project_id(store, canvas_id=canvas_id, explicit_project_id=project_id)
         project = next((p for p in projects if p["project_id"] == pid), None)
+        worker_nodes = sched.list_workers(include_offline=True, project_id=pid if project is not None else None)
+        nodes = {node["node_id"]: node for node in worker_nodes}
+        embedded = get_embedded_node_id()
         overview = None
         if project is not None:
             overview = sched.get_project_runs_overview(pid, include_archived=include_archived)
@@ -964,14 +1106,24 @@ def register_live_run_routes(
             "project_id": pid,
             "project_registered": overview is not None,
             "projects": projects,
-            "worker_nodes": worker_nodes,
-            "workers": _flatten_worker_executors(worker_nodes),
+            # Without the list of every program on the machine: only the Broker reads it, and it can be thousands of names.
+            "worker_nodes": [{k: v for k, v in node.items() if k != "verification_programs"} for node in worker_nodes],
+            # `no_planner`: why the operator cannot make this agent a planner, before they try.
+            "workers": [
+                {**ex, "no_planner": planner_refusal(
+                    nodes.get(ex["node_id"]), ex["executor_type"], here=ex["node_id"] == embedded,
+                )} for ex in _flatten_worker_executors(worker_nodes)
+            ],
             "snapshot": overview,
             # Every project, archived ones too: Studio lists the ones on no canvas and the archived ones from it.
             "project_index": sched.list_project_index(),
             "canvas_revision": store.get_revision(),
             # Env lock: who holds or waits for each Env now (the Env cards show it).
             "env_locks": sched.env_lock_view(),
+            # The Windows application quits when the running work is done; nothing new starts until then.
+            "winding_down": sched.winding_down,
+            # Whether this page can have the system's own dialog for choosing a folder opened.
+            "folder_dialog": can_choose_folder(request),
         }
 
     @app.get("/api/live/inbox")
@@ -983,6 +1135,12 @@ def register_live_run_routes(
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         response.headers["Cache-Control"] = "no-store"
         return result
+
+    @app.get("/api/live/inbox-totals")
+    async def live_inbox_totals(response: Response) -> dict[str, Any]:
+        """How many things wait for the operator in each project: a page shows one project, and names the others."""
+        response.headers["Cache-Control"] = "no-store"
+        return {"projects": sched.operator_inbox_totals()}
 
     @app.post("/api/live/inbox/brain-messages/{message_id}/read")
     async def live_read_brain_message(message_id: str) -> dict[str, Any]:
@@ -1036,12 +1194,16 @@ def register_live_run_routes(
             waiting = sched.get_task_waiting_reason(task_id)
             if waiting is not None:
                 task["waiting"] = waiting
+        task.pop("permission_granted")
+        sched.attach_permissions([task])
+        task["notes"] = sched.task_notes(task_id)
         progress = sched.active_task_progress(task_id=task_id).get(task_id)
         if progress is not None:
             task["progress"] = progress
         for a in attempts:
             a["report"] = st.loads(a.pop("report_json"))
             a["model_choice"] = st.loads(a.pop("model_choice_json"))
+            a["permission"] = st.loads(a.pop("permission_json"))
         # B87 ⑥: the latest report says when skipped tests jumped against the last accepted task.
         latest = next((a for a in attempts if isinstance(a["report"], dict)), None)
         if latest and (warnings := sched.verification_skip_warnings(
@@ -1069,7 +1231,7 @@ def register_live_run_routes(
     async def live_events(request: Request, project_id: str | None = None):
         last_id = request.headers.get("Last-Event-ID")
         after_seq = int(last_id) if last_id and last_id.isdigit() else 0
-        q = sched.subscribe_events()
+        q = sched.subscribe_events(page=True)
 
         async def _gen():
             try:
@@ -1080,9 +1242,10 @@ def register_live_run_routes(
                         break
                     try:
                         evt = await asyncio.wait_for(q.get(), timeout=15.0)
-                        if project_id and evt.get("project_id") not in (project_id, "_global"):
+                        if project_id and evt.get("project_id") not in (project_id, "_global", "_system"):
                             continue
-                        yield {"id": str(evt.get("seq", 0)), "event": evt["event_type"], "data": json.dumps(evt)}
+                        # What only tells the page to read again has no place in the order of events to go on from.
+                        yield {**({"id": str(evt["seq"])} if "seq" in evt else {}), "event": evt["event_type"], "data": json.dumps(evt)}
                     except asyncio.TimeoutError:
                         yield {"event": "ping", "data": json.dumps({"time": utc_now_iso()})}
             finally:
@@ -1304,13 +1467,20 @@ def register_live_run_routes(
             task_spec["execution_limits"] = body["execution_limits"]
         if body.get("reasoning_effort"):  # F72: less effort than the Agent card's, for this task
             task_spec["reasoning_effort"] = str(body["reasoning_effort"])
+        if body.get("permission_level"):  # picked by hand, which allows it for this task
+            task_spec["permission_level"] = str(body["permission_level"])
         if body.get("explore") is True:  # F69: try an alternative on its own branch; never merged
             task_spec["explore"] = True
         if body.get("base_from_task"):  # F69: continue an accepted exploration
             task_spec["base_from_task"] = str(body["base_from_task"]).strip()
         with _task_errors_as_http():
-            dag_res = sched.submit_task_dag(project_id=pid, run_id=run_id, tasks=[task_spec])
-        return {"project_id": pid, "run_id": run_id, "task": task_spec, "dag": dag_res}
+            dag_res = sched.submit_task_dag(
+                project_id=pid, run_id=run_id, tasks=[task_spec], granted=True, accept_gaps=body.get("accept_gaps") is True,
+            )
+        waiting = sched.permission_waiting(task_id)
+        return {
+            "project_id": pid, "run_id": run_id, "task": task_spec, "dag": dag_res, **({"waiting": waiting} if waiting else {}),
+        }
 
     @app.post("/api/live/runs/{run_id}/resume")
     async def live_resume_run(run_id: str, body: dict[str, Any] | None = None) -> dict[str, Any]:
@@ -1410,6 +1580,8 @@ def register_live_run_routes(
         job = land_jobs.get(project_id)
         if job and job.get("status") == "running":
             return [{"code": "landing_running", "message": "it is being landed on its protected branch"}]
+        if sched.delivery_in_flight(project_id):  # of a cancelled one: an open one is a blocker of its own
+            return [{"code": "delivery_running", "message": "a delivery to its sources is still stopping"}]
         # F67: a clone, sync or push job reads and writes the project's bare repository.
         upstream_jobs = getattr(app.state, "upstream_jobs", None)
         job = upstream_jobs.get(project_id) if upstream_jobs else None
@@ -1517,7 +1689,46 @@ def register_live_run_routes(
                 fresh=req.get("fresh", False),
                 from_base=req.get("from_base", False),
                 spec_patch=req.get("spec_patch"),
+                permission_level=req.get("permission_level"),
+                granted=True,
+                accept_gaps=req.get("accept_gaps") is True,
             )
+
+    @app.post("/api/live/tasks/{task_id}/permission")
+    async def live_decide_task_permission(task_id: str, body: TaskPermissionRequest) -> dict[str, Any]:
+        """The operator's answer to a queued task that waits for them (`permission.waiting`)."""
+        try:
+            return sched.decide_task_permission(task_id, body.decision)
+        except LookupError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except StateConflictError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+    @app.get("/api/live/agents/{agent_id}/permission")
+    async def live_agent_permission(agent_id: str, project_id: str = "") -> dict[str, Any]:
+        """What an agent may do in one project without asking, and what it cannot hold on its machine."""
+        if not project_id:
+            raise HTTPException(status_code=400, detail=tr("permission.which_project"))
+        try:
+            return sched.agent_permission(agent_id, project_id)
+        except LookupError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    @app.put("/api/live/agents/{agent_id}/permission")
+    async def live_set_agent_permission(
+        agent_id: str, body: AgentPermissionRequest, project_id: str = "",
+    ) -> dict[str, Any]:
+        """`ceiling` holds in this project only; `accept` and `withdraw` for the agent in every project."""
+        if not project_id:
+            raise HTTPException(status_code=400, detail=tr("permission.which_project"))
+        if not IDENTIFIER_PATTERN.fullmatch(agent_id):
+            raise HTTPException(status_code=404, detail=f"Agent '{agent_id}' not found")
+        try:
+            return sched.set_agent_permission(agent_id, project_id, **body.model_dump())
+        except LookupError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     @app.post("/api/live/tasks/{task_id}/drop")
     async def live_drop_task(task_id: str, body: dict[str, Any] | None = None) -> dict[str, Any]:
@@ -1534,6 +1745,20 @@ def register_live_run_routes(
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
+    @app.post("/api/live/tasks/{task_id}/notes")
+    async def live_add_task_note(task_id: str, body: dict[str, Any]) -> dict[str, Any]:
+        """Say something to the agent at work: it gets it when this attempt has ended."""
+        pid = _resolve_live_project_id(store, canvas_id=body.get("canvas_id"), explicit_project_id=body.get("project_id"))
+        with _task_errors_as_http():
+            return sched.add_task_note(
+                project_id=pid, task_id=task_id, note_id=str(body.get("note_id") or ""), text=str(body.get("text") or ""),
+            )
+
+    @app.delete("/api/live/tasks/{task_id}/notes/{note_id}")
+    async def live_withdraw_task_note(task_id: str, note_id: str, project_id: str) -> dict[str, Any]:
+        with _task_errors_as_http():
+            return sched.withdraw_task_note(project_id=project_id, task_id=task_id, note_id=note_id)
+
     @app.post("/api/live/tasks/{task_id}/continue")
     async def live_continue_task(request: Request, task_id: str, body: dict[str, Any] | None = None) -> dict[str, Any]:
         req = body or {}
@@ -1546,4 +1771,7 @@ def register_live_run_routes(
                 message=str(req.get("message") or ""),
                 next_target_agent=req.get("next_target_agent"),
                 spec_patch=req.get("spec_patch"),
+                permission_level=req.get("permission_level"),
+                granted=True,
+                accept_gaps=req.get("accept_gaps") is True,
             )

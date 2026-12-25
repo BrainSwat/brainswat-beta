@@ -1,29 +1,27 @@
-# Explorations
+# Try several approaches
 
 English · [中文](../../zh/guides/explorations.md)
 
-When you cannot tell which approach is better, have several agents try one each and decide after you have seen the results. An ordinary task is merged once it passes, and tasks that change the same files wait for one another; an exploration is not merged and does not wait.
+When you cannot tell which approach is better, let several agents try one each and choose afterwards. An ordinary task is merged once it is approved, and tasks that change the same files wait for one another. An **exploration** is not merged and does not wait.
 
-## Dispatch an exploration
+## Start
 
-In the dispatch window tick "Exploration (do not merge)". Fill in the rest as for any task: who gets it, what it may change, the verification commands.
+Ask for it in the conversation, for example: "Let two agents each try a way to speed up the search. Use explorations, so that nothing is merged." The orchestrator hands them out.
 
-An exploration runs and is verified as usual. Several explorations may change the same files at once, each on its own branch. The task graph, the task's details, the conversation and the inbox all mark it "Exploration".
+To hand one out yourself, use the classic view: "Settings" at the bottom left → "Classic view" → "+ Dispatch", and tick "Exploration (do not merge)". The workbench has no such option yet.
 
-The Brain can dispatch explorations too. When you want it to try several approaches, say in the conversation that it should use explorations.
+Explorations are checked like any task. Several may change the same files at once, each in its own copy.
 
-## Compare, then pick one
+## Compare and choose
 
-When an exploration comes back, its report, verification output and full changes are in the task's details. There is no side-by-side view of two explorations yet; open each one in turn.
+Open each finished exploration from the conversation: "See changes" shows its code, "Details" its report and checks. Two of them cannot be shown side by side as a comparison; in a wide window you can put their changes [next to each other](workbench.md#tabs-and-split-view).
 
-"Accept exploration (no merge)" leaves the integration branch as it was and keeps the branch and the report.
-
-Once you have picked one, click "Continue from this" in its task details and dispatch a follow-up task. The follow-up starts from the exploration's commit; when it passes, the exploration's changes and its own are merged into the integration branch together. Whether the work comes to you for review, needs a cross-review or may merge on its own is decided on both sets of changes together.
+"Approve" keeps the result and merges nothing. For the one you want, open "Details" → "Go on from here…" and say what is left to do. The new task starts from the exploration's code. When it is approved, the changes of both are merged together, and both count when it is decided whether the work needs your review or another agent's.
 
 ## Clean up
 
-Exploration branches are not part of the regular clean-up. For one you do not want, click "Delete exploration branch" in its task details; after that its full changes can no longer be viewed and it can no longer be continued. The Brain cannot delete an exploration's branch. Archiving the project removes them too.
+BrainSwat never deletes an exploration's code by itself. For one you do not want, open "Details" → "Delete this exploration's branch". Its changes can then no longer be shown or built on. Only you can do this, not the orchestrator. Archiving the project deletes them too.
 
-## Not verified yet
+## Not tried yet
 
-This has only been walked through in a browser with the mock executor, not yet with a real executor and a real Brain for a whole round.
+This has been tried with the built-in stand-in agent, not yet from start to end with real agents.

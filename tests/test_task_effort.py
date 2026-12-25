@@ -15,7 +15,7 @@ from ma_core.config import BrokerConfig, utc_now_iso
 from ma_core.schemas import validate_payload
 from ma_worker.adapters.base import ExecutionInvocation
 from ma_worker.adapters.codex_adapter import CodexCliAdapter
-from tests.helpers import make_report, sample_project_cfg, sample_task
+from tests.helpers import NO_GAPS, make_report, sample_project_cfg, sample_task
 
 PROJECT, AGENT = "demo", "coder"
 
@@ -26,6 +26,7 @@ def register(sched, node="node", agent=AGENT, *, capabilities=(TASK_MODEL_CAPABI
         "worker_capabilities": list(capabilities),
         "executors": [{
             "agent_id": agent, "executor_type": "codex", "adapter_mode": "cli_exec", "health": "READY",
+            "permission_gaps": NO_GAPS,
             "health_detail": "", "capabilities": ["code_edit"], "current_load": 0, "max_concurrency": 2,
             "reasoning_effort": effort,
             **({"account": account} if account else {}),

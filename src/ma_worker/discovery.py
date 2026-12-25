@@ -14,13 +14,18 @@ import shutil
 import stat
 import subprocess
 import sys
+import tomllib
 from pathlib import Path
 from threading import Lock
 from time import monotonic
 from typing import Any
 
 from ma_core.instruction_files import INSTRUCTIONS_CLEANUP_CAPABILITY
+from ma_core.messages import english, msg
+from ma_core.permission_levels import PERMISSION_CAPABILITY
 from ma_core.version import build_id, package_version
+from ma_worker import private_node
+from ma_worker.claude_provider import provider_env, provider_models
 from ma_worker.win_job import spawn_managed_process
 
 logger = logging.getLogger(__name__)
@@ -28,8 +33,10 @@ logger = logging.getLogger(__name__)
 
 _MODEL_CACHE: dict[tuple[str, str], tuple[float, list[str]]] = {}
 _MODEL_CACHE_TTL_SEC = 600.0
-_CLI_VERSION_CACHE: dict[str, tuple[float, str]] = {}
+_CLI_VERSION_CACHE: dict[str, tuple[float, tuple[int, ...] | None, str]] = {}
 _CLI_DISCOVERY_TIMEOUT_SEC = 3.0
+_SIGNED_IN_TTL_SEC = 120.0
+_SIGNED_IN: dict[tuple[str, str], tuple[float, tuple[int, ...] | None]] = {}  # CLI and path to when, and its login file then
 
 FALLBACK_MODELS: dict[str, list[str]] = {
     "codex": [],
@@ -145,6 +152,20 @@ def _cached_cli_models(cache_key: tuple[str, str]) -> list[str] | None:
     return None
 
 
+def _remember_models(cache_key: tuple[str, str], models: list[str]) -> list[str]:
+    """Keep what was read; when nothing could be read, the list read before stays."""
+    models = models or _MODEL_CACHE.get(cache_key, (0.0, []))[1]
+    _MODEL_CACHE[cache_key] = (monotonic(), models)
+    return list(models)
+
+
+def expire_cli_models(executor_type: str) -> None:
+    """The next question for this CLI's models asks the CLI again instead of the cache."""
+    for key, (_, models) in list(_MODEL_CACHE.items()):
+        if key[0] == executor_type.removesuffix("_code"):
+            _MODEL_CACHE[key] = (float("-inf"), models)
+
+
 async def discover_codex_cli_models(binary: str = "") -> list[str]:
     cache_key = ("codex", binary)
     cached = _cached_cli_models(cache_key)
@@ -153,8 +174,7 @@ async def discover_codex_cli_models(binary: str = "") -> list[str]:
     exe = shutil.which(binary or "codex")
     reported = await _discover_codex_models_from_app_server([exe, "app-server"]) if exe else None
     models = _discover_codex_models_from_cache() if reported is None else reported
-    _MODEL_CACHE[cache_key] = (monotonic(), models)
-    return list(models)
+    return _remember_models(cache_key, models)
 
 
 def discover_cli_models(executor_type: str, binary: str = "") -> list[str]:
@@ -164,6 +184,9 @@ def discover_cli_models(executor_type: str, binary: str = "") -> list[str]:
     if etype == "codex":
         return _discover_codex_models_from_cache()
     cache_key = (etype, bin_name)
+    provider = provider_env() if etype == "claude" else {}
+    if provider.get("ANTHROPIC_BASE_URL"):  # another provider: its models, read again after a switch
+        cache_key = (etype, bin_name + "\0" + hashlib.sha256(json.dumps(provider, sort_keys=True).encode()).hexdigest())
     cached = _cached_cli_models(cache_key)
     if cached is not None:
         return cached
@@ -186,8 +209,9 @@ def discover_cli_models(executor_type: str, binary: str = "") -> list[str]:
                 # The Worker can continue discovery without the AGY model list.
                 logger.debug("Could not discover AGY models", exc_info=True)
     elif etype == "claude":
+        models = provider_models(provider)
         exe = shutil.which(bin_name or "claude")
-        if exe:
+        if exe and not models:
             try:
                 proc = subprocess.run(
                     [exe, "--help"], capture_output=True, text=True, encoding="utf-8", errors="replace",
@@ -195,6 +219,8 @@ def discover_cli_models(executor_type: str, binary: str = "") -> list[str]:
                 )
                 if proc.returncode == 0:
                     models = _parse_claude_model_aliases(proc.stdout)
+                    if models and "haiku" not in models:  # an alias too, but the help only names examples
+                        models.append("haiku")
             except (OSError, subprocess.TimeoutExpired):
                 logger.debug("Could not discover Claude Code model aliases", exc_info=True)
     elif etype == "custom":
@@ -216,8 +242,7 @@ def discover_cli_models(executor_type: str, binary: str = "") -> list[str]:
                     # The Worker can continue discovery without the Cursor model list.
                     logger.debug("Could not discover Cursor models", exc_info=True)
 
-    _MODEL_CACHE[cache_key] = (monotonic(), models)
-    return list(models)
+    return _remember_models(cache_key, models)
 
 
 def _probe_version(
@@ -230,7 +255,7 @@ def _probe_version(
             text=True,
             encoding="utf-8",
             errors="replace",
-            timeout=2.0,
+            timeout=5.0,  # WorkBuddy's build without Node, a 187 MB file, takes about 2 seconds
             check=False,
         )
         if require_success and res.returncode != 0:
@@ -243,16 +268,138 @@ def _probe_version(
         return None
 
 
-def discover_cli_version(binary_path: str) -> str:
-    if not binary_path:
-        return ""
-    now = monotonic()
+def _file_mark(path: str) -> tuple[int, ...] | None:
+    """Changes when a program is updated in place or the link to it leads to another version."""
+    try:
+        info = os.stat(path)
+    except OSError:
+        return None
+    return info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+
+
+def _remembered_version(binary_path: str) -> str:
+    now, mark = monotonic(), _file_mark(binary_path)
     cached = _CLI_VERSION_CACHE.get(binary_path)
-    if cached and now - cached[0] < _MODEL_CACHE_TTL_SEC:
-        return cached[1]
-    version = (_probe_version(binary_path, require_success=True) or "")[:40]
-    _CLI_VERSION_CACHE[binary_path] = (now, version)
+    if cached and now - cached[0] < _MODEL_CACHE_TTL_SEC and cached[1] == mark:
+        return cached[2]
+    version = _probe_version(binary_path, require_success=True) or ""
+    _CLI_VERSION_CACHE[binary_path] = (now, mark, version)
     return version
+
+
+def discover_cli_version(binary_path: str) -> str:
+    return _remembered_version(binary_path)[:40] if binary_path else ""
+
+
+def _tool_version(binary_path: str) -> str | None:
+    """What a found program says of its version. Each registration, every 20 seconds, asks for that of every agent CLI on
+    the computer: starting them all each time cost more than everything else an idle Worker does."""
+    return _remembered_version(binary_path) or _probe_version(binary_path)
+
+
+# DeepSeek Harness's `engines.node`. An older Node runs its launcher without a word and ends with exit code 0.
+DSH_NODE_RANGE = "^24.22.3 || >=26.13.1"
+# The names of its two logins: an API key, and a sign-in on its web page.
+DSH_KEY, DSH_ACCOUNT = "DEEPSEEK_API_KEY", "deepseek-account-platform/default"
+
+
+def find_program(name: str) -> str | None:
+    """Where a program is: `shutil.which`, and an agent that BrainSwat installed with its own Node.js is found as well.
+
+    The computer's own copy comes first, as long as it can work."""
+    own, ours = shutil.which(name), private_node.launcher(name)
+    if not own or not ours:
+        return own or ours
+    if name == "dsh":
+        return own if _launcher_mentions(own, "@deepseek-ai") and not dsh_node_problem(own) else ours
+    from ma_worker import workbuddy
+
+    return own if _launcher_mentions(own, "@tencent-ai") and not workbuddy.problem(own) else ours
+
+
+def node_range(wanted: str) -> list[tuple[bool, list[int]]]:
+    """A range as npm writes it, as (whether later main versions count too, the lowest one); empty when it is unreadable."""
+    ranges = [(">" in part, [int(n) for n in re.findall(r"\d+", part)[:3]]) for part in wanted.split("||")]
+    return ranges if all(low for _, low in ranges) else []
+
+
+def node_fits(ranges: list[tuple[bool, list[int]]], have: list[int]) -> bool:
+    return not ranges or any(have >= low and (open_ended or have[0] == low[0]) for open_ended, low in ranges)
+
+
+def node_problem(agent: str, wanted: str, program: str | None) -> dict[str, Any] | None:
+    """Why `agent` cannot run on the Node.js it gets, as a `msg()`: BrainSwat's own where it was installed with that, else
+    the one in PATH. None when it can, or when its range is unreadable. `program` is None before it is installed."""
+    ranges = node_range(wanted)
+    number = private_node.version() if private_node.is_ours(program) else None
+    node = shutil.which("node")
+    found = "v" + ".".join(map(str, number)) if number else discover_cli_version(node) if node else ""
+    have = [int(n) for n in re.findall(r"\d+", found)[:3]]
+    if not ranges or (found or node) and (not have or node_fits(ranges, have)):
+        return None
+    words = ", or ".join(
+        ".".join(map(str, low)) + (" or later" if open_ended else f" or a later {low[0]}") for open_ended, low in ranges
+    )
+    by_hand = "" if private_node.can_fetch() else "_by_hand"
+    if not found:
+        return msg(f"node.missing{by_hand}", agent=agent, wanted=words)
+    return msg(f"node.old{by_hand}", agent=agent, wanted=words, found=found)
+
+
+def dsh_node_range(dsh_path: str | None) -> str:
+    """What the DeepSeek Harness at this path asks for; what the last one we know asks for when there is none."""
+    if dsh_path:  # npm links the launcher to `lib/bin.js`; on Windows a file beside `node_modules` calls it
+        for package in (
+            private_node.package_folder("@deepseek-ai/dsh") if private_node.is_ours(dsh_path) else None,
+            Path(os.path.realpath(dsh_path)).parents[1], Path(dsh_path).parent / "node_modules/@deepseek-ai/dsh",
+        ):
+            try:
+                manifest = json.loads((package / "package.json").read_text(encoding="utf-8")) if package else {}
+                if manifest["name"] == "@deepseek-ai/dsh":
+                    return str(manifest["engines"]["node"])
+            except (OSError, ValueError, KeyError, TypeError):
+                continue
+    return DSH_NODE_RANGE
+
+
+def dsh_node_problem(dsh_path: str | None = None) -> dict[str, Any] | None:
+    """Why DeepSeek Harness cannot run on the Node.js it gets, as a `msg()`; None when it can."""
+    dsh_path = dsh_path or find_program("dsh")
+    return node_problem("DeepSeek Harness", dsh_node_range(dsh_path), dsh_path)
+
+
+def dsh_logins() -> set[str]:
+    """The names of the logins DeepSeek Harness finds on this computer. Their values are not kept."""
+    home = Path(os.environ.get("DSH_HOME", "").strip() or "~/.dsh").expanduser()
+    names = {DSH_KEY} if os.environ.get(DSH_KEY, "").strip() else set()
+    try:  # its own store, a fixed layout: `refs:` and `records:`, each with one two-space indented name per login
+        names.update(re.findall(r"^  ([\w./-]+):", (home / ".credentials.yaml").read_text(encoding="utf-8"), re.MULTILINE))
+    except (OSError, UnicodeDecodeError):
+        pass
+    try:
+        if re.search(rf"^\s*(?:export\s+)?{DSH_KEY}\s*=\s*\S", (home / ".env").read_text(encoding="utf-8"), re.MULTILINE):
+            names.add(DSH_KEY)
+    except (OSError, UnicodeDecodeError):
+        pass
+    # Names with a slash are its own records. Only one of them is a sign-in: opening its web page already leaves some, and
+    # `deepseek-account-platform/device` stays after a sign-out.
+    return {name for name in names if "/" not in name or name == DSH_ACCOUNT}
+
+
+def dsh_login_mark() -> str:
+    """Changes when one of the logins of `dsh_logins` does, so that a refused one is seen to be replaced."""
+    home = Path(os.environ.get("DSH_HOME", "").strip() or "~/.dsh").expanduser()
+    kept = []
+    for name in (".credentials.yaml", ".env"):
+        try:
+            text = (home / name).read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError):
+            continue
+        for entry in re.split(r"^(?=  [\w./-]+:)", text, flags=re.MULTILINE) if name != ".env" else [text]:
+            key = entry.strip().split(":")[0]
+            if name == ".env" or "/" not in key or key == DSH_ACCOUNT:
+                kept.append(entry)
+    return hashlib.sha256("\0".join(kept).encode()).hexdigest()
 
 
 def _host_os_name() -> str:
@@ -432,7 +579,7 @@ def verification_programs_digest(programs: list[str]) -> str:
 WORKER_CAPABILITIES: tuple[str, ...] = (
     "verification.direct_exec", "worker.self_upgrade", "project.prepare_commands", "worker.upgrade_when_idle",
     "node.baseline_sync", "brain.review_fetch", "brain.code_copy", "task.model_choice",
-    INSTRUCTIONS_CLEANUP_CAPABILITY,
+    INSTRUCTIONS_CLEANUP_CAPABILITY, PERMISSION_CAPABILITY,
 )
 
 
@@ -449,12 +596,50 @@ _LOGIN_COMMANDS = {
     "codex": ("codex login", "login", "status"),
     "claude_code": ("claude auth login", "auth", "status"),
     "agy": ("agy login", "login", "--status"),
+    # These two have no command for the state: `dsh_logins` and `workbuddy.sign_in` read it from their files.
+    "dsh": ("dsh web",),  # it signs in on its own web page
+    "codebuddy": ("codebuddy",),  # on its own first screen
 }
+
+
+def login_command(cli: str, path: str | None) -> str:
+    """What a person types to sign in. An agent with BrainSwat's own Node.js is not on their PATH: it needs its whole path."""
+    command = _LOGIN_COMMANDS[cli][0]
+    if not path or not private_node.is_ours(path):
+        return command
+    call = "& " if os.name == "nt" and " " in path else ""  # PowerShell takes a quoted path for a text otherwise
+    return call + " ".join((private_node.quoted(path), *command.split()[1:]))
+
+
+def _not_found(cli: str, node: dict[str, Any] | None) -> str:
+    """The detail of an agent that is not installed. Whether it can be, and what comes along, is said before anyone tries."""
+    if node is None or (not node["key"].endswith("_by_hand") and private_node.version()):  # it came with another agent
+        return f"Not found in PATH (`{cli}`)"
+    return english(node if node["key"].endswith("_by_hand") else msg("node.comes_along"))
+
+
+def _codex_has_own_provider() -> bool:
+    """Whether Codex's configuration names a provider that needs no OpenAI sign-in, as CC Switch or a provider's guide
+    sets it up. `codex login status` does not look at it."""
+    path = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex") / "config.toml"
+    try:
+        config = tomllib.loads(path.read_text(encoding="utf-8"))
+        provider = config["model_providers"][config["model_provider"]]
+        key = provider.get("env_key")
+        return not provider.get("requires_openai_auth") and (not key or bool(os.environ.get(key, "").strip()))
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        return False
 
 
 def _login_state(cli: str, path: str | None) -> str:
     if not path:
         return "unknown"
+    if cli == "dsh":
+        return "logged_in" if dsh_logins() else "logged_out"
+    if cli == "codebuddy":
+        from ma_worker import workbuddy
+
+        return "logged_in" if workbuddy.sign_in() else "logged_out"
     try:
         proc = subprocess.run(
             [path, *_LOGIN_COMMANDS[cli][1:]], stdin=subprocess.DEVNULL, capture_output=True,
@@ -465,7 +650,7 @@ def _login_state(cli: str, path: str | None) -> str:
 
             output = proc.stdout + "\n" + proc.stderr
             if "not logged in" in output.casefold():
-                return "logged_out"
+                return "logged_in" if _codex_has_own_provider() else "logged_out"
             if proc.returncode == 0 and parse_codex_login_status(output) in ("subscription", "api"):
                 return "logged_in"
         elif cli == "claude_code":
@@ -486,12 +671,35 @@ def _login_state(cli: str, path: str | None) -> str:
     return "unknown"
 
 
+def _login_file_mark(cli: str) -> tuple[int, ...] | None:
+    """Changes when the CLI's own sign-in does, where it is kept in a file. Only the file's date and size are read."""
+    if cli == "codex":
+        return _file_mark(str(Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex") / "auth.json"))
+    if cli == "claude_code":
+        return _file_mark(str(Path(os.environ.get("CLAUDE_CONFIG_DIR") or Path.home() / ".claude") / ".credentials.json"))
+    return None
+
+
+def _reported_login_state(cli: str, path: str | None) -> str:
+    """The sign-in state for a registration, every 20 seconds. Asking starts the CLI, so "signed in" is kept for two
+    minutes, or until its file changes; any other answer is asked for again each time, so that signing in shows at once."""
+    if not path or cli not in ("codex", "claude_code", "agy"):  # the others are read from a file anyway
+        return _login_state(cli, path)
+    now, mark = monotonic(), _login_file_mark(cli)
+    kept = _SIGNED_IN.get((cli, path))
+    if kept and now - kept[0] < _SIGNED_IN_TTL_SEC and kept[1] == mark:
+        return "logged_in"
+    state = _login_state(cli, path)
+    if state == "logged_in":
+        _SIGNED_IN[(cli, path)] = (now, mark)
+    else:
+        _SIGNED_IN.pop((cli, path), None)
+    return state
+
+
 # ACP agents found by their launcher (F43). `binaries` in order of preference; a name in `distinct` is trusted as is,
 # any other counts only when the launcher's resolved path or contents mention `marker`.
 _ACP_AGENTS: tuple[dict[str, Any], ...] = (
-    # DeepSeek Harness (packages/acp README). `dsh` is also an older distributed shell: the npm package's launcher.
-    {"name": "DeepSeek Harness (ACP)", "binaries": ("dsh",), "distinct": (), "marker": "@deepseek-ai",
-     "args": ("--profile", "acp"), "agent_id": "local-dsh-1"},
     # Cursor's Agent CLI (its docs: `agent acp`). The installer links `cursor-agent` and `agent` to the same program;
     # `agent` is a common name, so it counts only when it resolves into Cursor's install. B51: never `cursor`, the
     # editor's launcher.
@@ -502,10 +710,6 @@ _ACP_AGENTS: tuple[dict[str, Any], ...] = (
     # the Worker, which answers them from the task scope.
     {"name": "Grok Build (ACP)", "binaries": ("grok",), "distinct": (), "marker": "xai-grok",
      "args": ("agent", "stdio"), "agent_id": "local-grok-1"},
-    # WorkBuddy / CodeBuddy Code (its ACP docs: `codebuddy --acp`). The copy inside the desktop app exits under
-    # `--acp`; the npm package `@tencent-ai/codebuddy-code` is the one that serves it.
-    {"name": "WorkBuddy (ACP)", "binaries": ("codebuddy",), "distinct": (), "marker": "@tencent-ai",
-     "args": ("--acp",), "agent_id": "local-codebuddy-1"},
 )
 _LAUNCHER_SCAN_LIMIT = 256 * 1024 * 1024
 # Discovery runs with every registration: a program is read again only when it changed.
@@ -542,6 +746,39 @@ def _file_mentions(path: str, needle: bytes) -> bool:
     return False
 
 
+def _workbuddy_tool() -> dict[str, Any]:
+    """WorkBuddy's command line, CodeBuddy Code. The desktop app alone brings a copy that cannot take tasks."""
+    from ma_worker import workbuddy
+    from ma_worker.cli_install import cli_support
+
+    path = find_program(workbuddy.CLI)
+    ours = bool(path) and _launcher_mentions(path, "@tencent-ai")
+    if ours or (path and workbuddy.desktop_copy(path)):
+        problem = workbuddy.problem(path)
+        detail = english(problem) if problem else f"Found at {path}"
+    elif workbuddy.desktop_app():
+        problem, detail = True, english(msg("workbuddy.desktop_only"))
+    else:
+        problem = True
+        detail = f"{path} is not {workbuddy.NAME}" if path else _not_found(workbuddy.CLI, workbuddy.node_problem())
+    return {
+        "name": workbuddy.NAME,
+        "executor_type": "acp",
+        "adapter_mode": "cli_exec",
+        "binary": workbuddy.CLI,
+        "binary_path": path if ours else None,
+        "version": _tool_version(path) if ours and not problem else None,
+        "available": not problem,
+        "recommended_agent_id": "local-codebuddy-1",
+        "command_template": None,
+        "command": [workbuddy.CLI, "--acp"],
+        "detail": detail,
+        "login_command": login_command(workbuddy.CLI, path),
+        "login_state": _login_state(workbuddy.CLI, path if ours else None),
+        **cli_support(workbuddy.CLI),
+    }
+
+
 def discover_host_tools(*, include_mock: bool | None = None) -> list[dict[str, Any]]:
     """Scan local machine for available agent CLIs / SDKs so Studio UI can enable them with one click."""
     from ma_worker.cli_install import cli_support
@@ -574,7 +811,7 @@ def discover_host_tools(*, include_mock: bool | None = None) -> list[dict[str, A
             "adapter_mode": "cli_exec",
             "binary": "codex",
             "binary_path": codex_path,
-            "version": _probe_version(codex_path) if codex_path else None,
+            "version": _tool_version(codex_path) if codex_path else None,
             "available": bool(codex_path),
             "recommended_agent_id": "local-codex-1",
             "command_template": None,
@@ -595,7 +832,7 @@ def discover_host_tools(*, include_mock: bool | None = None) -> list[dict[str, A
             "adapter_mode": "python_sdk" if has_agy_sdk else "cli_exec",
             "binary": "agy",
             "binary_path": agy_path,
-            "version": _probe_version(agy_path) if agy_path else ("sdk" if has_agy_sdk else None),
+            "version": _tool_version(agy_path) if agy_path else ("sdk" if has_agy_sdk else None),
             "available": bool(has_agy_sdk or agy_path),
             "recommended_agent_id": "local-agy-1",
             "command_template": None,
@@ -615,7 +852,7 @@ def discover_host_tools(*, include_mock: bool | None = None) -> list[dict[str, A
             "adapter_mode": "cli_exec",
             "binary": "claude",
             "binary_path": claude_path,
-            "version": _probe_version(claude_path) if claude_path else None,
+            "version": _tool_version(claude_path) if claude_path else None,
             "available": bool(claude_path),
             "recommended_agent_id": "local-claude-1",
             "command_template": None,
@@ -623,14 +860,37 @@ def discover_host_tools(*, include_mock: bool | None = None) -> list[dict[str, A
         }
     )
 
+    # `dsh` is also an older distributed shell: only the launcher of the npm package counts. Its recommended ID is not
+    # `local-dsh-1`, which an agent added through ACP before 0.6.0 may have.
+    dsh_path = find_program("dsh")
+    dsh_found = bool(dsh_path) and _launcher_mentions(dsh_path, "@deepseek-ai")
+    dsh_problem = dsh_node_problem(dsh_path) if dsh_found else None
+    tools.append(
+        {
+            "name": "DeepSeek Harness",
+            "executor_type": "dsh",
+            "adapter_mode": "cli_exec",
+            "binary": "dsh",
+            "binary_path": dsh_path if dsh_found else None,
+            "version": _tool_version(dsh_path) if dsh_found else None,
+            "available": dsh_found and dsh_problem is None,
+            "recommended_agent_id": "local-deepseek-1",
+            "command_template": None,
+            "detail": (
+                english(dsh_problem) if dsh_problem else f"Found at {dsh_path}" if dsh_found
+                else f"{dsh_path} is not DeepSeek Harness" if dsh_path else _not_found("dsh", dsh_node_problem(None))
+            ),
+        }
+    )
+
     for tool in tools:
         cli = tool["executor_type"]
         if cli in _LOGIN_COMMANDS:
             tool.update(cli_support(cli))
-            tool["login_command"] = _LOGIN_COMMANDS[cli][0]
-            tool["login_state"] = _login_state(cli, tool["binary_path"])
+            tool["login_command"] = login_command(cli, tool["binary_path"])
+            tool["login_state"] = _reported_login_state(cli, tool["binary_path"])
 
-    # ACP agents (F43): OpenCode is verified; DeepSeek Harness follows. Others are added by hand with their launch command.
+    # ACP agents (F43): OpenCode is verified. Others are added by hand with their launch command.
     opencode_path = shutil.which("opencode")
     tools.append(
         {
@@ -639,7 +899,7 @@ def discover_host_tools(*, include_mock: bool | None = None) -> list[dict[str, A
             "adapter_mode": "cli_exec",
             "binary": "opencode",
             "binary_path": opencode_path,
-            "version": _probe_version(opencode_path) if opencode_path else None,
+            "version": _tool_version(opencode_path) if opencode_path else None,
             "available": bool(opencode_path),
             "recommended_agent_id": "local-opencode-1",
             "command_template": None,
@@ -647,6 +907,7 @@ def discover_host_tools(*, include_mock: bool | None = None) -> list[dict[str, A
             "detail": f"Found at {opencode_path}" if opencode_path else "Not found in PATH (`opencode`)",
         }
     )
+    tools.append(_workbuddy_tool())
     # Other ACP agents with an ACP mode in their own docs, not yet run end to end here. Several share a binary name
     # with an unrelated program, so each counts only when its launcher shows where it came from (`marker`), and none
     # is run to read a version: an unknown option may start a UI or a session.
@@ -703,7 +964,7 @@ def discover_host_tools(*, include_mock: bool | None = None) -> list[dict[str, A
                 "adapter_mode": "cli_exec",
                 "binary": chosen_bin,
                 "binary_path": found,
-                "version": _probe_version(found) if found else None,
+                "version": _tool_version(found) if found else None,
                 "available": bool(found) and not posix_only,
                 "recommended_agent_id": rec_id,
                 "command_template": rendered_tpl,

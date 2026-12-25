@@ -234,7 +234,10 @@ const MANAGED_CLI_PRODUCTS = [
   { executor_type: "codex", name: "Codex CLI", binary: "codex", recommended_agent_id: "local-codex-1" },
   { executor_type: "agy", name: "AGY CLI / SDK", binary: "agy", recommended_agent_id: "local-agy-1" },
 ];
-const MANAGED_CLI_SET = new Set(MANAGED_CLI_PRODUCTS.map((p) => p.executor_type));
+// DeepSeek Harness is shown as its Worker reports it: an older Worker, which does not, cannot install it either.
+const MANAGED_CLI_SET = new Set([...MANAGED_CLI_PRODUCTS.map((p) => p.executor_type), "dsh", "codebuddy"]);
+/** The name a tool is installed under: an ACP agent goes by its program. */
+const cliOfTool = (tool) => String((tool?.executor_type === "acp" ? tool.binary : tool?.executor_type) || "");
 const CLI_DIAG_KINDS = new Set(["install_cli", "update_cli"]);
 
 function buildNodeHubToolList(node) {
@@ -243,7 +246,7 @@ function buildNodeHubToolList(node) {
   const seen = new Set();
   const list = [];
   for (const tool of scanned) {
-    const etype = String(tool?.executor_type || "");
+    const etype = cliOfTool(tool);
     if (tool.available || MANAGED_CLI_SET.has(etype)) {
       list.push(tool);
       if (MANAGED_CLI_SET.has(etype)) seen.add(etype);
@@ -292,6 +295,7 @@ function formatCliDiagnosticSummary(summary, status) {
     if (code === "already_current") return { tone: "ok", text: t("nh.cli.result.already_current", { detail }) };
     if (code === "installed_not_on_path") return { tone: "warn", text: t("nh.cli.result.installed_not_on_path") };
     if (code === "missing_prerequisite") return { tone: "danger", text: t("nh.cli.result.missing_prerequisite", { detail }) };
+    if (code === "no_node") return { tone: "danger", text: t("nh.cli.result.missing_prerequisite", { detail: detail.replace(/^\w+:\s*/, "") }) };
     if (code === "unsupported") return { tone: "warn", text: t("nh.cli.result.unsupported", { detail }) };
     if (code === "failed") return { tone: "danger", text: t("nh.cli.result.failed", { detail }) };
   }
@@ -324,7 +328,7 @@ function renderCliDiagnosticStatusHtml(diag) {
 }
 
 function getCliActionState(node, tool, liveExecutors = []) {
-  const cli = tool.executor_type;
+  const cli = cliOfTool(tool);
   const action = tool.available ? "update" : "install";
   const supported = action === "update" ? tool.update_supported !== false : tool.install_supported !== false;
   if (!supported) {
@@ -342,7 +346,7 @@ function getCliActionState(node, tool, liveExecutors = []) {
     disabledReason = t("nh.cli.disabled.inProgress");
   } else {
     const busyAgents = (liveExecutors || [])
-      .filter((ex) => ex.executor_type === cli && (Number(ex.current_load) > 0 || ex.health === "BUSY"))
+      .filter((ex) => (ex.executor_type === cli || (cli === "codebuddy" && _mentions(ex, cli))) && (Number(ex.current_load) > 0 || ex.health === "BUSY"))
       .map((ex) => ex.agent_id);
     if (busyAgents.length) {
       disabledReason = t("nh.cli.disabled.busy", { agents: busyAgents.join(t("common.listSep")) });
@@ -357,7 +361,7 @@ function getCliActionState(node, tool, liveExecutors = []) {
 }
 
 function renderCliLoginHtml(node, tool) {
-  if (!MANAGED_CLI_SET.has(tool.executor_type) || !tool.available) return "";
+  if (!MANAGED_CLI_SET.has(cliOfTool(tool)) || !tool.available) return "";
   const state = ["logged_in", "logged_out", "unknown"].includes(tool.login_state) ? tool.login_state : "unknown";
   const tone = state === "logged_in" ? "ok" : state === "logged_out" ? "warn" : "";
   const pillStyle = tone ? ` style="color:var(--${tone}-ink);background:var(--${tone}-bg);border-color:var(--${tone}-line)"` : "";
@@ -385,9 +389,9 @@ function renderCliLoginHtml(node, tool) {
 }
 
 function renderCliMaintenanceHtml(node, tool, liveExecutors = []) {
-  if (!MANAGED_CLI_SET.has(tool.executor_type)) return "";
+  if (!MANAGED_CLI_SET.has(cliOfTool(tool))) return "";
   const state = getCliActionState(node, tool, liveExecutors);
-  const diag = latestCliDiagnostic(node, tool.executor_type);
+  const diag = latestCliDiagnostic(node, cliOfTool(tool));
   let controlHtml = "";
   if (!state.supported) {
     controlHtml = `<div class="nh-cli-unsupported text-xs muted">
@@ -397,14 +401,14 @@ function renderCliMaintenanceHtml(node, tool, liveExecutors = []) {
   } else {
     const label = state.action === "update" ? t("nh.cli.updateBtn") : t("nh.cli.installBtn");
     controlHtml = `<div class="nh-cli-action-row">
-      <button type="button" class="btn btn-secondary btn-xs" data-cli-action="${esc(state.action)}" data-cli-name="${esc(tool.executor_type)}" data-cli-command="${esc((state.action === "update" ? tool.update_command : tool.install_command) || "")}" ${state.disabled ? "disabled" : ""} title="${esc(state.disabledReason)}">${esc(label)}</button>
+      <button type="button" class="btn btn-secondary btn-xs" data-cli-action="${esc(state.action)}" data-cli-name="${esc(cliOfTool(tool))}" data-cli-command="${esc((state.action === "update" ? tool.update_command : tool.install_command) || "")}" ${state.disabled ? "disabled" : ""} title="${esc(state.disabledReason)}">${esc(label)}</button>
     </div>`;
   }
   return `${controlHtml}${renderCliDiagnosticStatusHtml(diag)}`;
 }
 
 function renderDiscoveredToolCard(selectedNode, tool, idx, configured = [], liveExecutors = []) {
-  const isManaged = MANAGED_CLI_SET.has(tool.executor_type);
+  const isManaged = MANAGED_CLI_SET.has(cliOfTool(tool));
   const isEnabled = tool.available && isDiscoveredToolEnabled(tool, tool.recommended_agent_id || "", configured, liveExecutors);
   const toolIcon = typeof agentIconHtml === "function"
     ? agentIconHtml(tool.executor_type, { hint: tool })
@@ -413,7 +417,7 @@ function renderDiscoveredToolCard(selectedNode, tool, idx, configured = [], live
     ? (tool.version || tool.detail || "")
     : t("nh.cli.notInstalled");
   return `
-    <div class="nh-tool-card ${tool.available ? "avail" : "missing"}" data-cli-card="${esc(tool.executor_type)}">
+    <div class="nh-tool-card ${tool.available ? "avail" : "missing"}" data-cli-card="${esc(cliOfTool(tool))}">
       <div style="display:flex;justify-content:space-between;align-items:center;gap:6px">
         <strong>${tool.available ? "🟢" : "⚪"} ${toolIcon}${esc(tool.name)}</strong>
         <span class="pill">${esc(tool.executor_type)}</span>
@@ -472,7 +476,7 @@ function startCliDiagnosticPoll(nodeId) {
 async function requestNodeCliAction(nodeId, cli, action, command = "") {
   if (!nodeId || !MANAGED_CLI_SET.has(cli) || (action !== "install" && action !== "update")) return false;
   const actionLabel = action === "update" ? t("nh.cli.actionUpdate") : t("nh.cli.actionInstall");
-  const cliLabel = (MANAGED_CLI_PRODUCTS.find((p) => p.executor_type === cli) || {}).name || cli;
+  const cliLabel = (MANAGED_CLI_PRODUCTS.find((p) => p.executor_type === cli) || {}).name || (cli === "codebuddy" ? "WorkBuddy" : cli);
   // F53: the command runs on the node as the Worker's user, so the operator sees it before it runs.
   if (!confirm(t("nh.cli.confirm", { action: actionLabel, cli: cliLabel, node: nodeId,
     command: command || t("nh.cli.confirmUnknownCommand") }))) return false;
@@ -870,7 +874,7 @@ function renderNodeHubBody(bodyEl) {
                     (live?.executor_type && live.executor_type !== "custom" ? live.executor_type : ex.executor_type) ||
                     live?.executor_type ||
                     "custom";
-                  const effort = effectiveEffort(exType, ex.reasoning_effort ?? live?.reasoning_effort);
+                  const effort = effectiveEffort(exType, ex.reasoning_effort ?? live?.reasoning_effort, acpEffortLevels(live && { ...live, node_id: selectedNode.node_id }));
                   const onCanvas = isWorkerPlacedOnCanvas(ex.agent_id);
                   const exIcon = typeof agentIconForAgent === "function" ? agentIconForAgent(ex, live) : "";
                   return `

@@ -8,7 +8,7 @@ from types import SimpleNamespace
 import httpx
 import pytest
 
-from helpers import make_report, sample_project_cfg, sample_studio_state, sample_task
+from helpers import make_report, mock_executor, sample_project_cfg, sample_studio_state, sample_task
 from ma_brain.handoff_policy import build_compact_snapshot, compact_event, compact_report
 from ma_broker.scheduler import BrokerScheduler, StateConflictError
 from ma_broker.storage import BrokerStorage
@@ -126,7 +126,7 @@ def test_auto_merge_is_pending_until_the_owning_brain_reviews(scheduler, tmp_pat
         sched.set_post_merge_verification("demo", {"include_task_commands": True})
         sched.register_worker({
             "schema_version": "1.0", "node_id": "node-1", "host_os": "windows",
-            "reported_at": utc_now_iso(), "executors": [],
+            "reported_at": utc_now_iso(), "executors": [mock_executor()],
         })
     run_id = create_run(sched, brain_id="planner", autonomy="full", auto_merge_low_risk=True)
     claim = claim_task(sched, run_id, "impl", scope_paths=["change.txt"])
@@ -269,7 +269,9 @@ def start_turn(sched, tmp_path, capabilities=WORKER_CAPABILITIES):
             "health_detail": "", "capabilities": ["static_review"], "max_concurrency": 1, "current_load": 0,
         }],
     })
-    sched.set_brain_managed("planner", enabled=True, workdir=str(tmp_path))
+    # Started again after a stop, a planner looks around once, whether or not anything waits for it.
+    for enabled in (True, False, True):
+        sched.set_brain_managed("planner", enabled=enabled, workdir=str(tmp_path))
     (turn,) = sched.schedule_brain_turns()
     return turn["diag_id"], sched.get_diagnostic(turn["diag_id"])["payload"]
 

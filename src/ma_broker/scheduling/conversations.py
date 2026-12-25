@@ -11,21 +11,26 @@ state (the Brain's turn, the open run, and the tasks running or waiting for the 
 
 from __future__ import annotations
 
-import json
+import hashlib
 import re
+import time
 import uuid
 from sqlite3 import Connection
 from typing import Any
 
 from ma_core.config import utc_now_iso
-from ma_core.messages import stored, text as message_text
+from ma_core.messages import msg, stored, tr
 from ma_core.schemas import validate_payload
 
-from ma_broker.scheduling.brain_turns import shown_turn_steps
+from ma_broker.scheduling.brain_turns import shown_turn_steps, stopped_reason
+from ma_broker.scheduling.dispatch import _WORKER_STALE_AFTER_SEC
 from ma_broker.scheduling.explore import is_explore
-from ma_broker.scheduling.common import PolicyViolationError, StateConflictError, validate_autonomy
+from ma_broker.scheduling.common import (
+    TERMINAL_TASK_STATUSES, TOKEN_ENDED, PolicyViolationError, StateConflictError, validate_autonomy,
+)
 from ma_broker.scheduling.lifecycle import OPEN_RUN_STATUSES
 from ma_broker.scheduling.plan_growth import plan_growth
+from ma_broker.scheduling.recovery import AMENDMENT_HEADING
 
 LEGACY_PREFIX = "run:"
 MESSAGE_EVENTS = ("brain.message", "brain.reply")
@@ -46,7 +51,9 @@ _EVENT_CARDS = {
     "task.escalated": "escalated",
     "task.needs_decision": "needs_decision",
     "task.merge_conflict": "merge_conflict",
+    "task.failed_retryable": "attempt_failed",
     "task.failed_exhausted": "task_failed",
+    "task.permission_granted": "permission_granted",
     "run.paused_circuit_open": "paused",
     "run.paused_environment": "paused",
     "run.resumed": "resumed",
@@ -59,6 +66,7 @@ _EVENT_CARDS = {
     "run.pr_opened": "pr_opened",
     "run.pr_failed": "pr_failed",
 }
+PLANNER_CHANGED = "conversation.planner_changed"
 
 
 FEED_EVENTS = (*MESSAGE_EVENTS, *_MERGED_CARDS, *_EVENT_CARDS)
@@ -75,21 +83,10 @@ def _derived_state(run_statuses: list[str]) -> str:
     return "done" if run_statuses else "chat"
 
 
-_LIMIT_USED_UP = re.compile(r"hit your .{0,40}limit|usage limit|rate.?limit|quota|RESOURCE_EXHAUSTED|credit balance", re.I)
-
-
-def _stopped_reason(brain: dict[str, Any]) -> dict[str, Any] | None:
-    """Why a Brain whose breaker is open stopped: the CLI's own words of the last failure, and whether they name a
-    used-up limit. None while it is not stopped."""
-    if not brain["managed"] or brain["driver_state"] != "CIRCUIT_OPEN":
-        return None
-    try:
-        last = json.loads(brain["driver_detail_i18n"])["params"]["detail"]
-    except (TypeError, ValueError, KeyError):
-        last = brain["driver_detail"] or ""
-    reason = re.sub(r"^\w+ exited with code -?\d+: ", "", message_text(last))
-    return {"reason": reason, "limit": bool(_LIMIT_USED_UP.search(reason))}
-
+DIRECT_TEXT_LIMIT = 7500  # as in the dispatch route; the task schema ends at 8000
+OPERATOR_IDS = ("operator", "studio")
+# Where `continue_task_session` adds the earlier task to the objective of a follow-up.
+FOLLOW_UP_MARK = "\n\n(Derived follow-up from accepted task"
 
 class ConversationsMixin:
     # ---- writes -------------------------------------------------------------------------------------------------
@@ -135,9 +132,11 @@ class ConversationsMixin:
     def update_conversation(
         self, conversation_id: str, *, title: str | None = None, autonomy: str | None = None,
         reset_session: bool = False, allowed_agents: list[str] | None = None,
-        verification: list[dict[str, Any]] | None = None,
+        verification: list[dict[str, Any]] | None = None, brain_id: str | None = None,
     ) -> dict[str, Any]:
         """Rename a conversation, change its autonomy or reset its Brain session. Only the operator may (docs/14 §3.2).
+
+        `brain_id` gives it to another planner (`_change_planner_in_tx`).
 
         A conversation has one autonomy: a change also applies to its open run, in the same transaction.
         `reset_session` drops the conversation's CLI session, so its next turn opens a new one (for a session that
@@ -152,6 +151,9 @@ class ConversationsMixin:
         with self.storage.transaction() as conn:
             conn.execute("BEGIN IMMEDIATE")
             row = self._require_conversation_in_tx(conn, conversation_id, open_only=True)
+            events = self._change_planner_in_tx(conn, row, brain_id) if brain_id not in (None, row["brain_id"]) else []
+            if events:
+                row = self._require_conversation_in_tx(conn, conversation_id, open_only=True)
             conn.execute(
                 "UPDATE conversations SET title = COALESCE(?, title), autonomy = COALESCE(?, autonomy), updated_at = ?"
                 " WHERE conversation_id = ?",
@@ -179,12 +181,101 @@ class ConversationsMixin:
                 conn.execute("UPDATE conversations SET session_id = NULL WHERE conversation_id = ?", (conversation_id,))
             changes = {key: value for key, value in (("title", title), ("autonomy", autonomy)) if value is not None}
             changes.update(choices)
-            event = self._conversation_event(
+            events.append(self._conversation_event(
                 conn, "conversation.updated", row["project_id"], conversation_id, row["brain_id"],
                 {**changes, **({"session_reset": True} if reset_session else {})},
-            )
-        self._broadcast_events([event], row["project_id"])
+            ))
+        self._broadcast_events(events, row["project_id"])
         return self.get_conversation(conversation_id)  # type: ignore[return-value]
+
+    def _change_planner_in_tx(self, conn: Connection, row: Any, brain_id: str) -> list[dict[str, Any]]:
+        """The conversation goes on with another planner. It starts a session of its own, which gets what was said and
+        done so far (`_carried_context_in_tx`), and answers what the one before it never read. Work under way stays
+        with the planner that began it, so an open batch or an answer being written comes first; only where that
+        planner's computer is not there does the batch go to the new one, which carries on with it."""
+        conversation_id, before = row["conversation_id"], row["brain_id"]
+        gone = self._check_planner_change_in_tx(conn, row, brain_id)
+        taken = self._take_batch_over_in_tx(conn, row, brain_id) if gone else []
+        kept = self._agents_kept(row, brain_id)
+        conn.execute(
+            "UPDATE conversations SET brain_id = ?, session_id = NULL, instructions_hash = NULL, context_tokens = NULL,"
+            " allowed_agents_json = ? WHERE conversation_id = ?",
+            (brain_id, self.storage.dumps(kept) if kept else None, conversation_id),
+        )
+        events = [*taken, self._conversation_event(
+            conn, PLANNER_CHANGED, row["project_id"], conversation_id, brain_id, {"previous_brain_id": before},
+        )]
+        unread = conn.execute(
+            "SELECT m.* FROM events e JOIN brain_messages m ON m.message_id = json_extract(e.event_json, '$.payload.message_id')"
+            " WHERE e.project_id = ? AND e.event_type = 'brain.message' AND e.seq > (SELECT turn_seq FROM brains WHERE brain_id = ?)"
+            " AND m.conversation_id = ? AND m.brain_id = ? ORDER BY e.seq",
+            (row["project_id"], before, conversation_id, before),
+        ).fetchall()
+        for message in unread:
+            conn.execute("UPDATE brain_messages SET brain_id = ? WHERE message_id = ?", (brain_id, message["message_id"]))
+            events.append(self._brain_message_event_in_tx(conn, {**dict(message), "brain_id": brain_id}, handed_over=True))
+        return events
+
+    def _take_batch_over_in_tx(self, conn: Connection, row: Any, brain_id: str) -> list[dict[str, Any]]:
+        """The open batch of a planner that is gone goes to `brain_id`. Its turn ends here: what it still reports, or asks
+        for with its tools when its computer is back, no longer counts."""
+        conversation_id, before = row["conversation_id"], row["brain_id"]
+        events: list[dict[str, Any]] = []
+        for brain in conn.execute(
+            "SELECT * FROM brains WHERE turn_conversation_id = ? AND lease_holder IS NOT NULL", (conversation_id,),
+        ).fetchall():
+            events += self._drop_turn_in_tx(conn, dict(brain), msg("brain.handed_over"), time.time())
+            # Nothing is left of it to try again.
+            conn.execute(
+                "UPDATE brains SET driver_state = 'IDLE' WHERE brain_id = ? AND driver_state = 'FAILED'", (brain["brain_id"],),
+            )
+        for run in conn.execute(
+            "SELECT run_id, title, goal FROM runs WHERE conversation_id = ? AND owner_brain_id = ?"
+            f" AND status IN ({', '.join('?' for _ in OPEN_RUN_STATUSES)})", (conversation_id, before, *OPEN_RUN_STATUSES),
+        ).fetchall():
+            events += self._give_run_in_tx(
+                conn, project_id=row["project_id"], run_id=run["run_id"], title=run["title"], goal=run["goal"],
+                before=before, brain_id=brain_id, conversation_id=conversation_id,
+            )
+        return events
+
+    def _planner_gone_in_tx(self, conn: Connection, brain_id: str | None) -> bool:
+        """Its computer is offline or was removed, so nobody knows when it goes on, if ever."""
+        brain = conn.execute(
+            "SELECT b.token_hash, b.revoked_at, b.managed, w.status, w.last_seen_at FROM brains b"
+            " LEFT JOIN worker_nodes w ON w.node_id = b.managed_node_id WHERE b.brain_id = ?", (brain_id,),
+        ).fetchone()
+        if brain is None or brain["revoked_at"] or brain["token_hash"].startswith(TOKEN_ENDED):
+            return True
+        return bool(brain["managed"] and brain["status"]) and (
+            brain["status"] == "OFFLINE" or time.time() - (brain["last_seen_at"] or 0) > _WORKER_STALE_AFTER_SEC
+        )
+
+    def _check_planner_change_in_tx(self, conn: Connection, row: Any, brain_id: str) -> bool:
+        """Raises where `brain_id` cannot take the conversation now; whether the planner it has is gone."""
+        conversation_id = row["conversation_id"]
+        self._require_governed_conversation_in_tx(conn, row)
+        try:
+            self._require_active_brain_for_project(conn, brain_id, row["project_id"])
+        except ValueError as exc:
+            raise StateConflictError(str(exc)) from exc
+        if self._planner_gone_in_tx(conn, row["brain_id"]):
+            return True
+        if conn.execute(
+            f"SELECT 1 FROM runs WHERE conversation_id = ? AND status IN ({', '.join('?' for _ in OPEN_RUN_STATUSES)})",
+            (conversation_id, *OPEN_RUN_STATUSES),
+        ).fetchone():
+            raise StateConflictError(tr("conversation.planner_in_batch"))
+        if conn.execute(
+            "SELECT 1 FROM brains WHERE turn_conversation_id = ? AND lease_holder IS NOT NULL", (conversation_id,),
+        ).fetchone():
+            raise StateConflictError(tr("conversation.planner_answering"))
+        return False
+
+    def _agents_kept(self, row: Any, brain_id: str) -> list[str]:
+        """The conversation's chosen agents that `brain_id` may dispatch to; none left means no choice."""
+        targets = self._dispatch_targets(row["project_id"], brain_id)
+        return [agent for agent in self.storage.loads(row["allowed_agents_json"], None) or [] if agent in targets]
 
     def archive_conversation(self, conversation_id: str) -> dict[str, Any]:
         """Hide a conversation with its runs. Refused while one of its runs is still open."""
@@ -292,8 +383,14 @@ class ConversationsMixin:
             archived.append(view["conversation_id"])
         return {"archived": archived, "kept_unread": unread}
 
-    def post_conversation_message(self, conversation_id: str, text: str) -> dict[str, Any]:
-        """The operator's message to the conversation's Brain; it wakes the Brain like any operator message."""
+    def post_conversation_message(
+        self, conversation_id: str, text: str, *, brain_id: str | None = None,
+    ) -> dict[str, Any]:
+        """The operator's message to the conversation's Brain; it wakes the Brain like any operator message.
+
+        `brain_id` gives the conversation to that planner first (`_change_planner_in_tx`), in the transaction that
+        stores the message: a refusal of either changes nothing.
+        """
         row = self._writable_conversation(conversation_id)
         open_run = self.storage.query_one(
             f"SELECT run_id FROM runs WHERE conversation_id = ? AND status IN ({', '.join('?' for _ in OPEN_RUN_STATUSES)})"
@@ -301,8 +398,8 @@ class ConversationsMixin:
             (conversation_id, *OPEN_RUN_STATUSES),
         )
         message = self.post_operator_message(
-            row["brain_id"], row["project_id"], text, run_id=open_run["run_id"] if open_run else None,
-            conversation_id=conversation_id,
+            brain_id or row["brain_id"], row["project_id"], text, run_id=open_run["run_id"] if open_run else None,
+            conversation_id=conversation_id, change_planner=brain_id is not None,
         )
         if row["title"] == DEFAULT_TITLE and _title_from(text):
             with self.storage.transaction() as conn:
@@ -347,6 +444,141 @@ class ConversationsMixin:
                 (run["title"], conversation_id, DEFAULT_TITLE),
             )
         return {"conversation": self.get_conversation(conversation_id), "run": run}
+
+    def dispatch_conversation_task(
+        self, conversation_id: str, *, agent_id: str, text: str, idempotency_key: str,
+        allow_empty_verification: bool = False, permission_level: str | None = None, accept_gaps: bool = False,
+        brain_id: str | None = None,
+    ) -> dict[str, Any]:
+        """The operator hands `text` to one agent, past the planner: one task in the conversation's open run, or in a
+        new `direct` run. The conversation's Brain reviews it like any task; nothing here skips a check.
+        `brain_id` gives the conversation to that planner, in the transaction that creates the run.
+
+        The task ID follows from the request, so sending it twice gives the same task. Every refusal comes before
+        the run is created (B56).
+        """
+        row = self._writable_conversation(conversation_id)
+        text, agent_id, key = text.strip(), agent_id.strip(), idempotency_key.strip()
+        if not text or not key:
+            raise ValueError(tr("dispatch.direct_empty"))
+        if len(text) > DIRECT_TEXT_LIMIT:
+            raise ValueError(tr("dispatch.direct_too_long", limit=DIRECT_TEXT_LIMIT))
+        digest = hashlib.sha256("\0".join((conversation_id, key, agent_id, text)).encode()).hexdigest()
+        task_id, project_id = f"t-{digest[:12]}", row["project_id"]
+        sent = self.storage.query_one("SELECT run_id FROM tasks WHERE task_id = ?", (task_id,))
+        if sent:
+            return {"task_id": task_id, "run_id": sent["run_id"], "new_run": False, "already_sent": True}
+
+        brain_id = brain_id or row["brain_id"]
+        changes = brain_id != row["brain_id"]
+        if changes:  # refused before anything is written, like every other reason
+            with self.storage.transaction() as conn:
+                self._check_planner_change_in_tx(conn, row, brain_id)
+        allowed = self._agents_kept(row, brain_id) if changes else self.storage.loads(row["allowed_agents_json"], None)
+        if allowed and agent_id not in allowed:
+            raise PolicyViolationError(tr("dispatch.agent_not_chosen", agent=agent_id))
+        if agent_id not in self.direct_dispatch_agents(project_id, brain_id):
+            raise PolicyViolationError(tr("dispatch.agent_not_on_canvas", agent=agent_id))
+        project = self.get_project(project_id) or {}
+        commands = self.storage.loads(row["verification_json"], None) or (
+            (project.get("config") or {}).get("default_verification_commands") or []
+        )
+        if not commands and not allow_empty_verification:
+            raise ValueError(tr("dispatch.direct_no_checks"))
+
+        open_run = self.storage.query_one(
+            f"SELECT run_id FROM runs WHERE conversation_id = ? AND status IN ({', '.join('?' for _ in OPEN_RUN_STATUSES)})"
+            " ORDER BY started_at DESC LIMIT 1",
+            (conversation_id, *OPEN_RUN_STATUSES),
+        )
+        run_id = open_run["run_id"] if open_run else f"run-{digest[12:22]}"
+        title = _title_from(text)
+        spec = {
+            "schema_version": "1.0", "project_id": project_id, "run_id": run_id, "task_id": task_id,
+            "title": title.ljust(3, "…"), "task_type": "IMPLEMENT", "priority": 60, "target_agent": agent_id,
+            "depends_on": [], "sandbox_mode": "workspace-write",
+            "objective": {"summary": text, "acceptance_criteria": [f"Complete task: {title}"]},
+            "verification": {
+                "commands": commands, "require_clean_git_diff": False, **({} if commands else {"allow_empty": True}),
+            },
+            **({"permission_level": permission_level} if permission_level else {}),
+        }
+        self.validate_task_dag(project_id=project_id, run_id=run_id, tasks=[spec])
+        if not open_run:
+            self.create_or_update_run(
+                project_id=project_id, run_id=run_id, title=title, goal=text, planning_brain_id=brain_id,
+                autonomy=row["autonomy"], conversation_id=conversation_id, direct=True, change_planner=changes,
+            )
+        elif changes:  # the planner of the open run is gone
+            self.update_conversation(conversation_id, brain_id=brain_id)
+        self.submit_task_dag(
+            project_id=project_id, run_id=run_id, tasks=[spec], granted=True, accept_gaps=accept_gaps,
+        )
+        with self.storage.transaction() as conn:
+            conn.execute(
+                "UPDATE conversations SET title = ? WHERE conversation_id = ? AND title = ?",
+                (title, conversation_id, DEFAULT_TITLE),
+            )
+        waiting = self.permission_waiting(task_id)
+        return {
+            "task_id": task_id, "run_id": run_id, "new_run": not open_run, "already_sent": False,
+            **({"waiting": waiting} if waiting else {}),
+        }
+
+    def direct_dispatch_agents(self, project_id: str, brain_id: str | None) -> list[str]:
+        """The agents the operator can hand work to in this project: those whose place on its governing canvas lets
+        them change its files."""
+        policy = self.get_topology_policy(project_id) or {}
+        if policy.get("revoked"):
+            return []
+        access = policy.get("agent_access") or {}
+        agents = [*access, *(self._dispatch_targets(project_id, brain_id) if brain_id else [])]
+        return [agent for agent in dict.fromkeys(agents) if not (
+            (rule := access.get(agent) or {}).get("revoked") or rule.get("other_canvas")
+            or rule.get("directory_permission", "worktree-rw") not in ("worktree-rw", "read-write")
+        )]
+
+    @staticmethod
+    def _direct_run_in_tx(conn: Connection, run_id: str) -> bool:
+        """A run of tasks the operator dispatched past its Brain, in whose conversation the operator has not written
+        to the Brain since: from then on the Brain may be asked for more there."""
+        started = conn.execute(
+            "SELECT seq FROM events WHERE run_id = ? AND event_type = 'run.started'"
+            " AND json_extract(event_json, '$.payload.direct') = 1", (run_id,),
+        ).fetchone()
+        return started is not None and conn.execute(
+            "SELECT 1 FROM events e JOIN runs r ON r.run_id = ? WHERE e.project_id = r.project_id AND e.seq > ?"
+            " AND e.event_type = 'brain.message'"
+            " AND json_extract(e.event_json, '$.payload.conversation_id') = r.conversation_id LIMIT 1",
+            (run_id, started["seq"]),
+        ).fetchone() is None
+
+    def _check_direct_run_in_tx(self, conn: Connection, run_id: str, specs: list[dict[str, Any]]) -> None:
+        """A Brain adds no work of its own to a direct run: only a cross review of its tasks, or what repairs a
+        failed closing check."""
+        if all(spec.get("review_of") for spec in specs) or not self._direct_run_in_tx(conn, run_id):
+            return
+        latest = conn.execute(
+            "SELECT status FROM run_checks WHERE run_id = ? AND status != 'CANCELLED' ORDER BY created_at DESC, rowid DESC"
+            " LIMIT 1", (run_id,),
+        ).fetchone()
+        if latest is None or latest["status"] != "FAILED":
+            raise PolicyViolationError(
+                f"The operator dispatched the tasks of run '{run_id}' directly: review them (accept, or reject with "
+                "feedback) and add none, except a REVIEW task with review_of. If more is needed, propose it with "
+                "propose_run on reply_to_operator"
+            )
+
+    def _follow_up_run(self, run_id: str) -> str:
+        """The run that takes a follow-up to a merged task: its own, or, when that has finished while its conversation
+        moved on to another run, that open one (a conversation has one open run at a time)."""
+        row = self.storage.query_one(
+            f"SELECT o.run_id FROM runs r JOIN runs o ON o.conversation_id = r.conversation_id AND o.run_id <> r.run_id"
+            f" WHERE r.run_id = ? AND r.status NOT IN ({', '.join('?' for _ in OPEN_RUN_STATUSES)})"
+            f" AND o.status IN ({', '.join('?' for _ in OPEN_RUN_STATUSES)}) LIMIT 1",
+            (run_id, *OPEN_RUN_STATUSES, *OPEN_RUN_STATUSES),
+        )
+        return row["run_id"] if row else run_id
 
     # ---- reads --------------------------------------------------------------------------------------------------
 
@@ -398,8 +630,11 @@ class ConversationsMixin:
         run_ids = view["run_ids"]
         if view["legacy"]:
             message_filter, message_params = "run_id = ? AND conversation_id IS NULL", [run_ids[0]]
+            changes_clause, change_params = "", []
         else:
             message_filter, message_params = "conversation_id = ?", [conversation_id]
+            changes_clause = "event_type = ? AND json_extract(event_json, '$.payload.conversation_id') = ? OR "
+            change_params = [PLANNER_CHANGED, conversation_id]
         run_marks = ", ".join("?" for _ in run_ids)
         card_marks = ", ".join("?" for _ in FEED_EVENTS)
         message_marks = ", ".join("?" for _ in MESSAGE_EVENTS)
@@ -408,14 +643,14 @@ class ConversationsMixin:
             f"""
             SELECT seq, event_json FROM events
             WHERE project_id = ? AND seq > ? AND (
-              {runs_clause}event_type IN ({message_marks}) AND json_extract(event_json, '$.payload.message_id') IN (
+              {changes_clause}{runs_clause}event_type IN ({message_marks}) AND json_extract(event_json, '$.payload.message_id') IN (
                 SELECT message_id FROM brain_messages WHERE {message_filter}
               )
             )
             ORDER BY seq LIMIT ?
             """,
             (
-                view["project_id"], int(after_seq), *(([*run_ids, *FEED_EVENTS]) if run_ids else []),
+                view["project_id"], int(after_seq), *change_params, *(([*run_ids, *FEED_EVENTS]) if run_ids else []),
                 *MESSAGE_EVENTS, *message_params, limit + 1,
             ),
         )
@@ -498,6 +733,8 @@ class ConversationsMixin:
             raise StateConflictError(f"Run '{run_id}' belongs to archived conversation '{conversation_id}'; it cannot reopen")
         if archived is not None:
             self._require_governed_conversation_in_tx(conn, archived)
+            if brain_id is not None and brain_id != archived["brain_id"]:
+                raise PolicyViolationError(f"Conversation '{conversation_id}' is with Brain '{archived['brain_id']}' now")
         placeholders = ", ".join("?" for _ in OPEN_RUN_STATUSES)
         other = conn.execute(
             f"SELECT run_id FROM runs WHERE conversation_id = ? AND run_id <> ? AND status IN ({placeholders}) LIMIT 1",
@@ -507,6 +744,10 @@ class ConversationsMixin:
             raise StateConflictError(
                 f"Run '{run_id}' cannot reopen: conversation '{conversation_id}' already has open run "
                 f"'{other['run_id']}'; one at a time"
+            )
+        if archived is not None:  # it goes on with the planner the conversation has now
+            conn.execute(
+                "UPDATE runs SET owner_brain_id = ? WHERE run_id = ? AND owner_brain_id IS NOT NULL", (archived["brain_id"], run_id),
             )
 
     def _check_turn_scope_in_tx(self, conn: Connection, brain_id: str | None, run_id: str | None) -> None:
@@ -534,9 +775,10 @@ class ConversationsMixin:
     ) -> None:
         """A run started from a Brain's proposal; a proposal starts one run.
 
-        The Brain starts its own proposal (`self_start_brain`) only in a full-auto conversation, in the managed turn
-        that answers an operator message there, and once per such message, so it never starts run after run on its
-        own (invariant 7). An open run or an archived conversation is refused when the run is attached.
+        The Brain starts its own proposal (`self_start_brain`) only in the managed turn that answers an operator message
+        there, and once per such message, so it never starts run after run on its own (invariant 7). The conversation's
+        autonomy decides what happens then: at `suggest` the operator approves the plan before anything runs. An open
+        run or an archived conversation is refused when the run is attached.
         """
         message = conn.execute(
             "SELECT conversation_id, direction, proposal_json FROM brain_messages WHERE message_id = ?", (message_id,),
@@ -549,11 +791,6 @@ class ConversationsMixin:
             raise StateConflictError(f"Proposal '{message_id}' already started run '{used['run_id']}'")
         if self_start_brain is None:
             return
-        conversation = conn.execute(
-            "SELECT autonomy FROM conversations WHERE conversation_id = ?", (conversation_id,),
-        ).fetchone()
-        if conversation is None or conversation["autonomy"] != "full":
-            raise StateConflictError("The conversation is not full-auto: the operator starts the proposal")
         brain = conn.execute(
             "SELECT lease_holder, turn_conversation_id FROM brains WHERE brain_id = ?", (self_start_brain,),
         ).fetchone()
@@ -565,9 +802,13 @@ class ConversationsMixin:
             "SELECT payload_json FROM node_diagnostics WHERE diag_id = ?", (brain["lease_holder"],),
         ).fetchone()
         seqs = [int(seq) for seq in self.storage.loads(diag["payload_json"] if diag else None, {}).get("event_seqs") or []]
+        # When each message was first said: one given to another planner stands in a later event of its own.
         asked = conn.execute(
-            f"SELECT MAX(seq) FROM events WHERE seq IN ({', '.join('?' for _ in seqs)}) AND event_type = 'brain.message'"
-            " AND json_extract(event_json, '$.payload.conversation_id') = ?", (*seqs, conversation_id),
+            "SELECT MAX((SELECT MIN(first.seq) FROM events first WHERE first.project_id = e.project_id"
+            " AND first.event_type = 'brain.message' AND json_extract(first.event_json, '$.payload.message_id') ="
+            " json_extract(e.event_json, '$.payload.message_id'))) FROM events e"
+            f" WHERE e.seq IN ({', '.join('?' for _ in seqs)}) AND e.event_type = 'brain.message'"
+            " AND json_extract(e.event_json, '$.payload.conversation_id') = ?", (*seqs, conversation_id),
         ).fetchone()[0] if seqs else None
         if asked is None:
             raise StateConflictError("This turn answers no operator message: the operator starts the proposal")
@@ -579,6 +820,8 @@ class ConversationsMixin:
             raise StateConflictError(
                 f"Run '{later['run_id']}' already started after the operator's last message: the operator starts the next"
             )
+        # It says what it will do and does it: nothing for the operator to answer, unlike a proposal that waits.
+        conn.execute("UPDATE brain_messages SET notify_only = 1 WHERE message_id = ?", (message_id,))
 
     def _plan_empty_conversation_runs_in_tx(
         self, conn: Connection, brain_id: str, conversation_id: str,
@@ -827,13 +1070,14 @@ class ConversationsMixin:
             base = {"seq": event["seq"], "at": event.get("occurred_at"), "run_id": event.get("run_id")}
             if event_type in ("brain.message", "brain.reply"):
                 message = messages.get(payload["message_id"])
-                if message is None:
+                if message is None or payload.get("handed_over"):  # said once, given to a second planner
                     continue
                 text = message["text"]
                 card = {**base, "kind": "operator_message" if event_type == "brain.message" else "brain_reply",
                         "message_id": message["message_id"], "text": text[:FEED_TEXT_LIMIT],
                         "truncated": len(text) > FEED_TEXT_LIMIT}
                 if event_type == "brain.reply":
+                    card["brain_id"] = message["brain_id"]  # who said it: the conversation may have changed hands
                     card.update(in_reply_to=message["in_reply_to"], notify_only=bool(message["notify_only"]))
                     if message.get("kind") == "turn_reply":
                         # F55: a managed turn's last message; `after_reply` when the Brain answered in this turn.
@@ -847,6 +1091,8 @@ class ConversationsMixin:
                             "startable": run_id is None and can_start,
                         }
                 cards.append(card)
+            elif event_type == PLANNER_CHANGED:
+                cards.append({**base, "kind": "planner_changed", "brain_id": payload["brain_id"]})
             elif event_type in _MERGED_CARDS:
                 kind = _MERGED_CARDS[event_type]
                 if event_type == "task.created" and payload.get("status") == "AWAITING_APPROVAL":
@@ -854,23 +1100,37 @@ class ConversationsMixin:
                 if payload.get("exploration"):
                     kind = "explored"  # F69: accepted without merging, so never shown among the merged tasks
                 last = cards[-1] if cards else None
-                if last and last["kind"] == kind and last["run_id"] == event.get("run_id"):
+                said = {}
+                if kind == "tasks_dispatched" and (event.get("actor") or {}).get("id") in OPERATOR_IDS:
+                    # The operator's own words to this agent, not the planner's plan: a new task's objective, or what
+                    # came with sending a task to work again (nothing, for a plain retry).
+                    again = bool(event.get("attempt_no"))
+                    spec = self.storage.loads((tasks.get(event["task_id"]) or {}).get("spec_json"), {})
+                    text = str(payload.get("message") or payload.get("said") or "") if again else str(
+                        (spec.get("objective") or {}).get("summary") or "")
+                    text = text.split(FOLLOW_UP_MARK)[0].split(AMENDMENT_HEADING)[0]
+                    said = {"by": "operator", "text": text[:FEED_TEXT_LIMIT], "truncated": len(text) > FEED_TEXT_LIMIT,
+                            **({"again": True} if again else {})}
+                if last and not said and last["kind"] == kind and last["run_id"] == event.get("run_id") \
+                        and "by" not in last:
                     last["tasks"].append(task_line(event["task_id"]))
                 else:
-                    cards.append({**base, "kind": kind, "tasks": [task_line(event["task_id"])]})
+                    cards.append({**base, "kind": kind, "tasks": [task_line(event["task_id"])], **said})
                 if event_type == "task.accepted" and payload.get("auto_merged_unreviewed"):
                     cards[-1]["auto_merged"] = True
-            elif event_type in _EVENT_CARDS:
+            elif event_type in _EVENT_CARDS and not payload.get("goes_on"):  # not to review: it goes on
                 card = {**base, "kind": _EVENT_CARDS[event_type], "summary": str(event.get("summary") or "")[:300]}
                 if event.get("task_id"):
                     card["task"] = task_line(event["task_id"])
+                    if event.get("attempt_no"):
+                        card["attempt_no"] = event["attempt_no"]
                 if event_type == "run.started":
                     run = runs.get(event["run_id"]) or {}
                     card.update(title=run.get("title"), goal=str(run.get("goal") or "")[:FEED_TEXT_LIMIT],
                                 autonomy=run.get("autonomy"), from_message_id=payload.get("from_message_id"),
                                 **self._run_choices(run),
                                 started_by="operator" if (event.get("actor") or {}).get("id") == "operator"
-                                else "brain")
+                                else "brain", **({"direct": True} if payload.get("direct") else {}))
                 elif event_type == "task.submitted":
                     card["digest"] = payload.get("digest")
                 elif event_type in ("task.rejected", "run.dag_rejected"):
@@ -882,13 +1142,15 @@ class ConversationsMixin:
                     card["files"] = list(payload.get("files") or [])[:20]
                 elif event_type == "task.escalated":
                     card["reasons"] = payload.get("reasons") or ([payload["kind"]] if payload.get("kind") else [])
-                elif event_type == "task.failed_exhausted":
-                    # Why it failed, as names only: the last report's status and the checks that did not pass.
+                elif event_type in ("task.failed_retryable", "task.failed_exhausted"):
+                    # Why it failed, as names only: the attempt's report status and the checks that did not pass.
                     card["report_status"] = payload.get("report_status")
                     card["failed_checks"] = [
                         str(check["name"])[:80] for check in ((payload.get("digest") or {}).get("checks") or [])
                         if check.get("name") and not check.get("passed") and not check.get("skipped")
                     ]
+                elif event_type == "task.permission_granted":
+                    card["level"] = payload.get("level")
                 elif event_type == "run.verifying":
                     if payload.get("node_id"):
                         card["node_id"] = payload["node_id"]
@@ -958,12 +1220,15 @@ class ConversationsMixin:
             " FROM brains WHERE brain_id = ?", (view["brain_id"],),
         ) if view["brain_id"] else None
         # F54: whether the Brain's running turn is about this conversation (else it is busy elsewhere).
-        turn_here = bool(brain and brain["lease_holder"]) and brain["turn_conversation_id"] == view["conversation_id"]
+        turn_here = (
+            bool(brain and brain["lease_holder"]) and brain["turn_conversation_id"] == view["conversation_id"]
+            and self._turn_computer_there(brain["lease_holder"])
+        )
         state: dict[str, Any] = {
             "brain": {
                 "brain_id": brain["brain_id"], "managed": bool(brain["managed"]), "driver_state": brain["driver_state"],
                 "driver_detail": stored(brain["driver_detail"], brain["driver_detail_i18n"]), "turn_here": turn_here,
-                "stopped": _stopped_reason(brain),
+                "stopped": stopped_reason(brain),
                 # F55: that turn's latest steps as its Worker reports them (none from a Worker older than F55).
                 "steps": shown_turn_steps(self.storage.loads(brain["turn_steps_json"], None)) if turn_here else None,
             } if brain else None,
@@ -972,6 +1237,11 @@ class ConversationsMixin:
             "dispatch_targets": (
                 self._dispatch_targets(view["project_id"], view["brain_id"]) if brain and not view["legacy"] else []
             ),
+            # The agents the operator can hand work to directly here (`dispatch_conversation_task`).
+            "direct_agents": [
+                agent for agent in self.direct_dispatch_agents(view["project_id"], view["brain_id"])
+                if not view["allowed_agents"] or agent in view["allowed_agents"]
+            ] if not view["read_only"] and not view["archived_at"] else [],
         }
         # F45: whether finished runs can become GitHub pull requests, and where each run's request stands now. Cards
         # are never fetched twice, so the run-end card's button reads this.
@@ -998,7 +1268,7 @@ class ConversationsMixin:
         tasks = self.storage.query_all(
             "SELECT task_id, title, target_agent, status, needs_operator, json_extract(spec_json, '$.explore') AS explore"
             " FROM tasks WHERE run_id = ?"
-            " AND archived_at IS NULL ORDER BY created_at",
+            " AND archived_at IS NULL ORDER BY created_at, rowid",
             (run_id,),
         )
         deps: dict[str, list[str]] = {}
@@ -1013,6 +1283,11 @@ class ConversationsMixin:
             counts[task["status"]] = counts.get(task["status"], 0) + 1
         explored = sum(1 for task in tasks if task["explore"] and task["status"] == "ACCEPTED")
         state["run"] = {**dict(run), "task_counts": counts, **({"explored": explored} if explored else {})}
+        # The conditions of `finish_run`, so the button for it is offered only while it would be accepted.
+        state["run"]["can_finish"] = (
+            run["status"] in ("ACTIVE", "PAUSED_CIRCUIT_OPEN") and set(counts) <= set(TERMINAL_TASK_STATUSES)
+            and (self.latest_run_checks([run_id]).get(run_id) or {}).get("status") == "FAILED"
+        )
         with self.storage.transaction() as conn:
             growth = plan_growth(conn, run_id)
         if growth:  # F57: tasks wait for the operator because the Brain added many to its plan

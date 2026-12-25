@@ -348,8 +348,8 @@ def compile_agent_prompt(
         lines.append("#### 2.3 Execution Environments")
         lines.append(
             "- Move files between your worktree and an Env's work directory with the `ma-env` tools `upload_to_env`, "
-            "`sync_dir_to_env` and `download_from_env` (exec permission only); sync code with them, never paste it "
-            "through commands."
+            "`sync_dir_to_env` and `download_from_env`; sync code with them, never paste it through commands. They need the "
+            "exec permission and a work directory, and work for local and SSH Envs that the computer you run on connects to."
         )
         for n_env, edge, _ in sorted(direct_envs, key=lambda x: x[0]["id"]):
             host_info = n_env.get("host") or "localhost"

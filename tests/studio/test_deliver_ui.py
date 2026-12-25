@@ -355,6 +355,15 @@ return { ...out, posts: posts(), calls: __apiCalls, confirms: __confirms, toasts
         self.assertNotRegex(node["sync"], r"<button[^>]*disabled>")
         self.assertIn("让节点 laptop 把 C:\\work\\calc 里的新提交带进 agent/integration", node["sync"])
 
+    def test_a_project_of_several_places_is_named_by_its_places(self) -> None:
+        plan = {**SYNC_PLANS["behind"], "kind": "several", "details": {}, "behind": None,
+                "sources": [{"folder": "api", "changed": True}, {"folder": "web", "changed": False}]}
+        res = self.render(plan, 'await document.getElementById("btn-sync").click();')
+        self.assertTrue(res["confirms"][0].startswith("同步？\n\n把这些地方的新代码一起带进 agent/integration：api"), res["confirms"])
+        unknown = self.render({**plan, "sources": [{"folder": "api", "changed": None}]})
+        self.assertIn("把每个地方的新代码一起带进 agent/integration", unknown["sync"])
+        self.assertNotRegex(res["sync"] + res["confirms"][0] + unknown["sync"], r"\{\w+\}|undefined")
+
     def test_a_click_confirms_the_same_sentence_and_says_an_unverified_merge_plainly(self) -> None:
         res = self.render(SYNC_PLANS["behind"], 'await document.getElementById("btn-sync").click();')
         self.assertEqual(res["posts"], ["/api/live/projects/p1/sync"])

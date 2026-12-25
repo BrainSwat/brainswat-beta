@@ -12,7 +12,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from ma_core.secret_files import protect_secret_acl
+from ma_core.secret_files import open_secret_file, protect_secret_acl
 
 
 # F3: everything the code reads at runtime ships inside the packages; nothing refers to a source checkout.
@@ -211,7 +211,9 @@ def save_paired_credentials(local_root: Path, data: dict[str, Any]) -> Path:
         return cred_path
 
     tmp_path = cred_path.with_suffix(".tmp")
-    tmp_path.write_text(encoded, encoding="utf-8")
+    tmp_path.unlink(missing_ok=True)  # a file left by an older version may be readable by everyone
+    with open_secret_file(tmp_path, flags=os.O_EXCL) as handle:
+        handle.write(encoded)
     tmp_path.replace(cred_path)
     return cred_path
 

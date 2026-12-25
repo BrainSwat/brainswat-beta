@@ -14,6 +14,7 @@ import json
 import os
 import re
 import shutil
+import tomllib
 import uuid
 from contextlib import suppress
 from dataclasses import replace
@@ -22,8 +23,10 @@ from pathlib import Path
 from typing import Any, AsyncIterator
 
 from ma_core.config import utc_now_iso
+from ma_core.permission_levels import EDIT, EDIT_NET, FULL, LEVELS
 from ma_worker.adapters.account import ExecutorAccount, QuotaWindow, account_result, normalize_utc, read_account_cli
 from ma_worker.adapters.base import (
+    ENV_MCP_NAME,
     _int,
     add_usage,
     ExecutionEvent,
@@ -42,9 +45,12 @@ from ma_worker.adapters.base import (
     finalize_file_summary,
     is_read_only,
     output_summary_from_message,
+    package_cache_env,
+    permission_request,
     read_summary_file,
     summary_mtime,
     with_summary_instructions,
+    writable_dirs,
 )
 from ma_worker.discovery import discover_cli_version, discover_codex_cli_models
 from ma_worker.win_job import ManagedProcess, spawn_managed_process
@@ -59,12 +65,59 @@ VALID_CODEX_EFFORTS = {"low", "medium", "high", "xhigh", "max", "ultra"}
 APPROVAL_POLICY_OVERRIDE = 'approval_policy="never"'
 # The read-only summary arrives as the final agent message; keep enough of it for the JSON (summary + findings).
 FINAL_MESSAGE_LIMIT = 100_000
+ON_WINDOWS = os.name == "nt"
 APP_SERVER_QUOTA_TIMEOUT_SEC = 5
 
 
-def sandbox_writable_root_override(directory: Path) -> list[str]:
-    roots = json.dumps([str(directory)])
+def sandbox_writable_root_override(*directories: Path | str) -> list[str]:
+    roots = json.dumps([str(directory) for directory in directories])
     return ["-c", f"sandbox_workspace_write.writable_roots={roots}"]
+
+
+def _user_config() -> dict[str, Any] | None:
+    """The user's Codex configuration; None when it cannot be read."""
+    path = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex") / "config.toml"
+    try:
+        return tomllib.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return {}
+    except (OSError, ValueError):  # Codex reports a file it cannot read itself
+        return None
+
+
+def _windows_sandbox_choice() -> str | None:
+    """The sandbox the user's configuration names on Windows; empty for none, None when it cannot be read."""
+    config = _user_config()
+    if config is None:
+        return None
+    windows, features = config.get("windows"), config.get("features")
+    if isinstance(windows, dict) and windows.get("sandbox"):
+        return str(windows["sandbox"])
+    if isinstance(features, dict):  # how older versions stored the choice
+        if features.get("elevated_windows_sandbox"):
+            return "elevated"
+        if any("windows_sandbox" in name and value for name, value in features.items()):
+            return "unelevated"
+    return ""
+
+
+def windows_sandbox_override() -> list[str]:
+    """Per-run options that make `workspace-write` writable on a Windows where Codex has no sandbox selected.
+
+    Only Codex's interactive setup writes `windows.sandbox`; after a plain `codex login` it is missing, and Codex then
+    runs `workspace-write` as read-only without an error (measured with codex-cli 0.180.0 on Windows 10). `unelevated`
+    needs no administrator; a choice the user made is left alone.
+    """
+    return ["-c", 'windows.sandbox="unelevated"'] if ON_WINDOWS and _windows_sandbox_choice() == "" else []
+
+
+def permission_gaps() -> dict[str, list[str]]:
+    """Codex's own sandbox holds every level, except on Windows: only its `elevated` sandbox closes the network there,
+    the other one merely asks programs not to use it."""
+    gaps: dict[str, list[str]] = {level: [] for level in LEVELS}
+    if ON_WINDOWS and _windows_sandbox_choice() != "elevated":
+        gaps[EDIT] = ["network"]
+    return gaps
 
 
 def parse_codex_login_status(output: str) -> str:
@@ -340,7 +393,34 @@ class CodexCliAdapter(ExecutorAdapter):
             cli_version=await asyncio.to_thread(discover_cli_version, exe) if exe else "",
             strengths_hint="High-precision backend logic, complex refactoring, strict unit tests, static code review.",
             health_detail=f"Resolved binary: {exe}" if exe else f"Binary '{self.codex_bin}' not found in PATH",
+            permission_gaps=await asyncio.to_thread(permission_gaps),
         )
+
+    def _launch_env(self, invocation: ExecutionInvocation | None = None) -> dict[str, str]:
+        return {**super()._launch_env(invocation), **package_cache_env(invocation)}
+
+    @staticmethod
+    def _write_options(invocation: ExecutionInvocation, *, resume: bool) -> list[str]:
+        """The options of a `workspace-write` run beside its mode."""
+        cmd = windows_sandbox_override()
+        if invocation.permission_level:
+            # Both keys always: otherwise the user's own configuration would decide what a level means.
+            network = json.dumps(invocation.permission_level == EDIT_NET)
+            cmd += ["-c", f"sandbox_workspace_write.network_access={network}",
+                    *sandbox_writable_root_override(*writable_dirs(invocation))]
+        elif invocation.output_summary_path:
+            directory = invocation.output_summary_path.parent
+            cmd += sandbox_writable_root_override(directory) if resume else ["--add-dir", str(directory)]
+        return cmd
+
+    def servers_off(self, *names: str) -> list[str]:
+        """Per-run options that keep a guest from MCP servers of the user's own configuration. Only those that are in
+        it: Codex rejects an option for a server it does not know, which also ends a run when the file is unreadable."""
+        if not self.guest:
+            return []
+        config = _user_config()
+        known = names if config is None else config.get("mcp_servers") or {}
+        return [part for name in names if name in known for part in ("-c", f"mcp_servers.{name}.enabled=false")]
 
     def build_command(self, invocation: ExecutionInvocation, *, force_fresh: bool = False) -> list[str]:
         # No `--trust`: it persists trust for the worktree in the user's ~/.codex/config.toml, and a trusted
@@ -349,6 +429,8 @@ class CodexCliAdapter(ExecutorAdapter):
         model, effort = self.model_hint, self.effort_for(invocation)
         exe = shutil.which(self.codex_bin) or self.codex_bin
         sandbox = "read-only" if invocation.sandbox_mode == "read-only" else "workspace-write"
+        if invocation.permission_level == FULL:
+            sandbox = "danger-full-access"
         if not force_fresh and invocation.resume_session_id and invocation.followup_prompt:
             # `exec resume` has no --sandbox/--add-dir: untrusted, it would default to read-only and the fix
             # round could change nothing. Set both through per-run config overrides (TOML values).
@@ -363,8 +445,8 @@ class CodexCliAdapter(ExecutorAdapter):
                 "-c",
                 APPROVAL_POLICY_OVERRIDE,
             ]
-            if invocation.output_summary_path and sandbox != "read-only":
-                cmd.extend(sandbox_writable_root_override(invocation.output_summary_path.parent))
+            if sandbox == "workspace-write":
+                cmd.extend(self._write_options(invocation, resume=True))
             if model:
                 cmd.extend(["-m", model])
             if effort:
@@ -385,8 +467,8 @@ class CodexCliAdapter(ExecutorAdapter):
             "-c",
             APPROVAL_POLICY_OVERRIDE,
         ]
-        if invocation.output_summary_path and sandbox != "read-only":
-            cmd.extend(["--add-dir", str(invocation.output_summary_path.parent)])
+        if sandbox == "workspace-write":
+            cmd.extend(self._write_options(invocation, resume=False))
         if model:
             cmd.extend(["-m", model])
         if effort:
@@ -447,6 +529,8 @@ class CodexCliAdapter(ExecutorAdapter):
         force_fresh: bool = False,
     ) -> ExecutionHandle:
         cmd = self.build_command(invocation, force_fresh=force_fresh)
+        at = 3 if cmd[2:3] == ["resume"] else 2
+        cmd[at:at] = self.servers_off("ma-broker", *([ENV_MCP_NAME] if invocation.env_mcp is None else []))
         prompt_text = with_summary_instructions(invocation, prompt_text)
         is_resume = not force_fresh and bool(invocation.resume_session_id and invocation.followup_prompt)
         sub_env = self._launch_env(invocation)
@@ -690,6 +774,7 @@ class CodexCliAdapter(ExecutorAdapter):
                 review_findings=raw.get("review_findings", []),
                 blockers=raw.get("blockers", []),
                 notes_for_orchestrator=raw.get("notes_for_orchestrator", ""),
+                needs_permission=permission_request(raw),
                 **metadata,
             )
             return finalize_file_summary(output, final_message)

@@ -99,7 +99,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: ${{ fromJSON((github.event_name == 'workflow_dispatch' || !github.event.repository.private) && '["ubuntu-latest", "macos-latest"]' || '["ubuntu-latest"]') }}
+        os: ${{ fromJSON((github.event_name == 'workflow_dispatch' || !github.event.repository.private) && '["ubuntu-latest", "macos-latest", "windows-latest"]' || '["ubuntu-latest"]') }}
     steps:
       - name: Check out repository
         uses: actions/checkout@v4
@@ -113,6 +113,13 @@ jobs:
         run: |
           git config --global user.name "BrainSwat CI"
           git config --global user.email "ci@example.invalid"
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Build the workbench into the package
+        run: npm ci && npm test && npm run build
+        working-directory: app
       - name: Install wheel builder
         run: python -m pip install build
       - name: Build and test the installed wheel
@@ -125,8 +132,10 @@ jobs:
           python -m build --wheel --outdir "$smoke_dir/dist"
           python -m venv "$smoke_dir/venv"
           wheels=("$smoke_dir"/dist/*.whl)
-          "$smoke_dir/venv/bin/python" -m pip install "${wheels[0]}[dev]"
+          python="$smoke_dir/venv/bin/python"
+          [ -e "$python" ] || python="$smoke_dir/venv/Scripts/python.exe"
+          "$python" -m pip install "${wheels[0]}[dev]"
           cp -R tests "$smoke_dir/tests"
           cd "$smoke_dir"
           unset PYTHONPATH
-          "$smoke_dir/venv/bin/python" -m pytest -p no:cacheprovider -q tests/test_serve_process_smoke.py
+          "$python" -m pytest -p no:cacheprovider -q tests/test_serve_process_smoke.py

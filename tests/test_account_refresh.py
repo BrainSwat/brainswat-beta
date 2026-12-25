@@ -10,6 +10,7 @@ from ma_core.config import BrokerConfig, WorkerConfig
 from ma_core.serve import create_unified_app
 from ma_core.serve_routes import live_nodes
 from ma_worker.adapters.account import account_result
+from ma_worker.adapters.acp_adapter import AcpAdapter
 from ma_worker.adapters.mock_adapter import MockAdapter
 from ma_worker.daemon import WorkerDaemon
 
@@ -54,6 +55,40 @@ def test_refresh_diagnostic_forces_probe_and_joins_running_probe(tmp_path, monke
         assert daemon._accounts[adapter] == account
         probe.assert_awaited_once()
         assert upload.await_count == 2
+
+    asyncio.run(exercise())
+
+
+def test_a_slow_account_reading_holds_no_other_work_up(tmp_path, monkeypatch):
+    """Making an agent a planner took 9 seconds instead of 2: it waited behind the reading its card had just asked for."""
+    monkeypatch.setattr("ma_worker.daemon.discover_host_tools", lambda: [])
+
+    async def exercise():
+        app = create_unified_app(
+            BrokerConfig(data_dir=tmp_path / "broker", network_mode="local"),
+            auto_seed_project=False, start_local_worker=False,
+        )
+        sched, adapter, release = app.state.scheduler, MockAdapter("test-agent"), asyncio.Event()
+        daemon = WorkerDaemon(
+            WorkerConfig(node_id="test-node", local_root=tmp_path / "worker", broker_url="http://localhost"),
+            adapters={adapter.agent_id: adapter}, transport=httpx.ASGITransport(app=app),
+        )
+
+        async def slow_probe():
+            await release.wait()
+            return account_result("adapter")
+
+        monkeypatch.setattr(adapter, "probe_account", slow_probe)
+        daemon._next_account_probe[adapter] = time.monotonic() + 300
+        await daemon.register_node()
+        reading = sched.enqueue_account_refresh(adapter.agent_id)["diag_id"]
+        other = sched.enqueue_node_diagnostic(node_id="test-node", kind="probe", agent_id=adapter.agent_id)["diag_id"]
+        await asyncio.wait_for(daemon.sync_remote_config_and_diagnostics(), timeout=5)
+        assert sched.get_diagnostic(other)["status"] in ("PASSED", "FAILED")
+        assert sched.get_diagnostic(reading)["status"] == "RUNNING"
+        release.set()
+        await asyncio.wait_for(asyncio.gather(*daemon._background_tasks), timeout=5)
+        assert sched.get_diagnostic(reading)["status"] == "PASSED"
 
     asyncio.run(exercise())
 
@@ -158,3 +193,38 @@ def test_refresh_api_offline_and_timeout(tmp_path, monkeypatch):
             app.state.storage.close()
 
     asyncio.run(exercise())
+
+
+def test_a_signed_out_account_is_looked_at_again_soon(monkeypatch, tmp_path):
+    from ma_worker import daemon as module
+
+    async def exercise():
+        adapter = MockAdapter("test-agent")
+        daemon = WorkerDaemon(WorkerConfig(node_id="test-node", local_root=tmp_path), adapters={adapter.agent_id: adapter})
+        answers = iter([account_result("adapter", error="Not signed in"), account_result("adapter", "api"), account_result("adapter", "api")])
+        monkeypatch.setattr(adapter, "probe_account", AsyncMock(side_effect=lambda: next(answers)))
+        waits = []
+        for _ in range(3):
+            daemon._reregister_due = False
+            before = time.monotonic()
+            await daemon._refresh_account(adapter)
+            waits.append((round(daemon._next_account_probe[adapter] - before, -1), daemon._reregister_due))
+        # Soon while signed out, and the Broker hears of the sign-in at once; then the usual pace again.
+        assert waits == [
+            (module.SIGNED_OUT_REFRESH_SEC, True), (module.ACCOUNT_REFRESH_SEC, True), (module.ACCOUNT_REFRESH_SEC, False)]
+
+    asyncio.run(exercise())
+
+
+def test_a_sign_in_from_the_workbench_is_reported_at_once(tmp_path):
+    codex, other = MockAdapter("codex"), MockAdapter("other")
+    codex.executor_type = "codex"
+    buddy, opencode = AcpAdapter("buddy", command=["/opt/bin/codebuddy", "--acp"]), AcpAdapter("open", command=["opencode", "acp"])
+    adapters = (codex, other, buddy, opencode)
+    daemon = WorkerDaemon(WorkerConfig(node_id="test-node", local_root=tmp_path), adapters={a.agent_id: a for a in adapters})
+    later = time.monotonic() + 1000
+    for cli, asked in (("codex", codex), ("codebuddy", buddy)):
+        daemon._next_account_probe.update(dict.fromkeys(adapters, later))
+        daemon._reregister_due = False
+        daemon.signed_in(cli)
+        assert daemon._reregister_due and [a for a in adapters if daemon._next_account_probe[a] == 0] == [asked]

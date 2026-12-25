@@ -4,21 +4,26 @@ from __future__ import annotations
 
 import hashlib
 import logging
+import subprocess
 import time
 import uuid
 from pathlib import Path
 from typing import Any
 
 from ma_core.config import utc_now_iso
+from ma_core.messages import tr
 from ma_core.schemas import validate_payload
 from ma_git.integration_merger import accept_and_merge_branch
 
+from ma_broker.scheduling.balance import NO_BALANCE
 from ma_broker.scheduling.cross_review import matched_review_paths, passing_review_in_tx
 from ma_broker.scheduling.branch_cleanup import read_only_spec
 from ma_broker.scheduling.explore import is_explore, with_carried_changes
 from ma_broker.scheduling.verification_counts import parse_pytest_counts, skip_jump_warnings
 from ma_broker.scheduling.brain_turns import UNREAD_REVIEW_REASON
-from ma_broker.scheduling.recovery import retry_start
+from ma_broker.scheduling.recovery import AMENDMENT_HEADING, TOPOLOGY_HEADING, retry_start
+from ma_broker.scheduling.task_permission import needed_permission
+from ma_broker.scheduling.task_scope import files_outside_sources
 from ma_broker.scheduling.common import (
     PolicyViolationError,
     StateConflictError,
@@ -98,6 +103,14 @@ class ReviewMixin:
             gate_failures = _report_gate_failures(spec, report)
             succeeded = report["status"] == "SUCCESS" and not gate_failures
             needs_decision = report["status"] == "BLOCKED_NEEDS_DECISION"
+            # Nothing to decide and no delay: the pause, then the empty balance, holds the task until the top-up.
+            out_of_money = NO_BALANCE in (report.get("environment_failure") or {}).get("detail", "")
+            ran = self.storage.loads(conn.execute(
+                "SELECT permission_json FROM attempts WHERE lease_id = ?", (lease_id,),
+            ).fetchone()["permission_json"], None)
+
+            goes_on = succeeded and self._goes_on_with_notes_in_tx(conn, task_id, task["run_id"])
+            submitted: dict[str, Any] = {}
 
             self._record_executor_result_in_tx(conn, task, lease, report, now_iso, events)
             if succeeded or needs_decision:
@@ -134,14 +147,17 @@ class ReviewMixin:
                             "head_commit": report["git"]["head_commit"],
                             "digest": self._review_digest_in_tx(
                                 conn, project_id, task_id, report, gate_failures, spec if succeeded else None,
+                                needed_permission(spec, report, ran) if needs_decision else None,
                             ),
                             **({"explore": True} if is_explore(spec) else {}),
+                            **({"goes_on": True} if goes_on else {}),
                         },
                     )
                 )
+                submitted = events[-1]
                 resp = {"accepted_report": True, "task_status": status, "attempt_no": report["attempt_no"]}
                 # Publish the report and its operator review requirement together.
-                if succeeded and task["auto_merge_low_risk"]:
+                if succeeded and task["auto_merge_low_risk"] and not goes_on:
                     from ma_brain.handoff_policy import scope_escalation_reason, scope_outside_files
 
                     if outside := scope_outside_files(spec, report):
@@ -153,7 +169,7 @@ class ReviewMixin:
                         resp.update(needs_operator=True, reasons=reasons)
                 if gate_failures:
                     resp["gate_failures"] = gate_failures
-            elif report["status"] == "FAILED_ENVIRONMENT" and report.get("environment_failure"):
+            elif report["status"] == "FAILED_ENVIRONMENT" and report.get("environment_failure") and not out_of_money:
                 self._hold_deterministic_environment_failure_in_tx(conn, task, report, now_iso, events)
                 resp = {"accepted_report": True, "task_status": "NEEDS_DECISION", "attempt_no": report["attempt_no"]}
             elif report["status"] == "FAILED_ENVIRONMENT" and (
@@ -167,7 +183,7 @@ class ReviewMixin:
                     conn, task, guardrails, now_iso, time.time(), events,
                     reason=report["summary"].strip()[:300] or "Worker reported an environment failure.",
                     actor_kind="local_worker", actor_id=report["agent_id"],
-                    retry_not_before=report.get("retry_not_before"),
+                    retry_not_before=report.get("retry_not_before"), wait=not out_of_money,
                 )
                 resp = {"accepted_report": True, "task_status": "QUEUED", "next_attempt_no": next_attempt}
             else:
@@ -188,7 +204,9 @@ class ReviewMixin:
             )
 
         self._broadcast_events(events, project_id)
-        if resp.get("task_status") == "QUEUED" and report["status"] != "FAILED_ENVIRONMENT":
+        if goes_on:
+            self._go_on_with_notes(project_id, task_id, submitted)
+        elif resp.get("task_status") == "QUEUED" and report["status"] != "FAILED_ENVIRONMENT":
             self._notify_workers_of_queued([task_id])
         elif (
             resp.get("task_status") == "IN_REVIEW" and task["auto_merge_low_risk"] and not resp.get("needs_operator")
@@ -207,7 +225,9 @@ class ReviewMixin:
                     )
                     with self.storage.transaction() as conn:
                         merging = with_carried_changes(conn, project_id, spec, report)  # F69
-                    decision = evaluate_low_risk_auto_merge(run=run_row, task_spec=spec, report=merging)
+                    decision = evaluate_low_risk_auto_merge(
+                        run=run_row, task_spec=spec, report=merging, folders=self._source_folders(project_id),
+                    )
                     if decision.eligible or read_only_ok:
                         merge_res = self.accept_and_merge_task(
                             project_id=project_id,
@@ -234,10 +254,20 @@ class ReviewMixin:
         if warnings:
             report = {**report, "warnings": warnings}
         task = self.storage.query_one(
-            "SELECT status, attempt_no, merge_commit, json_extract(spec_json, '$.explore') AS explore "
+            "SELECT status, attempt_no, merge_commit, plan_role, json_extract(spec_json, '$.explore') AS explore,"
+            " json_extract(spec_json, '$.objective.summary') AS objective "
             "FROM tasks WHERE task_id = ? AND project_id = ?",
             (task_id, project_id),
         )
+        if task:
+            # A planner wrote the requests of its own tasks. What the operator handed to an agent directly, and what
+            # was added to a task later, it can read only here.
+            text, _, added = (task["objective"] or "").partition(AMENDMENT_HEADING)
+            asked = [text.split(TOPOLOGY_HEADING)[0]] if text and task["plan_role"] == "none" else []
+            if added:
+                asked.append(f"{AMENDMENT_HEADING}{added}".strip())
+            if asked:
+                report = {**report, "request": "\n\n".join(asked)}
         if task and task["explore"]:
             report = {**report, "explore": True}  # F69: accepting it records an exploration; nothing merges
         if task and task["merge_commit"] and task["status"] == "ACCEPTED" and row.get("attempt_no") == task["attempt_no"]:
@@ -246,9 +276,11 @@ class ReviewMixin:
 
     def _review_digest_in_tx(
         self, conn, project_id: str, task_id: str, report: dict[str, Any], gate_failures: list[str],
-        spec: dict[str, Any] | None = None,
+        spec: dict[str, Any] | None = None, needs_permission: dict[str, str] | None = None,
     ) -> dict[str, Any]:
         digest = _report_digest(report, gate_failures)
+        if needs_permission:
+            digest["needs_permission"] = needs_permission
         if warnings := self.verification_skip_warnings(project_id, task_id, report, conn=conn):
             digest["warnings"] = warnings
         if spec is not None and (outside := scope_outside_summary(spec, report))[0]:
@@ -334,6 +366,27 @@ class ReviewMixin:
         self._notify_workers_of_queued(response.get("unlocked_task_ids", []))
         self._flush_merge_signals()
         return response
+
+    def _require_changes_inside_sources(
+        self, project: dict[str, Any], task_id: str, branch: str, folders: list[str],
+    ) -> None:
+        """A file outside every source folder can be delivered nowhere. Read from the branch that would be merged, not
+        from the report (invariant 2), and nobody can wave it through."""
+        integration = project["config"]["git"].get("integration_branch", "agent/integration")
+        ends = [f"refs/heads/{name.removeprefix('refs/heads/')}" for name in (integration, branch)]
+        changed = subprocess.run(
+            ["git", "--git-dir", str(self.config.bare_repos_dir / f"{project['project_id']}.git"), "diff", "--name-only",
+             "-z", "--no-renames", "--no-ext-diff", "--ignore-submodules=none", "...".join(ends), "--"],
+            capture_output=True, text=True, encoding="utf-8", errors="replace", check=False, stdin=subprocess.DEVNULL,
+        )
+        if changed.returncode:
+            raise StateConflictError(tr("review.sources_unreadable", task_id=task_id, branch=branch))
+        if outside := files_outside_sources(filter(None, changed.stdout.split("\0")), folders):
+            files = ", ".join(path[:200] for path in outside[:5])
+            raise StateConflictError(tr(
+                "review.outside_sources", task_id=task_id, count=len(outside), folders=", ".join(folders),
+                files=files + (", …" if len(outside) > 5 else ""),
+            ))
 
     def _accept_and_merge_in_tx(
         self,
@@ -430,6 +483,10 @@ class ReviewMixin:
         if gate_failures:
             raise StateConflictError(f"Task '{task_id}' attempt #{attempt_no} cannot be accepted: {'; '.join(gate_failures)}")
 
+        folders = self._source_folders(project_id)
+        if folders and not read_only_task:
+            self._require_changes_inside_sources(proj, task_id, report["git"]["branch"], folders)
+
         outside = scope_outside_files(spec, report)
         actor_kind = "claude_brain" if brain_id is not None else "human"
         if outside and (auto_merge or (brain_id is not None and not scope_override_reason)):
@@ -444,7 +501,20 @@ class ReviewMixin:
         run = self.get_run(task["run_id"])
         reviewing_brain = run["owner_brain_id"] if auto_merge else brain_id
         if reviewing_brain is not None and attempt["agent_id"] == self._brain_agent_id(reviewing_brain):
-            if not self.get_brain_config(reviewing_brain)["allow_self_approve"]:
+            own = self.get_brain_config(reviewing_brain)
+            reviewed = own["self_approve_after_review"] and passing_review_in_tx(conn, project_id, task_id, report)
+            if own["self_approve_after_review"] and not own["allow_self_approve"] and not reviewed:
+                head = report["git"]["head_commit"]
+                return {
+                    "merged": False,
+                    "status": "NEEDS_CROSS_REVIEW",
+                    "reasons": [
+                        f"Your own Agent did task '{task_id}', so another executor must review it first. Dispatch a "
+                        f"read-only REVIEW task to another executor with review_of {{task_id: '{task_id}', "
+                        f"head_commit: '{head[:12]}'}}, accept it when it passes, then accept this task again."
+                    ],
+                }
+            if not own["allow_self_approve"] and not reviewed:
                 raise PolicyViolationError(
                     f"Brain '{reviewing_brain}' cannot accept task '{task_id}' executed by its own Agent "
                     "with self-approval disabled. An operator or another Brain must accept it."
@@ -488,6 +558,7 @@ class ReviewMixin:
         if brain_id is not None and not read_only_task and run["autonomy"] != "full":
             reasons = merge_escalation_reasons(
                 merging, escalate_lines=proj["config"]["guardrails"].get("escalate_lines", 400),
+                folders=folders,
             )
             if run["autonomy"] == "suggest":  # docs/12 §5.1: at this level the operator reviews and merges
                 reasons = [SUGGEST_REVIEW_REASON, *reasons]
@@ -789,6 +860,7 @@ class ReviewMixin:
                 """
                 UPDATE tasks
                 SET status = ?, attempt_no = ?, target_agent = ?, dispatcher = ?, spec_json = ?, updated_at = ?,
+                    permission_granted = CASE WHEN target_agent = ? THEN permission_granted END,
                     base_commit = CASE WHEN ? THEN NULL ELSE base_commit END, retry_context_json = ?,
                     restart_attempt = COALESCE(?, restart_attempt),
                     conflict_retries = conflict_retries + ?, max_retries = max_retries + ?
@@ -796,7 +868,7 @@ class ReviewMixin:
                 """,
                 (
                     new_status, next_attempt, spec["target_agent"], brain_id or "operator", self.storage.dumps(spec), now,
-                    conflict, retry_context, restart_attempt if new_status == "QUEUED" else None,
+                    spec["target_agent"], conflict, retry_context, restart_attempt if new_status == "QUEUED" else None,
                     conflict_credit, conflict_credit,
                     task_id, task["status"], attempt_no,
                 ),

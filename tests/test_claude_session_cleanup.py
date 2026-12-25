@@ -103,10 +103,10 @@ def test_prune_logs_deletion_failure_and_continues(projects, tmp_path, monkeypat
     orphan = _session_record(projects, prefix + "old-attempt", old)
     rmtree = shutil.rmtree
 
-    def fail_one(path):
+    def fail_one(path, *args, **kwargs):  # it stays in place while the fixtures clean up
         if path == failed:
             raise PermissionError("test deletion denied")
-        rmtree(path)
+        rmtree(path, *args, **kwargs)
 
     monkeypatch.setattr(shutil, "rmtree", fail_one)
     assert ClaudeCodeCliAdapter().prune_session_records(worktrees, 3600) == [orphan.name]

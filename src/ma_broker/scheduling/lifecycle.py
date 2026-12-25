@@ -162,6 +162,8 @@ class LifecycleMixin:
             ).fetchone()
             if open_run:
                 raise StateConflictError(tr("project.archive_open_run", project_id=project_id, run_id=open_run["run_id"]))
+            if self.open_delivery(project_id):
+                raise StateConflictError(tr("project.archive_open_delivery"))
 
         return self._set_archived(
             "projects", "project_id", project_id, project_id=project_id, archived=archived, label="Project",

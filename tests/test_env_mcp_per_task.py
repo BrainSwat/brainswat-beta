@@ -78,7 +78,7 @@ def _daemon(tmp_path: Path, adapters: dict, *, envs: list | None = None) -> Work
     daemon = WorkerDaemon(WorkerConfig(node_id="n", local_root=tmp_path / "worker"), adapters=adapters)
     daemon.env_policy_path.parent.mkdir(parents=True, exist_ok=True)
     daemon.env_policy_path.write_text(
-        json.dumps({"envs": {"env-1": ENV}, "agent_envs": {AGENT: envs if envs is not None else [ENV]}}),
+        json.dumps({"node_id": "n", "envs": {"env-1": ENV}, "agent_envs": {AGENT: envs if envs is not None else [ENV]}}),
         encoding="utf-8",
     )
     return daemon
@@ -233,9 +233,12 @@ def test_daemon_passes_env_mcp_only_to_agents_with_an_env(tmp_path: Path, home: 
     assert not (home / ".codex").exists()
 
 
-@pytest.mark.parametrize(("permission", "named"), [("exec", True), ("inspect-only", False)])
-def test_task_prompt_names_the_transfer_tools_only_when_they_can_be_used(tmp_path: Path, permission: str, named: bool):
-    daemon = _daemon(tmp_path, {}, envs=[{**ENV, "permission": permission, "work_dir": "/srv/work"}])
+@pytest.mark.parametrize(("change", "named"), [
+    ({}, True), ({"permission": "inspect-only"}, False), ({"worker_node_id": "other"}, False), ({"env_type": "docker"}, False),
+])
+def test_task_prompt_names_the_transfer_tools_only_when_they_can_be_used(tmp_path: Path, change: dict, named: bool):
+    env = {**ENV, "worker_node_id": "n", "permission": "exec", "work_dir": "/srv/work", **change}
+    daemon = _daemon(tmp_path, {}, envs=[env])
     spec = sample_task(project_id="p", run_id="r", task_id="t1", title="T", target_agent=AGENT)
     prompt = daemon._render_prompt_file(
         task_spec=spec, executor_type="codex_cli", worktree_path=tmp_path, artifact_dir=tmp_path,
@@ -243,6 +246,7 @@ def test_task_prompt_names_the_transfer_tools_only_when_they_can_be_used(tmp_pat
     ).read_text(encoding="utf-8")
     assert "exec_on_env" in prompt
     assert ("sync_dir_to_env" in prompt) is named
+    assert ("relayed: at most 180 s per command, no file transfer" in prompt) is (env["worker_node_id"] == "other")
 
 
 def test_b62_prompt_promises_env_tools_only_when_the_run_gets_them(tmp_path: Path, home: Path, monkeypatch):
