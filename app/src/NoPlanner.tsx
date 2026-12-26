@@ -3,6 +3,7 @@ import { useState } from "react";
 import type { Desk } from "./Actions";
 import { api, q } from "./api";
 import { Menu } from "./controls";
+import { PHONE } from "./frame";
 import { T } from "./i18n";
 import { connecting, useConnections } from "./Knobs";
 import { State } from "./State";
@@ -33,7 +34,7 @@ export function NoPlanner({ desk, can, text }: { desk: Desk; can: Entity[]; text
   });
   const name = (agent: Entity) => T(`让 ${agent.name} 规划`, `Let ${agent.name} plan`);
   return <div className="ask nobody" role="status"><State is="you" size={14} /><span>{busy ? T("正在接通规划者…", "Connecting the orchestrator…") : text}</span>
-    {!busy && (!can.length ? <button type="button" onClick={() => setAdding(true)}>{T("添加 Agent", "Add an agent")}</button>
+    {!busy && !PHONE && (!can.length ? <button type="button" onClick={() => setAdding(true)}>{T("添加 Agent", "Add an agent")}</button>
       : can.length === 1 ? <button type="button" onClick={() => choose(can[0]!)}>{name(can[0]!)}</button>
         : <Menu align="end" trigger={<button type="button">{T("选一个来规划", "Choose who plans")}</button>} entries={can.map((agent) => ({ id: agent.id, label: agent.name, onPick: () => choose(agent) }))} />)}
     {adding && <AddToCanvas desk={desk} onClose={() => setAdding(false)} />}</div>;

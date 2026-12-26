@@ -15,6 +15,7 @@ Each layer is small on purpose: the notes ride in every turn. Executors never re
 from __future__ import annotations
 
 import secrets
+from datetime import datetime, timedelta, timezone
 from sqlite3 import Connection
 from typing import Any
 
@@ -23,6 +24,7 @@ from ma_core.config import utc_now_iso
 
 MEMORY_LIMITS = {"service": 10, "project": 12}
 NOTE_MAX_CHARS = 200
+UNDO_MINUTES = 10  # longer than the page offers it
 OPERATOR = "operator"
 _COLUMNS = "note_id, scope, project_id, text, author, source_conversation_id, suggestion, created_at, updated_at"
 
@@ -96,6 +98,25 @@ class MemoryMixin:
         )
         return self._memory_note_in_tx(conn, note_id), False
 
+    def _keep_for_undo_in_tx(self, conn: Connection, before: dict[str, Any], after: dict[str, Any] | None) -> None:
+        self._drop_old_undo_in_tx(conn)
+        conn.execute(
+            "INSERT OR REPLACE INTO memory_undo (note_id, project_id, before_json, after_json, changed_at) VALUES (?, ?, ?, ?, ?)",
+            (before["note_id"], before["project_id"] or (after or {}).get("project_id"), self.storage.dumps(before),
+             self.storage.dumps(after) if after else None, utc_now_iso()),
+        )
+
+    @staticmethod
+    def _drop_old_undo_in_tx(conn: Connection) -> None:
+        """What the operator deleted does not stay in the database for longer than it can be taken back."""
+        oldest = datetime.now(timezone.utc).replace(microsecond=0) - timedelta(minutes=UNDO_MINUTES)
+        conn.execute("DELETE FROM memory_undo WHERE changed_at < ?", (oldest.isoformat().replace("+00:00", "Z"),))
+
+    def reap_memory_undo(self) -> None:
+        if self.storage.query_one("SELECT 1 FROM memory_undo LIMIT 1"):  # hardly ever: no write at every tick
+            with self.storage.transaction() as conn:
+                self._drop_old_undo_in_tx(conn)
+
     def _require_memory_project(self, project_id: Any) -> str:
         if not isinstance(project_id, str) or not self.get_project(project_id):
             raise ValueError(f"Project '{project_id}' not found")
@@ -158,7 +179,33 @@ class MemoryMixin:
         with self.storage.transaction() as conn:
             note = self._memory_note_in_tx(conn, note_id)
             conn.execute("DELETE FROM memory_notes WHERE note_id = ?", (note_id,))
+            self._keep_for_undo_in_tx(conn, note, None)
         return note
+
+    def restore_memory_note(self, note_id: str) -> dict[str, Any]:
+        """Take back the operator's last delete or move of a note: the same note, with its author, origin, times and
+        an open suggestion. Refused when the note changed since, or when its layer has no room for it any more."""
+        with self.storage.transaction() as conn:
+            self._drop_old_undo_in_tx(conn)
+            kept = conn.execute("SELECT before_json, after_json FROM memory_undo WHERE note_id = ?", (note_id,)).fetchone()
+            row = conn.execute(f"SELECT {_COLUMNS} FROM memory_notes WHERE note_id = ?", (note_id,)).fetchone()
+            if kept is None or (dict(row) if row else None) != self.storage.loads(kept["after_json"], None):
+                raise MemoryConflict("memory.no_undo", "This can no longer be undone")
+            before = self.storage.loads(kept["before_json"], {})
+            layer = self._memory_layer_in_tx(conn, before["scope"], before["project_id"])
+            if any(other["text"] == before["text"] for other in layer):
+                raise MemoryConflict("memory.duplicate", "Another note in this layer already says this")
+            if len(layer) >= MEMORY_LIMITS[before["scope"]]:
+                raise MemoryConflict(
+                    "memory.full", f"That layer holds {MEMORY_LIMITS[before['scope']]} notes, which is its limit: delete one first",
+                    limit=MEMORY_LIMITS[before["scope"]],
+                )
+            conn.execute(
+                f"INSERT OR REPLACE INTO memory_notes ({_COLUMNS}) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                tuple(before[name] for name in _COLUMNS.split(", ")),
+            )
+            conn.execute("DELETE FROM memory_undo WHERE note_id = ?", (note_id,))
+            return self._memory_note_in_tx(conn, note_id)
 
     def move_memory_note(self, note_id: str, *, scope: str, project_id: str | None = None) -> dict[str, Any]:
         """Move a note to the other layer: a project note becomes a preference for all projects (this also settles
@@ -175,6 +222,7 @@ class MemoryMixin:
             target = self._memory_layer_in_tx(conn, scope, project_id)
             if any(other["text"] == note["text"] for other in target):
                 conn.execute("DELETE FROM memory_notes WHERE note_id = ?", (note_id,))  # it is there already
+                self._keep_for_undo_in_tx(conn, note, None)
                 return next(other for other in target if other["text"] == note["text"])
             if len(target) >= MEMORY_LIMITS[scope]:
                 raise MemoryConflict(
@@ -186,7 +234,9 @@ class MemoryMixin:
                 " author = CASE WHEN ? = 'project' THEN ? ELSE author END WHERE note_id = ?",
                 (scope, project_id if scope == "project" else None, utc_now_iso(), scope, OPERATOR, note_id),
             )
-            return self._memory_note_in_tx(conn, note_id)
+            moved = self._memory_note_in_tx(conn, note_id)
+            self._keep_for_undo_in_tx(conn, note, moved)
+            return moved
 
     def decline_memory_suggestion(self, note_id: str) -> dict[str, Any]:
         """The operator keeps the note in its project. It stays recorded, so the same note is not suggested again."""

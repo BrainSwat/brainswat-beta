@@ -16,5 +16,5 @@
 /* the list of files */
 .files{display:grid;align-content:start}.files>.seg{margin:0 0 8px 10px}.leaf{display:flex;align-items:center;justify-content:flex-start;gap:8px;width:100%;height:28px;min-height:28px;padding:0 10px;border-radius:var(--r2);background:none;color:var(--ink2);font-weight:400}.leaf:hover{background:var(--fill)}.leaf.on{background:var(--fill2);color:var(--ink)}.leaf>svg{flex:none}.leaf>span{flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;text-align:left}.leaf em{flex:none;font:var(--t12) var(--sans);color:var(--ink3)}.leaf .dot{flex:none;width:6px;height:6px;border-radius:50%;background:var(--ink3)}.leaf.dir>svg{transition:rotate var(--quick)}.leaf.dir[aria-expanded=true]>svg{rotate:90deg}.float .files{max-height:60vh;overflow:auto}
 .rowed #chat.begin{top:64px}.rowed>.banners{top:52px}
-@media(max-width:899px){.over>#mid{z-index:7}.strip>.only{display:none}}
+@media(max-width:899px){.over #mid{z-index:7}.strip>.only{display:none}}
 @media(min-width:900px){.rowed #open{top:6px}.rowed:has(>#open) .panes>[data-panel]:last-child .strip{padding-right:44px}}

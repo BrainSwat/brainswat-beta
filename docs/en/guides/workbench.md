@@ -29,7 +29,29 @@ One conversation is for one piece of work. Each goal you agree on becomes a **ba
 - Write to the agent there. While it works, your message is held until the round is done, and you can "Take back" what was not sent yet. After it was merged, writing starts a new task on the merged result.
 - Its details can also open the agent's own session in a terminal, if that agent supports it.
 
-"Stop this batch" cancels the tasks at work; what is merged stays. The ⋯ beside a conversation in the sidebar renames or archives it.
+You can show the orchestrator screenshots and files: paste them into the message box, choose them with the paper clip, or, in a browser, drop them on the page. A message takes up to 10, each up to 20 MB, and needs no text. In the Windows program, dropping something on the window opens a folder, so paste there or use the paper clip.
+
+- Only the orchestrator sees them. It writes what matters into the tasks; the other agents do not get the files, and they never go into your project.
+- Not every model can see pictures. The GPT models in Codex and the Claude models in Claude Code are known to. With any other one a line says so before you send, and the orchestrator tells you if it cannot see them.
+- If the orchestrator runs on another computer, the files are brought there; BrainSwat on that computer has to be current. A session that you opened yourself does not get them: put them into that window.
+
+There are two ways to stop. Both keep what was said and what is merged:
+
+- **Only the orchestrator**: while it answers, a stop button stands in the place of Send. Its turn ends at once, and the tasks go on. To add a request instead, just type, and Send comes back.
+- **"Stop batch"** cancels the tasks at work and stops the orchestrator too.
+
+A stopped orchestrator does not go on by itself with what you asked. Write again, and it continues in the same session. If a batch is still open, what it had not planned or reviewed yet waits until then too, or until the next task is handed in. Other conversations are not affected. If it runs on another computer, that computer has to be connected and have a current BrainSwat. If it is a session that you opened in a terminal yourself, stop it in that window.
+
+The ⋯ beside a conversation in the sidebar renames or archives it.
+
+## Search
+
+Press Ctrl+K, or "Search" in the sidebar, to look through the project you are in:
+
+- **Conversations**, by title and by what was said in them. Click a sentence and the conversation opens at it, with your words marked. Archived conversations are found too and say so.
+- **Files**, by name, among the "Newest" files of the file list.
+
+Several words must all be there, in any order; where they stand together as you typed them comes first, then the newest. Choose with the arrow keys and open with Enter. At most the 5 latest sentences of one conversation are listed. It looks in this project only; change to another project to search there.
 
 ## Give work to one agent yourself
 
@@ -39,7 +61,7 @@ This saves planning when the job is small and clear.
 
 ## Tabs and split view
 
-Files, changes and the delivery open as tabs in the middle. The canvas is always the first one.
+Files, changes, the delivery, the [memory](brain-and-autonomy.md#what-it-remembers) and the [skills](skills.md) open as tabs in the middle. The canvas is always the first one.
 
 - One click opens a file for a look: its tab is in italics, and the next file takes its place. Double-click to keep it.
 - Close a tab with its cross, the middle mouse button or the right-click menu.
@@ -83,6 +105,7 @@ Deleting cannot be undone, and the project's ID cannot be used again.
 | Keys | What they do |
 | --- | --- |
 | Enter / Shift+Enter | Send / new line |
+| Ctrl+K | Search |
 | Ctrl+B | Fold or show the sidebar |
 | Ctrl+Alt+B | Fold or show the conversation |
 | Ctrl+E | Let the conversation cover the canvas, and back |
@@ -95,7 +118,7 @@ Deleting cannot be undone, and the project's ID cannot be used again.
 
 "Settings" at the bottom left has the language and the appearance: light, dark, or following the system.
 
-On a phone the conversation lies over the lower part of the canvas, and the entries of the sidebar are in the ⋯ menu. You can follow the work and approve changes there. For how to open it and sign in, see [Use it from your phone or from elsewhere](remote-access.md).
+On a phone the conversation lies over the lower part of the canvas, and the entries of the sidebar are in the ⋯ menu. You can follow the work, send messages, approve and deliver there; settings are changed on the computer. For how to open it, see [Use it from your phone or from elsewhere](remote-access.md).
 
 ## The classic view
 

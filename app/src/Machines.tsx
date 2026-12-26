@@ -5,6 +5,7 @@ import { AddComputer } from "./More";
 import { NetworkCheck } from "./Network";
 import { Offers } from "./Start";
 import { api, operation, q, useRead } from "./api";
+import { PHONE } from "./frame";
 import { T, clock } from "./i18n";
 import { cliOf } from "./signIn";
 import { MANAGED, ToolLine } from "./Tools";
@@ -43,11 +44,17 @@ function Upgrade({ node, version, refresh, joined }: { node: MachineNode; versio
   </>;
 }
 
+function Standing({ node }: { node: MachineNode }) {
+  const online = node.node_status === "ONLINE";
+  const seen = node.last_seen_at ? clock(new Date(node.last_seen_at * 1000).toISOString()) : "";
+  return <><h3>{node.node_id}{node.is_embedded && <small>{PHONE ? T("运行 BrainSwat 的电脑", "Runs BrainSwat") : T("这台电脑", "This computer")}</small>}</h3>
+    <div className={`st ${online ? "ok" : "off"}`}><i /><span>{online ? T("在线", "Online") : T("离线", "Offline")}{!online && seen && T(`，上次在线 ${seen}`, `, last seen ${seen}`)}</span></div></>;
+}
+
 function Machine({ node, version, refresh, joined }: { node: MachineNode; version: string; refresh: () => Promise<void>; joined: boolean }) {
   const { busy, act } = useAct();
   const say = useSay();
   const online = node.node_status === "ONLINE";
-  const seen = node.last_seen_at ? clock(new Date(node.last_seen_at * 1000).toISOString()) : "";
   const tools = node.discovered_tools.filter((t) => t.executor_type !== "mock" && (t.available || (!joined && MANAGED.includes(cliOf(t.executor_type, t.binary)))));
   const issues = (node.env_probe?.issues ?? []).filter((x) => x.name.split(".").at(-1) !== "node"); // that one is about testing BrainSwat itself
   const check = () => act(async () => {
@@ -65,8 +72,7 @@ function Machine({ node, version, refresh, joined }: { node: MachineNode; versio
       say(done.stranded_task_ids.length ? T(`已移除。${done.stranded_task_ids.length} 个任务没有别的电脑能做，要改派。`, `Removed. ${done.stranded_task_ids.length} tasks have no other computer; give them to another agent.`) : T("已移除", "Removed"));
     });
   };
-  return <div className="machine"><h3>{node.node_id}{node.is_embedded && <small>{T("这台电脑", "This computer")}</small>}</h3>
-    <div className={`st ${online ? "ok" : "off"}`}><i /><span>{online ? T("在线", "Online") : T("离线", "Offline")}{!online && seen && T(`，上次在线 ${seen}`, `, last seen ${seen}`)}</span></div>
+  return <div className="machine"><Standing node={node} />
     <Upgrade node={node} version={version} refresh={refresh} joined={joined} />
     {issues.map((x, i) => <p className="h" key={i}>{x.detail || x.name}</p>)}
     {tools.map((t) => <ToolLine key={t.executor_type + t.binary} node={node} tool={t} refresh={refresh} />)}
@@ -75,7 +81,13 @@ function Machine({ node, version, refresh, joined }: { node: MachineNode; versio
       {!node.is_embedded && <button className="ghost" disabled={busy} onClick={remove}>{T("移除这台电脑", "Remove this computer")}</button>}</div></div>;
 }
 
-export function Machines({ nodes, snap, onClose, refresh, tick, onTailscale }: { refresh: () => Promise<void>; nodes: MachineNode[]; snap: Snapshot; onClose: () => void; tick: number; onTailscale: () => void }) {
+const Looked = ({ nodes, refresh, onClose }: { nodes: MachineNode[]; refresh: () => Promise<void>; onClose: () => void }) => {
+  useEffect(() => whileSeen(() => void refresh(), 5000), [refresh]);
+  return <Dialog title={T("电脑", "Computers")} onClose={onClose}>{nodes.map((n) => <div className="machine" key={n.node_id}><Standing node={n} /></div>)}
+    <p className="h">{T("添加和更改要在电脑上做。", "Adding and changing them is done on the computer.")}</p></Dialog>;
+};
+export const Machines = (props: Parameters<typeof Managed>[0]) => (PHONE ? <Looked {...props} /> : <Managed {...props} />);
+function Managed({ nodes, snap, onClose, refresh, tick, onTailscale }: { refresh: () => Promise<void>; nodes: MachineNode[]; snap: Snapshot; onClose: () => void; tick: number; onTailscale: () => void }) {
   const { doc: tailnet } = useTailnet(tick);
   const joined = new Set(tailnet?.helpers.map((h) => h.node_id));
   const { data } = useRead<{ version: string }>("/api/live/about");

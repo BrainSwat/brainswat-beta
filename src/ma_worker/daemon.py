@@ -9,6 +9,7 @@ import logging
 import platform
 import random
 import re
+import shutil
 import time
 import traceback
 import uuid
@@ -32,9 +33,11 @@ from ma_core.config import (
     utc_now_iso,
 )
 from ma_core.instruction_files import cli_name, task_language_note
+from ma_core.messages import english, msg
 from ma_core.permission_levels import EDIT, EDIT_NET, FULL, READ, rank
 from ma_core.schemas import validate_payload
 from ma_core.security import redact_secrets, resolve_secret_ref, sign_hmac_headers
+from ma_core.skills import Files
 from ma_git.worktree_manager import HygieneResult
 from ma_network.tailscale_doctor import TailscaleComplianceError, check_tailscale_health
 from ma_worker import private_node
@@ -79,7 +82,9 @@ from ma_worker.harness import (
 from ma_worker.progress import ExecutionProgress
 from ma_worker.project_prepare import PrepareOutcome, ProjectSetup, prepare_commands, project_env, run_prepare
 from ma_worker.self_upgrade import WorkerUpgrade
+from ma_worker.skills import fetch_skills, lay_out, skill_cli
 from ma_worker.slots import Slots
+from ma_worker.turn_files import drop_old_files
 from ma_worker.workspace_git import (
     GitWorkspace, PreparedWorktree, UnresolvedMergeError, worktree_retention_sec, write_instruction_file,
 )
@@ -473,6 +478,8 @@ class WorkerDaemon(WorkerDiagnostics):
         self.harness = VerificationHarness(config.artifacts_dir)
         self._maintaining_cli: str | None = None
         self._background_diagnostics: set[str] = set()
+        self._turn_stops: dict[str, asyncio.Event] = {}  # the planner turns that run here, to end them (F86)
+        self._preparing_turns: dict[str, asyncio.Task[Any]] = {}  # by planner, the last one
         self._background_tasks: set[asyncio.Task[Any]] = set()
         self._running_tasks: set[asyncio.Task[Any]] = set()
         self._startup_env_probe: str | None = None
@@ -623,6 +630,20 @@ class WorkerDaemon(WorkerDiagnostics):
 
     async def _get_signed(self, client: httpx.AsyncClient, path: str) -> httpx.Response:
         return await self._broker_request("config", client.get(path, headers=self._worker_headers()))
+
+    async def _fetch_skills(self, items: list[dict[str, str]]) -> dict[str, Files]:
+        """The files of the skills ticked for an agent (F90), by name."""
+        if not items:
+            return {}
+        async with self._broker_client(60.0) as client:
+            async def download(digest: str) -> bytes:
+                path = f"/api/v1/worker/skills/{digest}"
+                headers = {**self._worker_headers(), **sign_hmac_headers(self._hmac_secret, "GET", path, b"")}
+                response = await self._broker_request("skills", client.get(path, headers=headers))
+                response.raise_for_status()
+                return response.content
+
+            return await fetch_skills(items, download)
 
     def verify_network_baseline(self) -> None:
         if not self.config.requires_tailscale_check:
@@ -896,6 +917,10 @@ class WorkerDaemon(WorkerDiagnostics):
                 stop = asyncio.create_task(self._cancel_active_execution(task_id, "Cancelled on the Broker"))
                 self._background_tasks.add(stop)  # ending a process tree can take seconds
                 stop.add_done_callback(self._background_tasks.discard)
+
+        for diag_id in data.get("stopped_turns") or []:
+            if (stop := self._turn_stops.get(diag_id)) is not None:
+                stop.set()
 
         pending_diags = data.get("pending_diagnostics") or []
         # Somebody waits for these, and they wait for nothing before them.
@@ -1478,12 +1503,13 @@ class WorkerDaemon(WorkerDiagnostics):
         return prompt_file
 
     def _sweep_stale_worktrees(self, *, now: float | None = None) -> list[str]:
-        """Every 10 minutes, remove stale worktrees and expired executor session records."""
+        """Every 10 minutes, remove stale worktrees, expired executor session records and old files of conversations."""
         now = time.time() if now is None else now
         if now - self._last_worktree_sweep_ts < WORKTREE_SWEEP_INTERVAL_SEC:
             return []
         self._last_worktree_sweep_ts = now
         max_age_sec = worktree_retention_sec()
+        drop_old_files(self.config.local_root)
         try:
             removed = self.workspace.prune_stale_worktrees(
                 keep=list(self._live_worktrees.values()), max_age_sec=max_age_sec,
@@ -1905,8 +1931,18 @@ class WorkerDaemon(WorkerDiagnostics):
             transcript_lines.append(f"[{utc_now_iso()[11:19]}] (EXECUTING_AGENT) Permission level: {level}")
             logger.info("Task %s attempt %s runs at permission level %s", task_id, attempt_no, level)
         usage: dict[str, Any] = {}
+        skills: dict[str, Files] = {}
+        skills_run = self.config.local_root / "skills" / "runs" / lease_id
+
+        async def give_skills() -> Path | None:
+            return await asyncio.to_thread(lay_out, skill_cli(adapter), skills, run_dir=skills_run, workdir=worktree.path)
 
         try:
+            try:
+                skills = await self._fetch_skills(claim_item.get("skills") or [])
+                invocation.skills_dir = await give_skills()
+            except (httpx.HTTPError, httpx.InvalidURL, OSError, ValueError, LookupError) as exc:
+                raise ExecutorEnvironmentError(english(msg("skills.not_fetched", error=str(exc)[:300]))) from exc
             if worktree.merge_commit and invocation.resume_session_id:
                 previous = ExecutionHandle(
                     execution_id=lease_id, agent_id=spec["target_agent"], invocation=invocation,
@@ -1970,6 +2006,8 @@ class WorkerDaemon(WorkerDiagnostics):
                         "EXECUTING_AGENT",
                         f"Local fast-fix round {fix_rounds_used}/{local_fix_limit}",
                     )
+                    if skills:
+                        await give_skills()
                     handle = await adapter.send_followup(handle, failed_details)
                     self._active_handles[task_id] = handle
                     exec_failed_status = await self._consume_adapter_events(
@@ -1993,6 +2031,8 @@ class WorkerDaemon(WorkerDiagnostics):
             summary_obj = ExecutorOutputSummary(executor_status="FAILED_EXECUTOR", summary=f"Execution error: {exc}"[:1500])
             transcript_lines.append(f"[error] {exc}")
         finally:
+            if skills:
+                await asyncio.to_thread(shutil.rmtree, skills_run, ignore_errors=True)
             _take_round_usage(handle, usage)
             stop_hb.set()
             hb_task.cancel()

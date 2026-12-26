@@ -20,8 +20,12 @@ FINISHED_RUN_STATUSES = ("COMPLETED", "ABORTED")
 class LifecycleMixin:
     def cancel_run(
         self, *, project_id: str, run_id: str, reason: str = "Cancelled by operator", brain_id: str | None = None,
+        stop_turn: bool = False,
     ) -> dict[str, Any]:
-        """Cancel every open task of the run (closing attempts and leases) and mark the run ABORTED."""
+        """Cancel every open task of the run (closing attempts and leases) and mark the run ABORTED.
+
+        `stop_turn` (the operator's stop): the planner's current turn ends too; `planner` in the result says what became
+        of it (`TurnStopMixin.stop_conversation_turn`, or `other_work`: a turn that is about other runs as well goes on)."""
         events: list[dict[str, Any]] = []
         signals: list[tuple[str, str]] = []
         with self.storage.transaction() as conn:
@@ -65,11 +69,23 @@ class LifecycleMixin:
                 summary=f"Run '{run_id}' cancelled: {reason}",
                 payload={"cancelled_task_ids": open_tasks, "circuit_closed": circuit_closed},
             ))
-        self._broadcast_events(events, project_id)
+            planner, turn_node = None, None
+            if stop_turn:
+                if run["conversation_id"]:
+                    self._note_stop_in_tx(conn, run["conversation_id"], run_id=run_id)
+                planner, turn_events, turn_node = self._stop_turn_in_tx(
+                    conn, time.time(), conversation_id=run["conversation_id"], brain_id=run["owner_brain_id"], run_id=run_id,
+                )
+                events += turn_events
+        if stop_turn:
+            self._after_turn_stop(events, turn_node, project_id)
+        else:
+            self._broadcast_events(events, project_id)
         for node_id, task_id in signals:
             self._push_worker_signal(node_id, {"type": "task.cancel", "task_id": task_id, "reason": reason})
         self._advance_merge_queue(project_id)
-        return {"run_id": run_id, "status": "ABORTED", "cancelled_task_ids": open_tasks}
+        return {"run_id": run_id, "status": "ABORTED", "cancelled_task_ids": open_tasks,
+                **({"planner": planner} if stop_turn else {})}
 
     def _close_circuit_if_no_open_run_in_tx(self, conn, *, project_id: str, now: str) -> bool:
         placeholders = ", ".join("?" for _ in OPEN_RUN_STATUSES)

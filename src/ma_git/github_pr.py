@@ -104,9 +104,10 @@ def publish_run_pull_request(
         outcome = "error" if pushed["outcome"] == "refused" else pushed["outcome"]
         return {"outcome": outcome, "reason": pushed["reason"]}
 
-    return open_pull_request(
+    opened = open_pull_request(
         head=head, base=base, owner=owner, repo=repo, token=token, title=title, body=body, api_base=api_base, http=http,
     )
+    return opened if opened["outcome"] in ("opened", "updated") else {**opened, "pushed": True}
 
 
 def _client(token: str, http: httpx.BaseTransport | None) -> httpx.Client:

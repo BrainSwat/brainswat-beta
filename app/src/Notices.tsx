@@ -1,6 +1,7 @@
 // Notifications of Windows, for the Windows application only: anywhere else there is nothing to switch.
 import { api, useRead } from "./api";
 import { Switch } from "./controls";
+import { PHONE } from "./frame";
 import { T } from "./i18n";
 import { useAct } from "./ui";
 
@@ -10,7 +11,7 @@ export interface Notices { on: boolean; blocked: boolean; busy: boolean; look: (
 
 /** Read when the page opens and when its language changes: the server notes the language, which the notifications follow. */
 export function useNotices(): Notices | undefined {
-  const { data, read } = useRead<Answer>(PATH);
+  const { data, read } = useRead<Answer>(PHONE ? null : PATH);
   const { busy, act } = useAct();
   const now = data?.notifications;
   return now ? { ...now, busy, look: () => void read(), turn: (on) => void act(async () => { try { await api(PATH, "POST", { on }); } finally { await read(); } }) } : undefined;

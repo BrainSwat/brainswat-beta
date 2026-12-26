@@ -205,7 +205,8 @@ class BranchCleanupMixin:
     ) -> dict[str, str]:
         """Each writing task's own merge commit; tasks merged before it was recorded are found by their subject."""
         commits = {task_id: commit for task_id, commit in recorded.items() if commit}
-        missing = set(recorded) - set(commits)
+        # An undone task's commit is still in the history, but it is not what the task has there now (F85).
+        missing = set(recorded) - set(commits) - {row["task_id"] for row in self.storage.query_all("SELECT task_id FROM task_undos")}
         found = task_merge_commits(bare, integration, missing) if missing else {}
         if found and not dry_run:
             with self.storage.transaction() as conn:

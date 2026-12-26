@@ -4,6 +4,7 @@ import { useEffect, useRef, useSyncExternalStore } from "react";
 import type { Desk } from "./Actions";
 import { ApiError, api, q } from "./api";
 import { paysByUse } from "./balance";
+import { PHONE } from "./frame";
 import { T, clock } from "./i18n";
 import type { MachineNode, Worker } from "./types";
 import { useSay } from "./ui";
@@ -21,7 +22,7 @@ const watch = (tell: () => void) => { watchers.add(tell); return () => { watcher
 
 /** What can be read on demand: only some tools tell their quota without doing a task. */
 export function readable(worker: Worker | undefined, nodes: MachineNode[]): Reading[] {
-  if (!worker || worker.node_status !== "ONLINE" || worker.executor_type === "mock") return [];
+  if (PHONE || !worker || worker.node_status !== "ONLINE" || worker.executor_type === "mock") return [];
   const told = nodes.find((n) => n.node_id === worker.node_id)?.executors.find((x) => x.agent_id === worker.agent_id);
   return told?.quota_refresh_supported ? ["account", "models"] : ["models"];
 }

@@ -205,8 +205,10 @@ def register_live_sync_routes(
         titles = {task["task_id"]: task["title"] for task in sched.storage.query_all(
             "SELECT task_id, title FROM tasks WHERE project_id = ?", (project_id,),
         )}
+        undone = sched.undone_tasks(project_id)  # their commits are in the history, not in what is delivered
         response.headers["Cache-Control"] = "no-store"
-        return {**diff, "tasks": [{**task, "title": titles.get(task["task_id"], task["task_id"])} for task in diff["tasks"]]}
+        return {**diff, "tasks": [{**task, "title": titles.get(task["task_id"], task["task_id"])} for task in diff["tasks"]
+                                  if task["task_id"] not in undone]}
 
     @app.get("/api/live/projects/{project_id}/sync/{sync_id}")
     async def live_project_sync_record(project_id: str, sync_id: str, response: Response) -> dict[str, Any]:

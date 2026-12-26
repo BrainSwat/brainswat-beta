@@ -85,7 +85,7 @@ async def test_task_progress_keeps_its_detail_and_sse_envelope(canvas_policy_app
         )
 
     route = next(route for route in app.routes if route.path == "/api/live/events")
-    request = SimpleNamespace(headers={"Last-Event-ID": str(legacy["seq"])}, is_disconnected=AsyncMock(return_value=False))
+    request = SimpleNamespace(scope={}, headers={"Last-Event-ID": str(legacy["seq"])}, is_disconnected=AsyncMock(return_value=False))
     # Start the stream and drain the persisted backlog before testing a live heartbeat.
     sched.heartbeat_task(task_id="task-1", lease_id=claim["lease_id"], message="backlog line")
     response = await route.endpoint(request, project_id="demo")

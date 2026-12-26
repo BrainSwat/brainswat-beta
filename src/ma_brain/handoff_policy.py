@@ -27,6 +27,9 @@ HIGH_RISK_PATH_GLOBS = (
 )
 
 
+UNDONE_NOTE = "The operator took what these tasks changed out of the code again. Do them again only when the operator asks for it."
+
+
 @dataclass
 class AutoMergeDecision:
     eligible: bool
@@ -239,6 +242,10 @@ def build_compact_snapshot(snapshot: dict[str, Any], *, max_bytes: int = 3800) -
         result["checks"] = {key: [cmd[:200] for cmd in cmds[:5]] for key, cmds in snapshot["checks"].items()}
     if snapshot.get("sources"):  # several code sources: like the two around it, capped and outside the bound
         result["sources"] = _compact_sources(snapshot["sources"])
+    if undone := snapshot.get("undone_by_operator"):  # F85: few and short, and nothing else tells the planner
+        result["undone_by_operator"] = {"note": UNDONE_NOTE, "tasks": [
+            {"task_id": task["task_id"], "title": task["title"][:80]} for task in undone
+        ]}
     if snapshot.get("memory"):
         result["memory"] = snapshot["memory"]
     if snapshot.get("permission_levels"):  # constant text, which must not push tasks out of the view either

@@ -76,18 +76,22 @@ def create_broker_app(
             ("reap_expired_leases", sched.reap_expired_leases),
             ("route_quota_stuck_tasks", sched.route_quota_stuck_tasks),
             ("release_quota_waits", sched.release_quota_waits),
+            ("release_brain_quota_waits", sched.release_brain_quota_waits),
             ("move_quota_waits", sched.move_quota_waits),
             ("reap_merge_checks", sched.reap_merge_checks),
             ("end_lost_env_commands", sched.end_lost_env_commands),
             ("reap_env_locks", sched.reap_env_locks),
+            ("reap_memory_undo", sched.reap_memory_undo),
             ("reap_run_checks", sched.reap_run_checks),
             ("reap_sync_checks", sched.reap_sync_checks),
             ("reap_deliveries", sched.reap_deliveries),
+            ("reap_task_undos", sched.reap_task_undos),
             ("reap_node_imports", sched.reap_node_imports),
             ("reap_worker_upgrades", sched.reap_worker_upgrades),
             ("reap_overdue_runs", sched.reap_overdue_runs),
             ("detect_stalled_brains", sched.detect_stalled_brains),
             ("tell_nodes_gone", sched.tell_nodes_gone),
+            ("reap_unsent_files", sched.reap_unsent_files),
         )
 
         async def _watchdog_loop() -> None:
@@ -241,6 +245,8 @@ def create_broker_app(
         if scheme.lower() == "bearer" and (token := credential.strip()):
             brain = sched.resolve_brain_token(token)
             if brain is not None:
+                if request.method != "GET" and sched.turn_stopping(brain["brain_id"]):
+                    raise HTTPException(status_code=409, detail="The operator stopped this turn: nothing more is done in it. End it now.")
                 # An activation probe authenticates like the Brain but leaves its online state alone (U30). So does
                 # reading the instructions: a session that only reads them has not taken over the Brain's events.
                 if request.headers.get("x-ma-brain-probe") != "1" and request.url.path != BRAIN_INSTRUCTIONS_PATH:

@@ -41,6 +41,7 @@ class UpdateConversationRequest(BaseModel):
 class ConversationMessageRequest(BaseModel):
     text: str
     brain_id: str | None = None  # the planner this message goes to: another one takes the conversation over with it
+    file_ids: list[str] = []  # uploads that go along (F84, `live_message_files.py`)
 
 
 class StartConversationRunRequest(BaseModel):
@@ -145,6 +146,12 @@ def register_live_conversation_routes(app: FastAPI, *, store: StudioStore, sched
         when either is refused, nothing changes."""
         with _http_errors():
             return sched.post_conversation_message(conversation_id, **with_brain_id(body))
+
+    @app.post("/api/live/conversations/{conversation_id}/stop-turn")
+    async def live_stop_conversation_turn(conversation_id: str) -> dict[str, Any]:
+        """F86: end the planner's current answer; its batch goes on. `state` says what became of it."""
+        with _http_errors():
+            return sched.stop_conversation_turn(conversation_id)
 
     def sync_canvas(conversation_id: str) -> None:
         view = sched.get_conversation(conversation_id)

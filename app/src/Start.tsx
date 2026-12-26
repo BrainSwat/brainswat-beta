@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { api, operation, pause, q, type ApiError } from "./api";
 import { GitHub, RepoPicker, TokenForm, useGitHub } from "./Connect";
+import { PHONE } from "./frame";
 import { T, lang } from "./i18n";
 import { CopyTeam } from "./CopyTeam";
 import { Folders } from "./Folders";
@@ -197,7 +198,8 @@ function OfferLine({ offer, onAgree, busy }: { offer: Offer; onAgree: () => void
 }
 
 /** Agents on this computer that could join a team that is already working and need only the user's word. */
-export function Offers({ projectId, onJoined }: { projectId: string; onJoined: () => Promise<void> }) {
+export const Offers = (props: { projectId: string; onJoined: () => Promise<void> }) => !PHONE && <Offered {...props} />;
+function Offered({ projectId, onJoined }: { projectId: string; onJoined: () => Promise<void> }) {
   const [found, setFound] = useState<Offer[]>([]);
   const { busy, act } = useAct();
   const url = `/api/live/projects/${q(projectId)}/team`;

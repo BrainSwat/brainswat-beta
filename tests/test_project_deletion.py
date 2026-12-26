@@ -64,6 +64,10 @@ def fill(sched, pid: str) -> dict[str, list[str]]:
             (run_id, pid, now, now),
         )
         conn.execute(
+            "INSERT INTO message_files (file_id, project_id, message_id, conversation_id, name, kind, media_type, size, sha256,"
+            " created_at) VALUES (?, ?, 'sent', ?, 'a', 'file', 'x', 1, 'x', ?)", (f"file-{pid}", pid, conversation_id, now),
+        )
+        conn.execute(
             "INSERT INTO brain_turn_usage (diag_id, brain_id, run_id, conversation_id, usage_json, finished_at)"
             " VALUES (?, ?, ?, ?, '{}', ?)",
             (f"turn-{pid}", BRAIN, run_id, conversation_id, now),
@@ -90,6 +94,10 @@ def fill(sched, pid: str) -> dict[str, list[str]]:
             " VALUES (?, ?, 'local_git', 'main', 'abc', 'agent/x/_sync/abc', 'MERGED', ?)", (f"bs-{pid}", pid, now),
         )
         conn.execute(
+            "INSERT INTO task_undos (undo_id, project_id, task_id, attempt_no, action, status, target_commit, created_at)"
+            " VALUES (?, ?, 'x', 1, 'UNDO', 'DONE', 'abc', ?)", (f"undo-{pid}", pid, now),
+        )
+        conn.execute(
             "INSERT INTO node_diagnostics (diag_id, node_id, kind, status, payload_json, created_at)"
             " VALUES (?, 'n1', 'run_check', 'PASSED', '{}', ?)", (diag_id, now),
         )
@@ -112,10 +120,14 @@ def fill(sched, pid: str) -> dict[str, list[str]]:
             "INSERT INTO timer_rule_fires (fire_id, rule_id, project_id, slot, trigger, fired_at, outcome, run_id)"
             " VALUES (?, ?, ?, 'manual:x', 'manual', ?, 'started', ?)", (f"fire-{pid}", rule_id, pid, now, run_id),
         )
-    for name in (f"repos/{pid}.git", f"clones/{pid}", f"artifacts/{pid}", f"artifacts/land-main/{pid}", f"logs/{pid}"):
+    for name in (f"repos/{pid}.git", f"clones/{pid}", f"artifacts/{pid}", f"artifacts/land-main/{pid}", f"logs/{pid}",
+                 f"attachments/{pid}"):
         (sched.config.data_dir / name).mkdir(parents=True, exist_ok=True)
     sched.add_memory_note(scope="project", project_id=pid, text=f"a lesson of {pid}")  # F76
+    moved = sched.add_memory_note(scope="service", text=f"a preference, now of {pid}")["note_id"]
+    sched.move_memory_note(moved, scope="project", project_id=pid)  # F89: kept for an undo, with both places
     sched.set_agent_permission(WORKER, pid, ceiling="edit")  # F80
+    sched.add_skill(pid, {"SKILL.md": b"---\nname: x\ndescription: y\n---\n"}, {"kind": "folder", "path": "/x"}, [WORKER])  # F90
     return {"run_id": [run_id], "task_id": [t["task_id"] for t in tasks], "conversation_id": [conversation_id]}
 
 
@@ -281,7 +293,8 @@ def test_delete_removes_the_projects_directories_and_keeps_its_event_log(broker)
     data = sched.config.data_dir
     archive(sched)
     assert delete(client).json()["leftovers"] == []
-    for name in (f"repos/{DOOMED}.git", f"clones/{DOOMED}", f"artifacts/{DOOMED}", f"artifacts/land-main/{DOOMED}"):
+    for name in (f"repos/{DOOMED}.git", f"clones/{DOOMED}", f"artifacts/{DOOMED}", f"artifacts/land-main/{DOOMED}",
+                 f"attachments/{DOOMED}"):
         assert not (data / name).exists(), name
     assert (data / "logs" / DOOMED).is_dir()
     (event,) = [e for e in sched.list_events_since(project_id="_global") if e["event_type"] == "project.deleted"]

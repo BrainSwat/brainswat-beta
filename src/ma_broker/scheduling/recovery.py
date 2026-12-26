@@ -57,6 +57,10 @@ CLEAN_TASK_NOTES = {
 TOPOLOGY_HEADING = "\n\n## Canvas Topology & Agent Prompt\n"
 AMENDMENT_HEADING = "\n\n## Amendment ("
 OBJECTIVE_LIMIT = 8000  # as in the task schema
+UNDONE_NOTE = (
+    "This task was accepted once and the operator has undone it since: its earlier change is not in the code you start from. "
+    "Do the task again from what is there now."
+)
 UNFINISHED_REQUEST_NOTE = "Still to do, unless the words above say otherwise: the last attempt was stopped before it had finished this."
 # The project schema's default for guardrails.max_run_duration_sec, used when a project leaves it out.
 DEFAULT_MAX_RUN_DURATION_SEC = 28800
@@ -852,7 +856,8 @@ class RecoveryMixin:
         Where the next attempt starts (B163): by default it continues the last attempt's pushed branch and, on the
         same machine, its session. `fresh` drops the session and keeps the code. `from_base` drops both: a new
         worktree at the task's base commit (after a merge conflict: at the integration head), the earlier branch
-        left in place. The result's `start` says which.
+        left in place. The result's `start` says which. A task the operator undid (F85) always starts at the
+        integration head: git knows its earlier commits, and a merge would leave them out.
 
         `permission_level` changes what the task may do from here on; without it the task keeps its level. `granted`
         and `accept_gaps` are the operator's own words, as in `submit_task_dag`.
@@ -868,7 +873,8 @@ class RecoveryMixin:
             raise ValueError("feedback must be text")
         if resume_from_attempt is not None and (type(resume_from_attempt) is not int or resume_from_attempt < 1):
             raise ValueError("resume_from_attempt must be a positive integer")
-        message = message.strip()[:RETRY_FEEDBACK_LIMIT]
+        said = message = message.strip()[:RETRY_FEEDBACK_LIMIT]
+        undone = False
         now = utc_now_iso()
         events: list[dict[str, Any]] = []
         with self.storage.transaction() as conn:
@@ -905,12 +911,23 @@ class RecoveryMixin:
                     )
             elif status not in ("NEEDS_DECISION", "CANCELLED", "MERGE_CONFLICT") and not status.startswith("FAILED_"):
                 raise StateConflictError(f"Task '{task_id}' cannot be retried while in status '{status}'")
+            undone_attempt = self.undone_attempt(task)
+            if resume_from_attempt is not None and resume_from_attempt <= undone_attempt:
+                raise StateConflictError(tr("undo.redo_from_base"))
+            undone = status == "CANCELLED" and task["attempt_no"] == undone_attempt
+            if undone:
+                if brain_id is not None:
+                    raise StateConflictError(tr("undo.operator_only", task_id=task_id))
+                from_base = True
+                message = f"{UNDONE_NOTE}\n\n{message}".strip()[:RETRY_FEEDBACK_LIMIT]
 
             next_attempt = task["attempt_no"] if in_place else self._next_manual_attempt_in_tx(conn, task)
             new_max_retries = int(task["max_retries"])
             if not in_place:
                 new_max_retries = max(new_max_retries, _budgeted_attempt_no(conn, task_id, next_attempt))
             spec = self.storage.loads(task["spec_json"])
+            if undone:
+                spec.pop("base_from_task", None)  # the exploration it went on from was merged, and taken out, with it
             if next_target_agent:
                 spec["target_agent"] = next_target_agent
             policy = self.get_topology_policy(project_id) or {}
@@ -1046,10 +1063,11 @@ class RecoveryMixin:
                     """,
                     (
                         next_attempt, new_max_retries, spec["target_agent"], brain_id or "operator", spec["target_agent"],
-                        self.storage.dumps(spec), now, self.storage.dumps(retry_context), update_conflict_base, restart_attempt, task_id,
+                        self.storage.dumps(spec), now, self.storage.dumps(retry_context), update_conflict_base or undone,
+                        restart_attempt, task_id,
                     ),
                 )
-                start = retry_start(spec, retry_context, task["base_commit"], on_integration=update_conflict_base)
+                start = retry_start(spec, retry_context, task["base_commit"], on_integration=update_conflict_base or undone)
                 conn.execute(
                     "UPDATE projects SET circuit_state = 'CLOSED', consecutive_failures = 0, updated_at = ? WHERE project_id = ?",
                     (now, project_id),
@@ -1078,7 +1096,7 @@ class RecoveryMixin:
                             "target_agent": spec["target_agent"],
                             "note": note[:300] if isinstance(note, str) else "",
                             "feedback": retry_context["feedback"],
-                            "said": str(message or "")[:RETRY_FEEDBACK_LIMIT],
+                            "said": said,
                             "fresh": fresh,
                             "start": start,
                         },
@@ -1393,6 +1411,15 @@ class RecoveryMixin:
             "SELECT * FROM attempts WHERE task_id = ? AND report_json IS NOT NULL ORDER BY attempt_no DESC LIMIT 1",
             (task_id,),
         )
+        undone_attempt = self.undone_attempt(task)
+        if task["status"] != "ACCEPTED" and undone_attempt and (not latest_att or latest_att["attempt_no"] <= undone_attempt):
+            # F85: nothing to go on from. What it did was taken out, so it is done again on the present code.
+            again = self.retry_failed_task(
+                project_id=project_id, task_id=task_id, next_target_agent=next_target_agent, feedback=msg,
+                spec_patch=spec_patch, actor_id=actor_id, brain_id=brain_id, permission_level=permission_level,
+                granted=granted, accept_gaps=accept_gaps,
+            )
+            return {"mode": "in_place_resume", "run_id": task["run_id"], "resumed_session_id": None, "resumed_branch": None, **again}
         prev_report = self.storage.loads(latest_att["report_json"], {}) if latest_att else {}
         spec = self.storage.loads(task["spec_json"])
         target_agent = (next_target_agent or task["target_agent"]).strip()

@@ -12,7 +12,7 @@ import subprocess
 import sys
 import tempfile
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Coroutine
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -30,7 +30,7 @@ from ma_worker.adapters.codex_adapter import CodexCliAdapter
 from ma_worker.adapters.custom_cli_adapter import CustomCliAdapter
 from ma_worker.brain_provision import BRAIN_ID_PATTERN, provision_brain, remove_brain_registration
 from ma_worker.brain_supervisor import supervise_brain
-from ma_worker.brain_turns import AGY_TURN_NOTE, TurnTranscript, code_prompt, review_prompt, run_brain_turn
+from ma_worker.brain_turns import AGY_TURN_NOTE, TurnTranscript, code_prompt, review_prompt, run_brain_turn, stopped_result
 from ma_worker.cli_install import InstallSteps
 from ma_worker.discovery import discover_host_tools, probe_host_environment
 from ma_worker.env_lock import write_env_lock_context
@@ -38,6 +38,8 @@ from ma_worker.env_mcp import env_out_of_reach, probe_env_from_worker
 from ma_worker.env_probe import codex_sandbox_reads_commits, codex_sandbox_reads_file
 from ma_worker.env_remote import RELAY_START_SEC, relay_command_sec
 from ma_worker.harness import _missing_verification_programs
+from ma_worker.skills import SkillsNotFetched
+from ma_worker.turn_files import fetch_turn_files, files_dir, files_prompt
 from ma_worker.workspace_git import remove_instruction_block, write_instruction_file
 
 
@@ -499,9 +501,44 @@ class WorkerDiagnostics:
         result.checks.append({"name": "brain_session", "passed": passed, "detail": state["driver_detail"]})
         return passed
 
+    async def _prepared_unless_stopped(self, brain_id: str, work: Coroutine[Any, Any, Any], stop: asyncio.Event) -> Any:
+        """The result of preparing a turn, or None once the operator stops it. The preparation is not cut off then, since
+        a checkout may be changing the code copy: it ends by itself, and the Brain's next turn waits for it."""
+        async def in_turn(before: asyncio.Task[Any] | None) -> Any:
+            if before is not None:
+                await asyncio.wait({before})
+            return await work
+
+        preparing = asyncio.create_task(in_turn(self._preparing_turns.get(brain_id)), name="prepare_turn")
+        self._preparing_turns[brain_id] = preparing
+        self._background_tasks.add(preparing)
+        preparing.add_done_callback(self._background_tasks.discard)
+        stopping = asyncio.create_task(stop.wait())
+        try:
+            await asyncio.wait({preparing, stopping}, return_when=asyncio.FIRST_COMPLETED)
+            if not stop.is_set():
+                return preparing.result()
+            # Nobody waits for it any more; without this its error would be logged as lost.
+            preparing.add_done_callback(lambda done: done.cancelled() or done.exception())
+            return None
+        except asyncio.CancelledError:
+            preparing.cancel()
+            raise
+        finally:
+            stopping.cancel()
+
     async def _diag_brain_turn(self, diag: dict[str, Any], result: DiagnosticResult) -> bool:
         """Run one event-driven turn with the Brain Agent's CLI."""
         payload = diag.get("payload") or {}
+        stop = self._turn_stops.setdefault(diag["diag_id"], asyncio.Event())
+        try:
+            return await self._run_turn(diag, payload, result, stop)
+        finally:
+            self._turn_stops.pop(diag["diag_id"], None)
+
+    async def _run_turn(
+        self, diag: dict[str, Any], payload: dict[str, Any], result: DiagnosticResult, stop: asyncio.Event,
+    ) -> bool:
         adapter = self.adapters.get(diag.get("agent_id") or "")
         if adapter is None:
             state = {"turn_state": "FAILED", "turn_detail": f"Agent '{diag.get('agent_id')}' is not on this node",
@@ -509,28 +546,59 @@ class WorkerDiagnostics:
         else:
             transcript = TurnTranscript()
             try:
-                payload, review_dirs = await self._prepare_turn(diag["diag_id"], payload, adapter, transcript)
+                prepared = await self._prepared_unless_stopped(
+                    str(payload.get("brain_id") or ""), self._prepare_turn(diag["diag_id"], payload, adapter, transcript), stop,
+                )
             except _CodeReadyUnconfirmed as exc:
                 result.extra.update(turn_state="FAILED", turn_detail=str(exc), session_id=payload.get("session_id"),
                                     **transcript.fields(finished=True))
                 result.checks.append({"name": "brain_turn", "passed": False, "detail": str(exc)})
                 return False
+            if prepared is None:
+                result.extra.update(stopped_result(payload.get("session_id"), transcript))
+                result.checks.append({"name": "brain_turn", "passed": True, "detail": result.extra["turn_detail"]})
+                return True
+            payload, review_dirs = prepared
+            told: list[str] = []
+            pictures: tuple[Path, ...] = ()
+            files = None
+            if payload.get("files") and BRAIN_ID_PATTERN.fullmatch(str(payload.get("brain_id") or "")):
+                fetching = asyncio.create_task(self._prepare_turn_files(diag["diag_id"], payload, transcript))
+                stopping = asyncio.create_task(stop.wait())
+                try:
+                    await asyncio.wait({fetching, stopping}, return_when=asyncio.FIRST_COMPLETED)
+                finally:
+                    stopping.cancel()
+                    if not fetching.done():  # a stop: half a file is of no use to anybody
+                        fetching.cancel()
+                        await asyncio.wait({fetching})
+                if not fetching.cancelled():
+                    payload, pictures, told = fetching.result()
+                    files = files_dir(self.config.local_root, payload["brain_id"])
             reporter = asyncio.create_task(self._report_progress(diag["diag_id"], transcript))
             try:
+                try:
+                    skills = await self._fetch_skills(payload.get("skills") or [])
+                except (httpx.HTTPError, httpx.InvalidURL, OSError, ValueError, KeyError) as exc:
+                    raise SkillsNotFetched(english(msg("skills.not_fetched", error=str(exc)[:200]))) from exc
                 state = await run_brain_turn(
                     payload, adapter, local_root=self.config.local_root, broker_url=self.config.broker_url,
-                    transcript=transcript, review_dirs=review_dirs,
+                    transcript=transcript, review_dirs=review_dirs, stop=stop, pictures=pictures, files=files, skills=skills,
                 )
+            except SkillsNotFetched as exc:
+                state = {"turn_state": "FAILED", "turn_detail": str(exc), "session_id": payload.get("session_id")}
             finally:
                 reporter.cancel()
                 await asyncio.gather(reporter, return_exceptions=True)
+            if told:
+                state["files_told"] = told
             quota = state.get("quota")
             if quota and not quota["resets_at"]:
                 quota["resets_at"] = self._exhausted_window_reset(adapter)
             # The turn used quota (and a Claude turn reported it): send the Broker a fresh account (B97).
             self._queue_account_probe(adapter, after_task=True)
         result.extra.update(state)
-        passed = state["turn_state"] == "IDLE"
+        passed = state["turn_state"] in ("IDLE", "STOPPED")
         result.checks.append({"name": "brain_turn", "passed": passed, "detail": state["turn_detail"]})
         return passed
 
@@ -561,6 +629,27 @@ class WorkerDiagnostics:
                 diag_id, payload, adapter, deadline=deadline, fetched=fetched, review_files=review_files,
             )
         return payload, tuple(dict.fromkeys((*code_dirs, *review_dirs)))
+
+    async def _prepare_turn_files(
+        self, diag_id: str, payload: dict[str, Any], transcript: TurnTranscript,
+    ) -> tuple[dict[str, Any], tuple[Path, ...], list[str]]:
+        """F84: the payload with what the prompt says of the operator's files, the pictures that go with it, and the files
+        the session is told of. A session hears of a file once, or again when it had been deleted here meanwhile."""
+        items = payload["files"]
+        paths, came, missing = await fetch_turn_files(self, diag_id, payload["brain_id"], items)
+        now = [item for item in items if item["new"] or item["file_id"] in came]
+        earlier = [item for item in items if item not in now and item["file_id"] in paths]
+        for item in now:
+            if item["file_id"] in missing:
+                note = msg("brain.file_missing", name=item["name"], reason=missing[item["file_id"]])
+                transcript.step(english(note), note)
+        shown = payload.get("cli") == "codex"
+        return (
+            {**payload, "prompt": f"{payload.get('prompt') or ''}{files_prompt(now, paths, missing, shown=shown)}",
+             "earlier_files": files_prompt(earlier, paths, {}, shown=False)},
+            tuple(paths[item["file_id"]] for item in now if item["show"] and item["file_id"] in paths) if shown else (),
+            [item["file_id"] for item in now if item["file_id"] in paths],
+        )
 
     async def _prepare_turn_code(
         self, diag_id: str, payload: dict[str, Any], adapter: Any, transcript: TurnTranscript, *, deadline: float,
@@ -793,6 +882,8 @@ class WorkerDiagnostics:
     async def _diag_unprovision_brain(self, diag: dict[str, Any], result: DiagnosticResult) -> bool:
         """B178: the operator revoked a Brain that was activated on this machine."""
         payload = diag.get("payload") or {}
+        if BRAIN_ID_PATTERN.fullmatch(str(payload.get("brain_id") or "")):
+            await asyncio.to_thread(shutil.rmtree, files_dir(self.config.local_root, payload["brain_id"]), ignore_errors=True)
         removed = await asyncio.to_thread(
             remove_brain_registration, brain_id=str(payload.get("brain_id") or ""),
             registrations=payload.get("registrations") or [], local_root=self.config.local_root,

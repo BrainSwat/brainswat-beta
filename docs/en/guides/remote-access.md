@@ -2,32 +2,52 @@
 
 English · [中文](../../zh/guides/remote-access.md)
 
-By default BrainSwat answers only its own computer. Change its start options once, and you can open it in the browser of your phone or of another computer. We recommend Tailscale: your phone reaches it from anywhere, and nothing is opened to the public internet.
+Follow the work, send messages, approve and deliver from your phone when you are away from the computer. Switch it on under "Connections" and scan a code once; there is no command to type.
 
-**BrainSwat from the Windows installer cannot do this.** It accepts only its own computer and the [pairing between computers](add-a-machine.md#pair-them-over-tailscale). To use your phone, [install it from the command line](../quickstart.md#1-install).
+To open BrainSwat in the browser of **another computer**, or if you cannot install Tailscale on the phone, see [Open it by address](#open-it-by-address).
 
-**Whoever signs in can run commands on your computer.** Do not share the sign-in link, the token or the QR code, and keep them out of screenshots.
+## Open it on your phone
 
-## What you can do on the phone
+It goes over [Tailscale](https://tailscale.com), a free program that links your own devices. The connection is encrypted, the phone reaches the computer from anywhere, and nothing is opened to the public internet.
 
-- **Follow the work:** the cards of the canvas stand in two columns, and the conversation lies over the lower part.
-- **Settle what waits for you:** a button appears at the top and takes you there. Look at the changes, then approve them or send them back.
-- **Talk:** write to the orchestrator and give it something new to do.
-- **The rest:** tap the project's name to change to another one. "Files", "Computers" and "Connections" are under ⋯ at the top right.
+1. **On the computer:** open "Connections". If Tailscale is not installed and signed in yet, do what the "Tailscale" part says first. Then click "Switch on" under "Open on your phone".
+2. **On the phone:** install Tailscale from the App Store or Google Play, and sign in with **the same account** as on the computer.
+3. **On the computer:** click "Add a phone", scan the code with the phone's camera and tap "Add this phone" there. A code works once, within 5 minutes.
 
-You cannot move or connect cards on a phone. Do that on a computer.
+From then on open the same address in the same browser on the phone; a bookmark helps. After 90 days you scan a code again. The computer has to be on, with BrainSwat running.
 
-Signing in with the QR code has been tried on a real phone. The other steps have not all been gone through on one yet.
+If the page says that the Windows firewall keeps phones out, click "Let phones connect"; Windows asks for administrator rights once. Only BrainSwat is let through, and only for the devices of your Tailscale.
 
-## Let the phone reach it
+If BrainSwat runs in WSL, install Tailscale inside WSL, without userspace networking.
+
+### What you can do on the phone
+
+- **Look and search:** progress, changes, files, what was said, and the state of your computers. The cards of the canvas stand in two columns, and the conversation lies over the lower part.
+- **Settle what waits for you:** a button appears at the top and takes you there. Approve a plan or send it back; approve, send back, retry, drop or undo a task.
+- **Talk:** send messages and files to the orchestrator, start a new batch, stop what is running.
+- **Deliver:** the way it was set up on the computer.
+
+**Settings are changed on the computer.** From a phone you cannot add computers, change agents, projects or permissions, change memory or skills, sign in to accounts, open folders or a terminal, or set a conversation to "Full auto".
+
+### If you lose the phone
+
+On the computer, open "Connections" → "Open on your phone" and click "Remove" beside it. It stops working at once, and a page that is open on it is cut off.
+
+**Somebody who holds this phone unlocked can have your agents work.** Use a screen lock. Only a phone that is signed in to your Tailscale account and has scanned a code gets in; the address or the code alone opens nothing for anybody else.
+
+This was tried with a stand-in for Tailscale and a browser of a phone's size. **Nobody has gone through it on a real phone yet.**
+
+## Open it by address
+
+The other way changes the start options, so that all of BrainSwat gets an address other devices can reach. **BrainSwat from the Windows installer cannot do this**: [install it from the command line](../quickstart.md#1-install).
+
+**Whoever signs in this way can do everything the computer can, which includes running commands on it.** Do not share the sign-in link, the token or the QR code, and keep them out of screenshots.
 
 Choose one way, and install the service again on the computer that runs BrainSwat. Keep the `--port` and `--data-dir` you used before, or you will open an empty BrainSwat.
 
 ### Over Tailscale (recommended)
 
-[Tailscale](https://tailscale.com) is a free program that links your own devices. The connection is encrypted.
-
-1. Install Tailscale on the computer and on the phone, and sign in with the same account. If BrainSwat runs in WSL, install it inside WSL. On the computer, [start Tailscale with these options](add-a-machine.md#1-make-the-server-reachable).
+1. Install Tailscale on both sides, and sign in with the same account. If BrainSwat runs in WSL, install it inside WSL. On the computer, [start Tailscale with these options](add-a-machine.md#1-make-the-server-reachable).
 2. On the computer, run `tailscale ip -4` to get its address, and put it into this command:
 
    ```bash
@@ -48,13 +68,13 @@ Use the same command with `lan` instead of `tailscale`, and the computer's addre
 
 **On a computer:** run `bswat login` on the computer that runs BrainSwat. It prints a link and a token. Open the link, or paste the token on the sign-in page.
 
-**On the phone:** on a computer that is signed in, open "Connections" → "Open on your phone", click "Show the QR code" and scan it with the phone's camera. A code works once, within 5 minutes.
+**On the phone:** if the phone can have Tailscale, use [Open it on your phone](#open-it-on-your-phone) above. If not, on a computer that is signed in, open "Connections" → "Open on your phone" → "Sign in without the Tailscale app", click "Show the QR code" and scan it with the phone's camera. A code works once, within 5 minutes.
 
 Each browser stays signed in for 30 days.
 
 ## Sign out
 
-The page has no sign-out button, and you cannot shut out a single device.
+This is about devices signed in by address; a phone added under "Open on your phone" is removed there. The page has no sign-out button, and you cannot shut out a single device.
 
 - **One device only:** clear this website's data in the browser of that device.
 - **The phone is lost, or the token got out:** replace the token. Every device then has to sign in again. Delete `secrets/dashboard_token` in the data directory, then run:
@@ -102,8 +122,10 @@ Another proxy has to keep the original `Host`, send `X-Forwarded-Proto: https`, 
 
 | What you see | What to do |
 | --- | --- |
-| The phone cannot open it at all | Check that Tailscale is on and uses the same account on both. In a local network, check that both are on the same Wi-Fi and that the computer's firewall lets the port through |
-| "Open on your phone" says that only this computer can open the page | Change the start options as above, with `--public-url`. The `bswat serve` command shown there is for a server started in a terminal; for the background service, run `bswat service install` again |
+| The phone cannot open it at all | Check that Tailscale is on and uses the same account on both, and that the computer is on. In a local network, check that both are on the same Wi-Fi and that the computer's firewall lets the port through |
+| The phone says "This phone can no longer be used", or that it has not been added | It was removed, 90 days are over, or this is another browser. Click "Add a phone" on the computer and scan again |
+| "Open on your phone" says that another program uses its ports | It uses one of 47620 to 47623. Close the program that holds them |
+| The QR code says that the page's address works only on this computer | Open the page at an address other devices can reach, with `--public-url` in the start options |
 | Behind a reverse proxy, the link signs you in but every action fails with "Cross-origin request rejected"; or pasting the token says that the server cannot be reached | The proxy does not send `X-Forwarded-Proto: https`, or it changes the `Host` |
 
 For the token, the QR code and lost connections, see [Troubleshooting](troubleshooting.md#opening-the-page-from-another-device).

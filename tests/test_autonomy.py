@@ -348,3 +348,28 @@ def test_legacy_migration_defaults_to_semi_and_preserves_existing_rows(tmp_path)
         assert row == {"autonomy": "semi", "status": "ACTIVE", "owner_brain_id": OWNER}
     finally:
         storage.close()
+
+
+@pytest.mark.anyio
+async def test_a_task_waits_for_one_of_another_batch(broker):
+    """It is queued once that one is accepted, whether it was submitted before, after, or approved by the operator."""
+    scheduler, client, headers = broker
+    _grant_dispatch(scheduler)
+    runs = []
+    for title in ("First", "Second"):
+        created = await client.post("/api/live/runs", headers=headers["operator"], json={
+            "project_id": PROJECT, "title": title, "autonomy": "semi", "brain_agent_id": OWNER,
+        })
+        assert created.status_code == 200, created.text
+        runs.append(created.json()["run"]["run_id"])
+    first, second = runs
+    scheduler.submit_task_dag(project_id=PROJECT, run_id=first, tasks=[_task(first, "root", sandbox_mode="read-only")])
+    waits = _task(second, "waits", depends_on=["root"], sandbox_mode="read-only")
+    assert scheduler.submit_task_dag(project_id=PROJECT, run_id=second, tasks=[waits])["queued_task_ids"] == []
+    assert _task_status(scheduler, second, "waits") == "BLOCKED_DEPS"
+    (claim,) = _claim(scheduler)
+    scheduler.submit_report(make_report(claim, idempotency_key="root"))
+    scheduler.accept_and_merge_task(project_id=PROJECT, task_id="root")
+    assert _task_status(scheduler, second, "waits") == "QUEUED"
+    later = _task(second, "later", depends_on=["root"], sandbox_mode="read-only")
+    assert scheduler.submit_task_dag(project_id=PROJECT, run_id=second, tasks=[later])["queued_task_ids"] == ["later"]

@@ -533,7 +533,7 @@ async def test_feed_cards_follow_the_conversation_with_a_seq_cursor(broker):
     assert kinds == ["operator_message", "brain_reply", "run_started", "tasks_dispatched"]
     said, replied, started, dispatched = feed["cards"]
     assert (said["text"], said["message_id"]) == ("做个登录页", asked["message_id"])
-    assert replied["truncated"] and len(replied["text"]) == 2000 and replied["in_reply_to"] == asked["message_id"]
+    assert replied["text"] == "收到" + "长" * 2500 and replied["in_reply_to"] == asked["message_id"]
     assert (started["goal"], started["autonomy"], started["run_id"]) == ("登录页两栏", "semi", run_id)
     assert [task["task_id"] for task in dispatched["tasks"]] == ["ui", "api"]
     assert all(task["target_agent"] == WORKER for task in dispatched["tasks"])

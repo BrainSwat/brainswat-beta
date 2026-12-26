@@ -9,7 +9,7 @@
 --line:light-dark(#1a1a1217,#ffffff14);--line2:light-dark(#1a1a122b,#ffffff29);--wire:light-dark(#c9c9c4,#43433f);
 --ink:light-dark(#1a1a17,#eeeeea);--ink2:light-dark(#595953,#aaaaa2);--ink3:light-dark(#6f6f68,#8f8f87);
 /* what a colour says: your turn, done, failed; on the canvas also "is being reviewed" */
---you:#ff6b00;--you-ink:light-dark(#ad4500,#ff9450);--ok:light-dark(#22895a,#45b98a);--bad:light-dark(#c4362c,#ef6e63);--review:light-dark(#2f6bb3,#7ab0f0);--on-mark:#fff;--run-ink:light-dark(#b84a00,#ff9d5c);--dots:light-dark(#1a1a1226,#ffffff1f);--paper:#fff;--film:#000;
+--you:#ff6b00;--you-ink:light-dark(#ad4500,#ff9450);--ok:light-dark(#22895a,#45b98a);--bad:light-dark(#c4362c,#ef6e63);--found:light-dark(#ffe58a,#6e5a12);--review:light-dark(#2f6bb3,#7ab0f0);--on-mark:#fff;--run-ink:light-dark(#b84a00,#ff9d5c);--dots:light-dark(#1a1a1226,#ffffff1f);--paper:#fff;--film:#000;
 /* type: five sizes, two weights; `l12` for small text of several lines */
 --t12:12px/16px;--l12:12px/18px;--t14:14px/20px;--t16:16px/24px;--t20:20px/28px;--t24:24px/32px;--s12:12px;--s14:14px;--s16:16px;--s20:20px;--s24:24px;--med:500;
 --sans:"Geist","Noto Sans SC Variable","PingFang SC","Microsoft YaHei",sans-serif;--mono:"Geist Mono","Noto Sans SC Variable","Microsoft YaHei",monospace;
@@ -20,7 +20,7 @@
 --lift:0 1px 2px light-dark(#1a1a120d,#0000004d);--float:0 0 0 1px var(--line),0 4px 8px light-dark(#1a1a120a,#0006),0 16px 40px light-dark(#1a1a1221,#0009);
 --quick:120ms;--open:200ms;--move:320ms;--ease:cubic-bezier(.2,.8,.2,1);--slide:260ms;--drawer:cubic-bezier(.32,.72,0,1);
 /* the controls: soft, told apart by their ground instead of a border */
---h:34px;--b:light-dark(#ecece8,#2c2c29);--b-hot:light-dark(#e3e3de,#363633);--b-down:light-dark(#d9d9d3,#3f3f3b);--p-hot:light-dark(#33332e,#fff);
+--h:34px;--b:light-dark(#ecece8,#2c2c29);--b-hot:light-dark(#e3e3de,#363633);--b-down:light-dark(#d9d9d3,#3f3f3b);--p-hot:light-dark(#33332e,#fff);--shut:#c42b1c;--shut-down:#a92518;
 --y:#cc4b00;--y-hot:#b94300;--y-ink:#fff;--d:light-dark(#fbe9e7,#3d1f1c);--d-hot:light-dark(#f7dad6,#4c2723);--d-ink:light-dark(#b3261e,#ff9a91);
 --f:light-dark(#f3f3f0,#242422);--seg-on:light-dark(#fff,#42423e);--off:light-dark(#d6d6d0,#454541);--on:light-dark(#2b2b27,#eeeeea);--on-k:light-dark(#fff,#1a1a17);--box:light-dark(#e3e3de,#383835);
 --tr:light-dark(#ecece8,#2a2a27);--tr-on:light-dark(#d3d3cc,#4b4b46);--dot:light-dark(#b4b4ad,#63635d);--dot-on:light-dark(#8d8d85,#8f8f87);--field:light-dark(#fff,#20201e);--focus:light-dark(#1a1a1766,#ffffff80);--tip:light-dark(#262622,#eeeeea);--shade:light-dark(#1a1a1240,#0009);

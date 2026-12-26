@@ -38,6 +38,7 @@ DISK_NEEDED = 1024**3
 INSTALL_LIMIT_SEC = 30 * 60
 RULE = "BrainSwat (Tailscale)"
 PORTS = (47610, 47613)
+PHONE_PORTS = (47620, 47623)
 REMOTE = "100.64.0.0/10"  # the addresses Tailscale gives out
 _RULES_KEY = r"SYSTEM\CurrentControlSet\Services\SharedAccess\Parameters\FirewallPolicy\FirewallRules"
 
@@ -69,7 +70,7 @@ class _Job:
 
 _jobs: dict[str, _Job] = {}
 _jobs_lock = threading.Lock()
-_firewall = "missing"  # one per computer, so not per data directory
+_firewall = {PORTS: "missing", PHONE_PORTS: "missing"}  # one per computer, so not per data directory
 
 
 def _home(config: Any) -> Path:
@@ -376,24 +377,25 @@ def _run_elevated(program: str, arguments: str, verb: str = "runas") -> int:
 
 # --------------------------------------------------------------- firewall
 
-def firewall(config: Any) -> str:
-    """``ok``, ``missing`` or ``not_needed`` as last checked; starts nothing. ``missing`` on Windows until checked."""
-    return _firewall if _windows() else "not_needed"
+def firewall(config: Any, ports: tuple[int, ...] = PORTS) -> str:
+    """``ok``, ``missing`` or ``not_needed`` as last checked; starts nothing. ``missing`` on Windows until checked. Asked for
+    one entrance at a time: a rule written before there was one for phones still does for the other."""
+    return _firewall[ports[0], ports[-1]] if _windows() else "not_needed"
 
 
 def check_firewall(config: Any) -> str:
     """Look at the firewall's rules now; call it off the event loop."""
-    global _firewall
     if not _windows():
         return "not_needed"
-    _firewall = _judge(_rules(), _program_path())
-    return _firewall
+    rules, program = _rules(), _program_path()
+    _firewall.update({ports: _judge(rules, program, ports) for ports in _firewall})
+    return _firewall[PORTS]
 
 
 def _allow(home: Path, job: _Job) -> None:
     program = _program_path()
     code = _elevated(_rule_commands(program, _rules()))
-    if _judge(_rules(), program) != "ok":
+    if any(_judge(_rules(), program, ports) != "ok" for ports in (PORTS, PHONE_PORTS)):
         raise InstallError("failed", f"Windows did not take the firewall rule (code {code})")
 
 
@@ -444,16 +446,16 @@ def _blocks(rules: list[dict[str, list[str]]], program: str) -> list[dict[str, l
     return [rule for rule in rules if _is(rule, "Action", "Block") and _for_program(rule, program)]
 
 
-def _judge(rules: list[dict[str, list[str]]], program: str) -> str:
+def _judge(rules: list[dict[str, list[str]]], program: str, ports: tuple[int, int] = PORTS) -> str:
     """Whether BrainSwat's rule is there as it is written today, and no other one blocks the program, which would win."""
     if _blocks(rules, program):
         return "missing"
     return "ok" if any(_is(rule, "Action", "Allow") and _is(rule, "Name", RULE)
                        and len(rule.get("Profile", [])) in (0, 3)  # every network, said or not
-                       and _for_program(rule, program) and _covers(rule) for rule in rules) else "missing"
+                       and _for_program(rule, program) and _covers(rule, ports) for rule in rules) else "missing"
 
 
-def _covers(rule: dict[str, list[str]]) -> bool:
+def _covers(rule: dict[str, list[str]], wanted: tuple[int, int]) -> bool:
     """The ports and addresses, however Windows wrote them down. What cannot be read counts as right: the rule has our
     name, and asking for the administrator again would change nothing."""
     ports = [text for name, texts in rule.items() if name.startswith("LPort") for text in texts]
@@ -463,7 +465,7 @@ def _covers(rule: dict[str, list[str]]) -> bool:
         networks = [ipaddress.ip_network(text, strict=False) for text in remote]
     except ValueError:
         return True
-    return ((not spans or any(low <= PORTS[0] and PORTS[1] <= high for low, high in spans))
+    return ((not spans or any(low <= wanted[0] and wanted[1] <= high for low, high in spans))
             and (not networks or any(network.supernet_of(ipaddress.ip_network(REMOTE)) for network in networks if network.version == 4)))
 
 
@@ -483,6 +485,6 @@ def _rule_commands(program: str, rules: list[dict[str, list[str]]]) -> list[str]
     return [
         *dict.fromkeys(commands),
         f'{netsh} delete rule name="{RULE}"',
-        f'{netsh} add rule name="{RULE}" dir=in action=allow protocol=TCP localport={PORTS[0]}-{PORTS[1]} remoteip={REMOTE} '
+        f'{netsh} add rule name="{RULE}" dir=in action=allow protocol=TCP localport={PORTS[0]}-{PORTS[1]},{PHONE_PORTS[0]}-{PHONE_PORTS[1]} remoteip={REMOTE} '
         f"program={app} profile=any enable=yes",
     ]

@@ -23,6 +23,7 @@ from typing import Any
 from ma_core.instruction_files import INSTRUCTIONS_CLEANUP_CAPABILITY
 from ma_core.messages import english, msg
 from ma_core.permission_levels import PERMISSION_CAPABILITY
+from ma_core.skills import SKILLS_CAPABILITY
 from ma_core.version import build_id, package_version
 from ma_worker import private_node
 from ma_worker.claude_provider import provider_env, provider_models
@@ -575,11 +576,12 @@ def verification_programs_digest(programs: list[str]) -> str:
 # `worker.upgrade_when_idle`: an upgrade asked for while work is in flight waits for the Worker to be idle (B126).
 # `node.baseline_sync`: `sync_from_node` takes `merge` and `plain` (B136: merge a diverged repository, snapshot a
 # plain folder). `brain.instructions_cleanup`: the `remove_instructions` diagnostic. `brain.code_copy`: a managed Brain
-# turn starts with a copy of its projects' integration commits.
+# turn starts with a copy of its projects' integration commits. `brain.turn_stop`: it ends a running planner turn when
+# the operator stops it (F86). `brain.turn_files`: a planner turn gets the files the operator added (F84).
 WORKER_CAPABILITIES: tuple[str, ...] = (
     "verification.direct_exec", "worker.self_upgrade", "project.prepare_commands", "worker.upgrade_when_idle",
-    "node.baseline_sync", "brain.review_fetch", "brain.code_copy", "task.model_choice",
-    INSTRUCTIONS_CLEANUP_CAPABILITY, PERMISSION_CAPABILITY,
+    "node.baseline_sync", "brain.review_fetch", "brain.code_copy", "brain.turn_stop", "brain.turn_files", "task.model_choice",
+    SKILLS_CAPABILITY, INSTRUCTIONS_CLEANUP_CAPABILITY, PERMISSION_CAPABILITY,
 )
 
 

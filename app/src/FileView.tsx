@@ -6,6 +6,7 @@ import { address, size, type Info, type Source } from "./Files";
 import { Safe } from "./Safe";
 import { api, q, type ApiError } from "./api";
 import { Menu, Segments, Select, Tip } from "./controls";
+import { PHONE } from "./frame";
 import { T } from "./i18n";
 import { Icon } from "./icons";
 import { hasLines, wholePatch } from "./patch";
@@ -62,7 +63,7 @@ function Content({ source, was, info, mode, face, load, again, onOpen }: {
     case "page": return face === "text" ? <PageText path={source.path} url={raw} /> : <iframe key={mode} className="page" sandbox={mode === "static" ? "" : "allow-scripts"} referrerPolicy="no-referrer" src={address("page", source, was, { mode })} title={source.path} />;
     case "office": return info.converted ? <iframe src={address("office", source, was)} title={source.path} />
       : info.reason && info.reason !== "not_connected" ? info.reason === "timeout" ? say("转换超时，下载后再看。", "Converting it took too long. Download it instead.") : info.reason === "busy" ? say("正在转换别的文件，稍后再试。", "Another file is being converted. Try again shortly.") : say("这个文件转换不了，下载后再看。", "This file could not be converted. Download it instead.")
-        : <div className="nothing"><Office onReady={again} /></div>;
+        : PHONE ? say("还不能预览 Office 文件，要先在电脑上装好。下载后再看。", "Office files have no preview yet: it is set up on the computer. Download it instead.") : <div className="nothing"><Office onReady={again} /></div>;
     case "markdown": return face === "text" ? <Code path={source.path} text={info.text ?? ""} /> : <div className="paper"><Prose doc text={info.text ?? ""} file={{ path: source.path, open: onOpen, picture: (path) => address("raw", { ...source, path, oldPath: undefined }, was) }} /></div>;
     case "text": return <Code path={source.path} text={info.text ?? ""} />;
     default: return say("这种文件不能直接看，下载后再看。", "This kind of file has no preview. Download it instead.");
@@ -87,6 +88,7 @@ const editors = new Map<string, Promise<string | null>>();
 function useEditor(projectId: string): string | null {
   const [name, setName] = useState<string | null>(null);
   useEffect(() => {
+    if (PHONE) return;
     let here = true;
     if (!editors.has(projectId)) editors.set(projectId, api<{ editor: string | null }>(`/api/live/projects/${q(projectId)}/folder`).then((r) => r.editor ?? null, () => { editors.delete(projectId); return null; }));
     editors.get(projectId)!.then((found) => { if (here) setName(found); });
@@ -132,7 +134,7 @@ export function FileView({ source, was = false, diff, stamp, from, acts }: { sou
   return <section className="fileview" aria-label={source.path}>
     <div className="filebar"><span className="where" title={source.path}><Path path={source.path} /></span>{tag && <span className="tag" title={from}>{tag}</span>}<small>{info ? size(info.size) : ""}</small><span className="gap" />
       {kind === "page" && face === "view" && !info!.too_large && <Select ghost value={mode} onChange={(e) => setMode(e.target.value)} aria-label={T("网页怎么运行", "How the page runs")}>
-        <option value="offline">{T("运行脚本，不联网", "Run scripts, no network")}</option><option value="static">{T("不运行脚本", "No scripts")}</option><option value="online">{T("运行脚本，可以联网", "Run scripts, with network")}</option></Select>}
+        <option value="offline">{T("运行脚本，不联网", "Run scripts, no network")}</option><option value="static">{T("不运行脚本", "No scripts")}</option>{!PHONE && <option value="online">{T("运行脚本，可以联网", "Run scripts, with network")}</option>}</Select>}
       {faces.length > 1 && <Segments label={T("怎么看", "How to show it")} value={face} onPick={setPicked} options={faces} />}
       {changed && kind !== "text" && info && <Tip text={T("左右对比改动前后", "Before and after, side by side")}><button type="button" className="ghost only" aria-label={T("左右对比改动前后", "Before and after, side by side")} onClick={() => acts.compare(from2)}><Icon name="halves" /></button></Tip>}
       <Menu align="end" trigger={<button type="button" className="ghost only" aria-label={T("这个文件", "This file")}><Icon name="more" /></button>} entries={[

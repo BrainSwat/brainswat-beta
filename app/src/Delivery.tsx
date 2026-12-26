@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { api, q } from "./api";
 import { Connections, TokenForm } from "./Connect";
+import { PHONE } from "./frame";
 import { T, lang } from "./i18n";
 import { useJointDelivery } from "./JointDelivery";
 import { deliverySettings, usePlaces } from "./Sources";
@@ -122,6 +123,13 @@ function useOneDelivery(projectId: string | null, commit: string | null, idle: b
     return () => deliverySettings.removeEventListener("change", read);
   }, [load]);
 
+  const undoing = plan?.reason_code === "undo_open"; // ends by itself, also without a new commit
+  useEffect(() => {
+    if (!undoing) return;
+    const timer = setInterval(() => void load().catch(() => undefined), 2000);
+    return () => clearInterval(timer);
+  }, [undoing, load]);
+
   const deliver = () => void act(async () => {
     const url = `/api/live/projects/${q(projectId!)}`;
     let done = T("已交付", "Delivered");
@@ -169,7 +177,7 @@ function useOneDelivery(projectId: string | null, commit: string | null, idle: b
     if (filling) { setFilling(false); setLate(commit); say(T("已保存，从下一个任务开始用它检查", "Saved; tasks are checked with it from the next one")); }
     await Promise.all([refresh(), load()]);
   });
-  const form = <form onSubmit={(e) => { e.preventDefault(); saveChecks(); }}>
+  const form = PHONE ? <p className="h">{T("验收命令要在电脑上填。", "A check command is entered on the computer.")}</p> : <form onSubmit={(e) => { e.preventDefault(); saveChecks(); }}>
     <label className="lbl">{T("验收命令", "Check command")}<input type="text" className="mono" autoFocus spellCheck={false} placeholder="npm test" value={command} onChange={(e) => setCommand(e.target.value)} /></label>
     <p className="h">{T("平时怎么测试这个项目，就填什么。以后每个任务也用它检查。", "Whatever you test this project with. Every task is checked with it from now on.")}</p>
     <div className="acts"><button className="pri" disabled={busy || !command.trim()}>{T("保存", "Save")}</button></div></form>;
@@ -208,7 +216,8 @@ function useOneDelivery(projectId: string | null, commit: string | null, idle: b
         <p>{T(`把结果放到 ${plan.details.path} 的新分支 ${unchecked.branch}。${plan.details.branch} 不变，要不要合并由你决定。`, `Put the result on the new branch ${unchecked.branch} of ${plan.details.path}. ${plan.details.branch} stays as it is, and merging is up to you.`)}</p>
         <div className="acts"><button type="button" disabled={busy} onClick={aside}>{T("不检查，放到新分支", "Unchecked, on a new branch")}</button></div></div>
     </Dialog>
-  ) : open && choosing && own ? (
+  ) : open && choosing && PHONE && (own || apart) ? <Dialog title={T("要先登录", "Sign in first")} onClose={() => setChoosing(false)}><p>{T(`先在电脑上登录 ${plan!.details.host ?? "GitHub"}，再从手机交付。`, `Sign in to ${plan!.details.host ?? "GitHub"} on the computer first, then deliver from the phone.`)}</p></Dialog>
+  : open && choosing && own ? (
     <Dialog title={T("登录后才能推送", "Sign in to push")} onClose={() => { if (!busy) setChoosing(false); }}>
       <p>{T(`${plan!.details.host} 要登录才收。填一个能写这个仓库的访问令牌，保存后会接着推。`, `${plan!.details.host} takes it only from someone who is signed in. Enter an access token that may write to this repository; the push goes on once it is saved.`)}</p>
       {denied === "auth_failed" && <p className="err">{T("现在用的令牌没有被接受：填错了、过期了，或者没有写权限。", "The token in use was not accepted: it is wrong, has expired, or may not write.")}</p>}
@@ -222,7 +231,7 @@ function useOneDelivery(projectId: string | null, commit: string | null, idle: b
       : apart ? T(`要先连接 ${plan.details.host === "github.com" ? "GitHub" : plan.details.host}，才能把结果推到 ${plan.details.repository} 并开 Pull Request。`, `Connect ${plan.details.host === "github.com" ? "GitHub" : plan.details.host} first: then the result can be pushed to ${plan.details.repository} and proposed as a pull request.`) : sentence(plan),
     act: unchecked ? T("交付…", "Deliver…") : own ? T("推到新分支", "Push to the new branch") : apart ? T("去连接", "Connect") : plan.kind === "land" ? T(`合入 ${plan.details.branch}`, `Merge into ${plan.details.branch}`) : plan.kind === "pull_request" ? T("开 Pull Request", "Open a pull request") : into,
     going: busy ? STEP[step] ? T(...STEP[step]!) : T("正在交付…", "Delivering…") : null, go: unchecked || apart ? () => setChoosing(true) : own ? push : deliver,
-    ...(bare ? { bare: checks === checksOf(undefined) ? { text: bareText(plan), fill: () => setFilling(true) } : { text: bareText(plan, true) } } : {}),
+    ...(bare ? { bare: checks === checksOf(undefined) ? { text: bareText(plan), fill: PHONE ? undefined : () => setFilling(true) } : { text: bareText(plan, true) } } : {}),
   } : null;
   return { several: false, held: false, hand, going: busy && open, waiting: waiting && (plan.available || unchecked !== null || own !== null || apart), button, dialog,
     delivered: !waiting && plan?.last ? { at: plan.last.at, text: deliveredText(plan)! } : undefined };

@@ -1,4 +1,4 @@
-"""`<data-dir>/tailnet.json`: whether pairing over Tailscale is switched on, and the random ID by which another BrainSwat
+"""`<data-dir>/tailnet.json`: whether pairing over Tailscale and the workbench on a phone are switched on, and the random ID by which another BrainSwat
 knows this one again; and what is saved of the computers joined before. None of it is a secret. Loaded at every start,
 so it imports nothing else of the feature."""
 
@@ -43,6 +43,15 @@ def enabled(config: Any) -> bool:
 def set_enabled(config: Any, on: bool) -> None:
     with _lock:
         _write(config, {**_read(config), "enabled": on})
+
+
+def phones_enabled(config: Any) -> bool:
+    return _read(config).get("phones") is True
+
+
+def set_phones_enabled(config: Any, on: bool) -> None:
+    with _lock:
+        _write(config, {**_read(config), "phones": on})
 
 
 def instance_id(config: Any) -> str:

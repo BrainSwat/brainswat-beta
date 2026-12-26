@@ -16,7 +16,7 @@ export const stepsOf = (task: Task): readonly Step[] => (mergesNothing(task) ? S
 export type Is =
   | "approval" | "deps" | "queued" | "again" | "permission" | "quota" | "balance" | "offline" | "busy" // not started
   | "taken" | "work" | "env" | "quiet" | "check" | "handin" | "review" | "merge" // under way
-  | "merged" | "kept" | "asks" | "conflict" | "failed" | "gone"; // ended, or stopped
+  | "merged" | "kept" | "asks" | "conflict" | "failed" | "gone" | "undone"; // ended, or stopped
 /** `you` waits for the operator, `hold` for something that comes by itself (a reset, a machine, a lock). */
 export type Mood = "rest" | "hold" | "run" | "review" | "you" | "bad" | "ok";
 /** `step` is the index in `STEPS`: -1 before the first, 5 after the last. `mine`: the operator can settle it now. */
@@ -51,10 +51,12 @@ export function phase(task: Task, inbox: InboxItem[] = []): Phase {
     case "NEEDS_DECISION": return say("asks", stoppedAt, mine ? "you" : "review");
     case "MERGE_CONFLICT": return say("conflict", 4, "bad");
     case "FAILED_EXHAUSTED": return say("failed", stoppedAt, "bad");
-    default: return say("gone", -1, "rest");
+    default: return say(isUndone(task) ? "undone" : "gone", -1, "rest");
   }
 }
 
+/** Its change was taken out of the project again and nobody has started it since. */
+export const isUndone = (task: { status: string; undo?: unknown }): boolean => task.status === "CANCELLED" && Boolean(task.undo);
 export const isGone = (task: Task): boolean => ["CANCELLED", "DROPPED"].includes(task.status) || Boolean(task.archived_at);
 
 export interface Told { task: Task; phase: Phase }
@@ -180,7 +182,7 @@ export function batch(runs: Run[], inbox: InboxItem[]): Batch {
   };
 }
 
-export type Kind = "handover" | "handin" | "back" | "retry" | "merged" | "kept" | "failed" | "stopped" | "cancelled" | "batchDone" | "batchStopped" | "batchPaused";
+export type Kind = "handover" | "handin" | "back" | "retry" | "merged" | "kept" | "failed" | "stopped" | "cancelled" | "undone" | "batchDone" | "batchStopped" | "batchPaused";
 /** Something that happened between two readings. */
 export interface Change { key: string; kind: Kind; agent: string | null; task: Task | null; run: Run }
 
@@ -196,7 +198,7 @@ function change(was: Task | undefined, now: Task): Kind | null {
     case "ACCEPTED": return was.status === "ACCEPTED" ? null : mergesNothing(now) ? "kept" : "merged";
     case "FAILED_EXHAUSTED": return "failed";
     case "NEEDS_DECISION": case "MERGE_CONFLICT": return "stopped";
-    case "CANCELLED": case "DROPPED": return "cancelled";
+    case "CANCELLED": case "DROPPED": return isUndone(now) ? "undone" : "cancelled";
     case "IN_REVIEW": return "handin";
     default:
       if (again) {

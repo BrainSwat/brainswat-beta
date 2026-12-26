@@ -28,7 +28,7 @@ The file holds versions, the state of each computer's agents, the IDs and exit c
 
 | Symptom | What to do |
 | --- | --- |
-| Another computer or a phone cannot open it at all | By default BrainSwat answers only its own computer. See [Use it from your phone or from elsewhere](remote-access.md); to add a computer that does work, see [Add another computer](add-a-machine.md) |
+| Another computer or a phone cannot open it at all | By default BrainSwat answers only its own computer. A phone has to be [added](remote-access.md#open-it-on-your-phone) first; for a browser elsewhere, see [Open it by address](remote-access.md#open-it-by-address); to add a computer that does work, see [Add another computer](add-a-machine.md) |
 | "Sign in" asks for a token | Run `bswat login` on the computer that runs BrainSwat and paste the token |
 | "Wrong token" | Copy it again, all of it. If you run several BrainSwats on that computer, give `bswat login` the `--name` or `--data-dir` of this one |
 | "The code has expired." | Click "Make another". A code works once and for a few minutes |
@@ -86,7 +86,7 @@ The file holds versions, the state of each computer's agents, the IDs and exit c
 | --- | --- |
 | "This project has no orchestrator" | Click "Let … plan" above the message box, or click an agent's card and switch on "Orchestrates too" |
 | "The orchestrator stopped" | The reason stands below it. If its sign-in was not accepted, click "Sign in again", or correct the key in CC Switch or the agent's own program, then "Resume". Otherwise fix the cause and click "Wake the orchestrator" |
-| "The orchestrator is out of quota" | It goes on at the reset. Choose another model on its card to go on sooner, or another orchestrator for the conversation once the batch is done |
+| "The orchestrator is out of quota" | It goes on at the reset, or as soon as a new reading shows quota, for example after you bought more. To go on at once, open its card and click "try now" or choose another model, or another orchestrator for the conversation once the batch is done |
 | "Its last turn failed; it tries again soon" | Nothing yet. After three failures in a row it stops and tells you why |
 | It says it cannot hand out new tasks | Its copy of the code was not ready: see [Which code it reads](brain-and-autonomy.md#which-code-it-reads) |
 | Its folder is not trusted | Run `claude` in that folder once and accept the question, then "Wake the orchestrator" |

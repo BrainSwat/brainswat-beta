@@ -19,8 +19,9 @@ from ma_core import tailnet, tailnet_install
 MSI = b"the installer" * 1000
 NAME = "tailscale-setup-1.2.3-amd64.msi"
 PROGRAM = r"C:\Program Files (x86)\BrainSwat & co\python.exe"
-OURS = (f"v2.30|Action=Allow|Active=TRUE|Dir=In|Protocol=6|LPort2_10=47610-47613|RA4=100.64.0.0/255.192.0.0|App={PROGRAM}"
-        f"|Name={tailnet_install.RULE}|")
+OURS = (f"v2.30|Action=Allow|Active=TRUE|Dir=In|Protocol=6|LPort2_10=47610-47613|LPort2_10=47620-47623|RA4=100.64.0.0/255.192.0.0"
+        f"|App={PROGRAM}|Name={tailnet_install.RULE}|")
+OLDER = OURS.replace("LPort2_10=47620-47623|", "")  # as written before phones had an entrance
 BLOCK = f"v2.30|Action=Block|Active=TRUE|Dir=In|Protocol=6|Profile=Public|App={PROGRAM.upper()}|Name=Python|Desc=Python|"
 
 
@@ -47,7 +48,7 @@ class Windows:
         for name, value in {
             "_windows": lambda: True, "_machine": lambda: "amd64", "_system_folder": lambda: r"C:\Windows\system32",
             "_program_path": lambda: PROGRAM, "_signature": lambda file: self.signature, "_run_elevated": self.run,
-            "_rules": lambda: [tailnet_install._parse(rule) for rule in self.rules], "_firewall": "missing", "_jobs": {},
+            "_rules": lambda: [tailnet_install._parse(rule) for rule in self.rules], "_firewall": dict.fromkeys(tailnet_install._firewall, "missing"), "_jobs": {},
         }.items():
             monkeypatch.setattr(tailnet_install, name, value)
 
@@ -81,7 +82,7 @@ def test_one_prompt_sets_the_rule_and_installs_the_checked_file(windows):
     assert arguments.startswith('/d /e:on /v:off /s /c "') and arguments.endswith('& exit"')
     deleted, added, installed, _ = arguments.replace("BrainSwat & co", "BrainSwat").split(" & ")
     assert 'delete rule name="BrainSwat (Tailscale)"' in deleted
-    assert "action=allow protocol=TCP localport=47610-47613 remoteip=100.64.0.0/10" in added
+    assert "action=allow protocol=TCP localport=47610-47613,47620-47623 remoteip=100.64.0.0/10" in added
     # Last, because the exit code of the step is the one of its last command.
     assert installed.startswith(r'start "" /wait "C:\Windows\system32\msiexec.exe" /i "') and NAME in installed
     assert not list(windows.folder.glob("tools/*"))
@@ -141,6 +142,12 @@ def test_with_tailscale_there_only_the_rule_is_set_and_the_answer_is_read_from_w
 ])
 def test_the_rule_counts_only_as_written_and_unblocked(rules, found):
     assert tailnet_install._judge([tailnet_install._parse(rule) for rule in rules], PROGRAM) == found
+
+
+def test_an_older_rule_still_does_for_pairing_and_not_for_phones(windows):
+    windows.rules = [OLDER]
+    assert tailnet_install.check_firewall(windows.folder) == "ok"
+    assert tailnet_install.firewall(windows.folder, (47620, 47621, 47622, 47623)) == "missing"
 
 
 def test_only_block_rules_of_this_program_are_removed_and_their_names_cannot_add_a_command(windows):

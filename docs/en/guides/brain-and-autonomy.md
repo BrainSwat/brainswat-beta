@@ -73,19 +73,21 @@ Click the project's card, then "Settings":
 
 ## What it remembers
 
-What you say in a conversation can be lost when a long conversation is compacted. What should stay goes into its memory: the project's card → "Settings" → "What the orchestrator remembers".
+What you say in a conversation can be lost when a long conversation is compacted. What should stay goes into its memory: click "Memory" in the sidebar.
 
 - **This project:** rules and lessons of this project. You write them, and so does the orchestrator when you state a rule that should hold from now on, or when it learns something that changes what it does next time. It tells you when it does.
 - **Every project:** how you want it to work, for example "do not wait idly for results". Only you put notes here.
 
-Where the two disagree, the project's note wins. You can edit and delete every note and move it with "Use in every project" and "Only this project". A note you wrote or edited is not changed by the orchestrator.
+Where the two disagree, the project's note wins. Click a note to change it. Drag it to the other column, or use its ⋯ menu, to move or delete it; "Undo" right afterwards brings it back as it was. A note you wrote or edited is not changed by the orchestrator.
+
+A note of the orchestrator says which conversation it comes from; click to open that. When it thinks a note holds everywhere it can only suggest so: the number of suggestions shows beside "Memory" in the sidebar, and you answer "Agree" or "No". What you change is what the orchestrator reads the next time it starts on something.
 
 There is room for 10 notes for every project and 12 for each project, 200 characters each, because the orchestrator reads all of them every time. The other agents do not read them; what a task needs is written into the task.
 
 ## Use less quota
 
 - **When an agent runs out:** choose in the project's "Settings". "Ask me" (the default) lets you hand the task to someone else; without an answer it goes on after the reset. "Give the task to a free agent" does that by itself when the wait is over half an hour. "Wait for the reset" does neither.
-- **When the orchestrator runs out:** it waits for the reset and goes on by itself; nothing is lost. Choose another model on its card, and it tries again at once.
+- **When the orchestrator runs out:** it waits for the reset and goes on by itself; nothing is lost. If its quota comes back early or you buy more, it goes on once that is read. Open its card and click "try now", or choose another model, and it tries again at once.
 - **Less effort for simple tasks:** a switch on the orchestrator's card, off by default. The orchestrator may then give simple tasks a lower effort. Never more than the agent's own setting, and the model stays the same. A task that is sent back runs with the agent's own effort again. A lower effort can mean more rework, so look after a while whether it pays.
 - **One account on several computers:** give those agents the same "Name of its account" (on the card, under "Advanced"). Their quota then counts as one, and tasks are not moved between them when it is used up.
 

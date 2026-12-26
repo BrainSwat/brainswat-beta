@@ -72,6 +72,19 @@ class InstructionDelivery:
     reason: str
 
 
+def exclude_from_git(directory: Path, entry: str) -> None:
+    """Add a line to the `info/exclude` of the repository of `directory`, which all its worktrees share."""
+    exclude_rel = _git(directory, "rev-parse", "--git-path", "info/exclude").stdout.strip()
+    if not exclude_rel:
+        raise LookupError("could not locate the repository's info/exclude")
+    exclude = Path(exclude_rel) if Path(exclude_rel).is_absolute() else directory / exclude_rel
+    existing = exclude.read_text(encoding="utf-8") if exclude.is_file() else ""
+    if entry not in existing.splitlines():
+        exclude.parent.mkdir(parents=True, exist_ok=True)
+        prefix = "" if not existing or existing.endswith("\n") else "\n"
+        exclude.write_text(f"{existing}{prefix}{entry}\n", encoding="utf-8")
+
+
 def write_instruction_file(directory: Path, filename: str, markdown: str, *, git_required: bool = False) -> InstructionDelivery:
     """Write the managed topology block into `directory/filename` without ever touching a checked-in file.
 
@@ -96,16 +109,10 @@ def write_instruction_file(directory: Path, filename: str, markdown: str, *, git
             return InstructionDelivery(False, None, f"git ls-files failed: {tracked.stderr.strip()}")
         if tracked.stdout.strip("\0"):
             return InstructionDelivery(False, None, f"{filename} is checked into the repository; not modified")
-        exclude_rel = _git(directory, "rev-parse", "--git-path", "info/exclude").stdout.strip()
-        if not exclude_rel:
-            return InstructionDelivery(False, None, "could not locate the repository's info/exclude")
-        exclude = Path(exclude_rel) if Path(exclude_rel).is_absolute() else directory / exclude_rel
-        entry = f"/{filename}"
-        existing = exclude.read_text(encoding="utf-8") if exclude.is_file() else ""
-        if entry not in existing.splitlines():
-            exclude.parent.mkdir(parents=True, exist_ok=True)
-            prefix = "" if not existing or existing.endswith("\n") else "\n"
-            exclude.write_text(f"{existing}{prefix}{entry}\n", encoding="utf-8")
+        try:
+            exclude_from_git(directory, f"/{filename}")
+        except LookupError as exc:
+            return InstructionDelivery(False, None, str(exc))
     elif git_required:
         return InstructionDelivery(False, None, f"{directory} is not a git checkout")
     current = target.read_text(encoding="utf-8") if target.is_file() else ""

@@ -104,6 +104,7 @@ Agents and check commands run on your computer with your user's rights, and the 
 | [One project, code from several places](docs/en/guides/several-places.md) | Several repositories and folders, delivered together |
 | [GitHub and other Git hosts](docs/en/guides/connect-github.md) | Open repositories, deliver pull requests |
 | [Look at files](docs/en/guides/preview-files.md) | Pictures, documents, web pages and Office files |
+| [Skills](docs/en/guides/skills.md) | Teach agents one kind of work, and choose who gets it |
 | [Scheduled work](docs/en/guides/scheduled-runs.md) | Start work at a set time |
 | [Try several approaches](docs/en/guides/explorations.md) | Agents work on the same task in different ways; you merge the one you pick |
 | [Servers and containers](docs/en/guides/environments.md) | Let agents run commands on SSH hosts, in Docker and WSL |

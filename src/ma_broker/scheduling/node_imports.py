@@ -130,6 +130,7 @@ class NodeImportsMixin:
         ).fetchone()
         if project is None or not project["integration_commit"]:
             raise StateConflictError(f"Project '{project_id}' has no code to take back")
+        self.require_no_open_undo(project_id)
         for row in conn.execute(
             "SELECT payload_json FROM node_diagnostics WHERE kind = 'export_to_node' AND status IN ('PENDING', 'RUNNING')"
         ).fetchall():

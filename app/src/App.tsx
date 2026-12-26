@@ -21,13 +21,20 @@ import { TaskDialog } from "./TaskDialog";
 import { OpenFile, type Source } from "./Files";
 import { Conversations, Elsewhere, Logo, Side, moreEntries, projectEntries, settings, waitsFor, type Ways } from "./Side";
 import { SIGNED_OUT, api, q } from "./api";
+import { PHONE, SHELL, useDots } from "./frame";
+import { Removed } from "./Phone";
+import { onTheComputer } from "./phoneText";
 import { nameOf } from "./fileKind";
 import { T, lang, watchLang } from "./i18n";
 import { storedTheme, watchTheme } from "./Theme";
 import { asked, firstProject, likely, openProjects, toWindow, useOpenProjects, useWindow } from "./windows";
 import { asksBack } from "./flow";
 import { RUNNING, itemsFor, openRuns, plansNow } from "./model";
-import { CANVAS, DELIVER, close, compare, fileTab, isOpen, isTwo, join, open as put, pin, reviewTab, show, split, tabsOf, type Layout, type Tab } from "./tabs";
+import { MemoryPage } from "./Memory";
+import { SkillsPage } from "./Skills";
+import { Search } from "./Search";
+import type { Sought } from "./found";
+import { CANVAS, DELIVER, MEMORY, SKILLS, close, compare, fileTab, isOpen, isTwo, join, open as put, pin, reviewTab, show, split, tabsOf, type Layout, type Tab } from "./tabs";
 import { plainTitle } from "./taskTalk";
 import type { Conversation, Team } from "./types";
 import { Dialog, Icon, useAct, useSay } from "./ui";
@@ -38,6 +45,7 @@ import { MIDDLE, SIDE, TALK, pageClass, roomForTwo, useWidth } from "./width";
 import { useTabs } from "./useTabs";
 import { placeOf } from "./drafts";
 import { hasDraft } from "./useDraft";
+import { hasFiles } from "./useFiles";
 import { canvasOf, comeBack, entityOf, openOn, useWorkspace, type Opened } from "./workspace";
 import { Menu, Tip, isCovered } from "./controls";
 import { Taken } from "./Taken";
@@ -52,6 +60,9 @@ function Reopen({ small, waits, open }: { small: boolean; waits: boolean; open: 
   const word = waits ? T("展开对话，有事等你", "Show the conversation: something waits for you") : T("展开对话", "Show the conversation");
   return <span id="open"><Tip text={small ? word : `${word}  Ctrl Alt B`}><button type="button" className={small ? "" : "ghost only"} aria-label={word} onClick={open}><Icon name={small ? "chat" : "unfold"} />{small && T("对话", "Chat")}</button></Tip>{waits && <State is="you" size={14} />}</span>;
 }
+
+/** Something is typed or added in the box of a new conversation. */
+const begun = (projectId: string) => hasDraft(placeOf(projectId, null)) || hasFiles(placeOf(projectId, null));
 
 export function App() {
   useSyncExternalStore(watchLang, () => lang);
@@ -82,7 +93,8 @@ export function App() {
   const [layout, setTabs] = useTabs(projectId);
   const column = mode !== "off" || selected !== null ? talkW : 0;
   const makesWay = !insists && (width < 1500 || !roomForTwo(width, sideW, column));
-  const tight = small || !roomForTwo(width, away || makesWay ? SIDE.rail : sideW, column);
+  const side = useDots() ? { ...SIDE, rail: 88 } : SIDE;
+  const tight = small || !roomForTwo(width, away || makesWay ? side.rail : sideW, column);
   const seen = tight ? join(layout) : layout, two = isTwo(seen);
   const shut = away || (two && makesWay);
   const apart = isTwo(layout);
@@ -99,6 +111,8 @@ export function App() {
     return () => window.removeEventListener(ARRIVED, look);
   }, []);
   const [machines, setMachines] = useState(false);
+  const [searching, setSearching] = useState(false);
+  const [sought, setSought] = useState<Sought | null>(null);
   const [feedback, setFeedback] = useState(false);
   const [shelf, setShelf] = useState(false);
   const [links, setLinks] = useState<"all" | "tailscale" | null>(null);
@@ -151,9 +165,9 @@ export function App() {
     const { conversations: all } = await api<{ conversations: Conversation[] }>(`/api/live/conversations?project_id=${q(projectId)}`);
     if (here.current === projectId) setHeard((old) => keep(old, { projectId, all })); // an answer about the project left meanwhile is dropped
   }, [projectId]);
-  useEffect(() => { here.current = projectId; setSelected(null); setTask(null); if (projectId) setOpened((now) => comeBack(now, projectId, hasDraft(placeOf(projectId, null)))); }, [projectId]);
+  useEffect(() => { here.current = projectId; setSelected(null); setTask(null); if (projectId) setOpened((now) => comeBack(now, projectId, begun(projectId))); }, [projectId]);
   useEffect(() => { void reload().catch(() => undefined); }, [reload, tick]);
-  useEffect(() => { if (projectId && conversations) setOpened((now) => openOn(now, projectId, conversations, hasDraft(placeOf(projectId, null)))); }, [projectId, conversations]);
+  useEffect(() => { if (projectId && conversations) setOpened((now) => openOn(now, projectId, conversations, begun(projectId))); }, [projectId, conversations]);
 
   useEffect(() => sessionStorage.setItem("bswat-opened", JSON.stringify(opened)), [opened]);
   // The page shows one project; what waits in another must not go unseen.
@@ -188,6 +202,7 @@ export function App() {
     const key = (e: KeyboardEvent) => {
       if (isCovered()) return;
       const ctrl = (e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey;
+      if (ctrl && e.key === "k" && projectId) { e.preventDefault(); setSearching(true); }
       if (ctrl && e.key === "b") { e.preventDefault(); setShut(!shut); }
       if (e.ctrlKey && e.altKey && !e.shiftKey && e.code === "KeyB") { e.preventDefault(); setSelected(null); setMode((now) => (now === "off" ? "side" : "off")); }
       if (ctrl && e.key === "e") { e.preventDefault(); setSelected(null); setMode((now) => (now === "full" ? "side" : "full")); }
@@ -196,30 +211,34 @@ export function App() {
     };
     window.addEventListener("keydown", key, true); // before what lies above the page closes on the same key
     return () => window.removeEventListener("keydown", key, true);
-  }, [selected, mode, shut, tight, layout, setTabs]);
+  }, [selected, mode, shut, tight, layout, setTabs, projectId]);
 
   const report = feedback && <Feedback ws={ws} onClose={() => setFeedback(false)} />;
   const signIn = signedOut && <SignIn onDone={() => { setSignedOut(false); void refresh(); }} />;
-  if (!ws) return <div id="app" className="bareapp"><main className="bare">{error ? <div className="start"><b>{T("连不上 BrainSwat", "BrainSwat does not answer")}</b><p className="h">{error}</p><div className="acts"><button onClick={() => setFeedback(true)}>{T("反馈问题", "Report a problem")}</button></div></div> : null}</main>{signIn}{report}</div>;
+  if (PHONE && signedOut) return <div id="app" className="bareapp"><Removed /></div>;
+  if (!ws) return <div id="app" className="bareapp"><main className="bare">{error ? <div className="start"><b>{T("连不上 BrainSwat", "BrainSwat does not answer")}</b><p className="h">{error}</p>{!PHONE && <div className="acts"><button onClick={() => setFeedback(true)}>{T("反馈问题", "Report a problem")}</button></div>}</div> : null}</main>{signIn}{report}</div>;
 
   const inbox = ws.inbox;
   const lost = !linked || error !== null; // what is on screen may be old: no "all quiet" beside it
   const working = new Set(open.flatMap((r) => r.tasks).filter((t) => RUNNING.includes(t.status)).map((t) => t.target_agent)).size;
   const first = inbox[0] ?? null;
   // What on screen asks for a decision: one of them has the orange button, the one used last where there are two.
-  const settles = (t: Tab) => t.kind === "deliver" || (t.kind === "review" && inbox.some((i) => i.task_id === t.task));
+  const asks = inbox.filter((i) => i.kind === "memory_suggestion").length;
+  const settles = (t: Tab) => t.kind === "deliver" || (t.kind === "memory" && asks > 0) || (t.kind === "review" && inbox.some((i) => i.task_id === t.task));
   const front = fronts[seen.focus]!;
   const lead = settles(front) ? front : fronts.find(settles);
+  const openSkills = () => { setSelected(null); uncover(); setTabs((l) => put(l, SKILLS)); };
+  const openMemory = () => { setSelected(null); uncover(); setTabs((l) => put(l, MEMORY)); };
   const desk: Desk | null = projectId ? {
-    ws, projectId, entities, refresh, openTask: setTask, reviewing: new Set(fronts.flatMap((t) => (t.kind === "review" ? [t.task] : t.kind === "deliver" ? [BATCH] : []))),
+    ws, projectId, entities, refresh, unsent: Boolean(delivery.waiting), openTask: setTask, reviewing: new Set(fronts.flatMap((t) => (t.kind === "review" ? [t.task] : t.kind === "deliver" ? [BATCH] : []))),
     seeChanges: (id) => { setTask(null); setSelected(null); uncover(); setTabs((l) => put(l, reviewTab(id))); }, settled: (id) => setTabs((l) => settle(l, reviewTab(id).id)),
     browse: () => { setFiles(true); if (small) setSelected(null); else if (shut) setShut(false); }, openMachines: () => setMachines(true), openTailscale: () => setLinks("tailscale"),
-    openChat: (id) => { if (id) setCurrent(id); setMode((m) => (m === "off" ? "side" : m)); },
+    openChat: (id) => { if (id) setCurrent(id); if (small) setTabs((l) => show(l, CANVAS.id)); setMode((m) => (m === "off" ? "side" : m)); }, openMemory,
   } : null;
   const asking = open.find((run) => asksBack(run, ws.brains));
   const showNeed = () => {
     const talk = !first && asking && conversations?.find((c) => c.run_ids.includes(asking.run_id));
-    if (talk) { setCurrent(talk.conversation_id); setMode((m) => (m === "off" ? "side" : m)); }
+    if (talk) { if (small) setTabs((l) => show(l, CANVAS.id)); setCurrent(talk.conversation_id); setMode((m) => (m === "off" ? "side" : m)); }
     if (first?.kind === "tailnet_request") { setLinks("tailscale"); return; } // it belongs to no card and to no conversation
     if (!first) return;
     if (mode === "full") setMode("side");
@@ -240,10 +259,18 @@ export function App() {
   const talks = (conversations ?? []).filter((c) => !c.legacy);
   const need = inbox.length ? { text: waitsFor(inbox.length), go: showNeed } : asking && !working ? { text: T("规划者在等你回话", "The orchestrator waits for your answer"), go: showNeed } : null;
   const ways: Ways = {
-    projects: projects.map((p) => ({ id: p.project_id, name: p.name, waits: p.project_id === projectId ? 0 : totals[p.project_id] ?? 0, open: p.project_id !== projectId && (others?.has(p.project_id) ?? false) })), here: projectId, choose, look: lookAround, apart: small ? undefined : leap, openProject: () => setOpening(true), shelf: archived.length ? () => setShelf(true) : undefined,
-    files: desk && board ? () => setFiles((now) => !now) : undefined, machines: () => setMachines(true), online: ws.nodes.filter((n) => n.node_status === "ONLINE").length, connections: () => setLinks("all"), report: () => setFeedback(true), notices,
+    projects: projects.map((p) => ({ id: p.project_id, name: p.name, waits: p.project_id === projectId ? 0 : totals[p.project_id] ?? 0, open: p.project_id !== projectId && (others?.has(p.project_id) ?? false) })), here: projectId, choose, look: lookAround, apart: small || PHONE ? undefined : leap, openProject: () => setOpening(true), shelf: archived.length && !PHONE ? () => setShelf(true) : undefined,
+    search: () => setSearching(true), files: desk && board ? () => setFiles((now) => !now) : undefined, memory: desk && board && !PHONE ? { open: openMemory, on: front.kind === "memory", asks } : undefined, skills: desk && board && !PHONE ? { open: openSkills, on: front.kind === "skills" } : undefined, machines: () => setMachines(true), online: ws.nodes.filter((n) => n.node_status === "ONLINE").length, connections: () => setLinks("all"), report: () => setFeedback(true), notices,
   };
-  const talkTo = (id: string | null) => { if (!id) setTabs((l) => show(l, CANVAS.id)); setInside(null); setCurrent(id); setSelected(null); setMode((m) => (m === "off" ? "side" : m)); };
+  const talkTo = (id: string | null) => { if (!id || small) setTabs((l) => show(l, CANVAS.id)); /* on a phone any other tab lies over the conversation */ setInside(null); setCurrent(id); setSelected(null); setMode((m) => (m === "off" ? "side" : m)); };
+  /** To a conversation that may be in another project. */
+  const goTo = ({ project_id: id, conversation_id: talk }: { project_id: string; conversation_id: string }) => {
+    if (id === projectId) return talkTo(talk);
+    if (!projects.some((p) => p.project_id === id)) return say(T("那个项目已经归档了，先把它放回来", "That project is archived. Put it back first"));
+    setOpened((now) => ({ ...now, [id]: talk }));
+    setMode((m) => (m === "off" ? "side" : m));
+    choose(id);
+  };
   const begin = Boolean(board && planner && !current && !small && mode === "side" && canvasSeen && !two); // nothing is open: the box to write in stands in the middle
   // The conversation, or a card's settings, takes the right side of the window; under a conversation that covers all, nothing moves.
   const right = !small && (selected || (mode !== "off" && !begin)) ? talkW : 0;
@@ -251,6 +278,8 @@ export function App() {
   const faceOf = (t: Tab): Face => {
     if (t.kind === "canvas") return { name: T("画布", "Canvas"), icon: <Icon name="canvas" size={14} /> };
     if (t.kind === "deliver") return { name: delivery.hand?.title ?? T("交付", "Deliver"), icon: <Icon name="diff" size={14} /> };
+    if (t.kind === "memory") return { name: T("记忆", "Memory"), icon: <Icon name="notes" size={14} /> };
+    if (t.kind === "skills") return { name: T("技能", "Skills"), icon: <Icon name="skills" size={14} /> };
     if (t.kind === "review") { const title = titleOf(t.task); return { name: title ? T(`改动：${title}`, `Changes: ${title}`) : T("改动", "Changes"), icon: <Icon name="diff" size={14} />, title }; }
     const title = t.source.taskId && titleOf(t.source.taskId);
     return { name: nameOf(t.source.path), icon: <FileIcon path={t.source.path} />, note: t.was && T("改动前", "before"), title: [t.source.path, title && T(`「${title}」交回的那一版`, `as handed in by “${title}”`)].filter(Boolean).join("\n") };
@@ -262,18 +291,18 @@ export function App() {
   const tree = desk && ((onOpen: (source: Source, keep: boolean) => void) => <FileTree projectId={desk.projectId} stamp={commit ?? ""} on={front.kind === "file" ? front.source : null} changed={changed} onOpen={onOpen} />);
   const word = lost ? T("连接断开，正在重连", "Connection lost, reconnecting") : null;
   const quits = ws.snap.winding_down && !lost && <div className="banner"><State is="wait" /><span>{T("做完手头的就退出，不再开始新任务", "Quits when the running work is done; nothing new starts")}</span>
-    <button type="button" className="link" onClick={() => void act(async () => { await api("/api/live/app/winding-down", "POST", { on: false }); await refresh(); })}>{T("不退出了", "Keep running")}</button></div>;
+    {!PHONE && <button type="button" className="link" onClick={() => void act(async () => { await api("/api/live/app/winding-down", "POST", { on: false }); await refresh(); })}>{T("不退出了", "Keep running")}</button>}</div>;
 
   return (<OpenFile.Provider value={openFile}>
     <div id="app" className={pageClass(shut, small, Boolean(project))}>
       {project && (small ? <header>
         <Menu onOpen={lookAround} trigger={<button type="button" className="nav proj"><Logo /><span>{project.name}</span>{elsewhere > 0 && <Elsewhere n={elsewhere} />}<Icon name="updown" size={14} /></button>} entries={projectEntries(ways)} />
-        {need && <button type="button" className="needs" onClick={need.go}><State is="you" />{need.text}</button>}
+        {need && <button type="button" className="needs" onClick={need.go}><State is="you" /><span>{need.text}</span></button>}
         <Menu align="end" trigger={<button type="button" className="ghost only" aria-label={T("更多", "More")}><Icon name="more" /></button>} onOpen={ways.notices?.look} below={settings(ways)} entries={[
-          ways.files ? { id: "files", label: T("文件", "Files"), icon: <Icon name="file" />, onPick: ways.files } : false, { id: "machines", label: T("电脑", "Computers"), icon: <Icon name="machine" />, onPick: ways.machines },
-          { id: "links", label: T("连接", "Connections"), icon: <Icon name="link" />, onPick: ways.connections }, "-", ...moreEntries(ways)]} />
+          { id: "search", label: T("搜索", "Search"), icon: <Icon name="search" />, onPick: ways.search }, ways.files ? { id: "files", label: T("文件", "Files"), icon: <Icon name="file" />, onPick: ways.files } : false, ways.memory ? { id: "memory", label: T("记忆", "Memory"), icon: <Icon name="notes" />, end: asks > 0 && <State is="you" word={waitsFor(asks)} />, onPick: ways.memory.open } : false, ways.skills ? { id: "skills", label: T("技能", "Skills"), icon: <Icon name="skills" />, onPick: ways.skills.open } : false, { id: "machines", label: T("电脑", "Computers"), icon: <Icon name="machine" />, onPick: ways.machines },
+          !PHONE && { id: "links", label: T("连接", "Connections"), icon: <Icon name="link" />, onPick: ways.connections }, "-", ...moreEntries(ways)]} />
       </header> : null)}
-      <Slide name="side" edge="left" limits={SIDE} width={sideW} open={!shut} label={T("侧栏的宽度", "Width of the sidebar")} restMin={MIDDLE + TALK.min + 8} onReset={() => { setSideW(null); setShut(false); }}
+      <Slide name="side" edge="left" limits={side} width={sideW} open={!shut} label={T("侧栏的宽度", "Width of the sidebar")} restMin={MIDDLE + TALK.min + 8} onReset={() => { setSideW(null); setShut(false); }}
         onEnd={(open, px) => { if (px) setSideW(px); if (open === shut) setShut(!open); }} column={project !== undefined && !small && ((folded, turning) =>
           <Side ways={ways} name={project.name} elsewhere={elsewhere} shut={folded} turning={turning} setShut={setShut} files={files && board && tree ? { tree: () => tree(openFile), close: () => setFiles(false) } : null} popup={board && tree && (() => tree(openFile))} fresh={!current} onNew={() => talkTo(null)} need={need}>
         {desk && <Conversations all={talks} current={current} pick={talkTo} desk={desk} reload={reload} child={child} openChild={(id) => { openChild(id); setSelected(null); setMode((m) => (m === "off" ? "side" : m)); }} />}</Side>)}>
@@ -285,20 +314,24 @@ export function App() {
           <Middle key={projectId} layout={layout} seen={seen} set={setTabs} tight={tight} face={faceOf} inert={mode === "full"} waits={inbox.length || delivery.waiting ? "you" : open.length ? "run" : null}
             stays={(id) => id === DELIVER.id && Boolean(delivery.hand?.going)}>{(t) => t.kind === "canvas"
               ? <Canvas board={board} desk={desk} selected={selected} onSelect={setSelected} phone={small} hidden={mode === "full" || !canvasSeen} events={events} lights={!inTalk}
-                covered={{ bottom: small && mode === "side" ? window.innerHeight * 0.5 : small ? 0 : 44, top: begin ? tall + 40 : 0 }} several={delivery.several} delivery={delivery.button(false)} deliver={delivery.waiting} plain={begin} />
+                covered={{ bottom: small && mode === "side" ? window.innerHeight * 0.5 : small ? 0 : 44, top: begin ? tall + 40 : SHELL && !small && tabsOf(seen).length < 2 ? 24 : 0 }} several={delivery.several} delivery={delivery.button(false)} deliver={delivery.waiting} plain={begin} />
               : t.kind === "review" ? <TaskReview taskId={t.task} desk={desk} tick={tick} lead={lead === t} onGone={() => setTabs((l) => close(l, t.id))} onDetails={() => setTask(t.task)} />
+                : t.kind === "memory" ? <MemoryPage here={project?.name ?? ""} desk={desk} lead={lead === t} openTalk={goTo} />
+                : t.kind === "skills" ? <SkillsPage desk={desk} dialog={ws.snap.folder_dialog === true} />
                 : t.kind === "deliver" ? delivery.hand && <BatchReview hand={delivery.hand} desk={desk} lead={lead === t} />
                   : <FileView source={t.source} was={t.was} diff={t.source.taskId ? undefined : changed.get(t.source.path)} stamp={t.source.taskId ? "" : commit ?? ""} from={(t.source.taskId && titleOf(t.source.taskId)) || undefined} acts={{ ...acts, open: (to) => { setTabs((l) => pin(l, t.id)); openFile(to); } }} />}</Middle></Slide>
           {mode === "off" && !selected && <Reopen small={small} waits={inbox.length > 0 || Boolean(delivery.waiting)} open={() => setMode("side")} />}
           <Chat desk={desk} tick={tick} events={events} lit={inTalk} mode={over === null ? mode : over ? "full" : "side"} setMode={setMode} planners={planners} canvasId={board.id} start={begin} small={small} child={child} openChild={openChild}
-            conversations={talks} current={current} setCurrent={setCurrent} reload={reload}
+            sought={sought} onSought={() => setSought(null)} conversations={talks} current={current} setCurrent={setCurrent} reload={reload}
             mention={mention} onMentioned={() => setMention(null)} primaryItem={lead ? null : first} delivery={delivery.waiting && !begin ? desk.reviewing.has(BATCH) ? <Reviewing /> : delivery.button(!first && !lead) : null} delivered={delivery.delivered} settling={fresh === projectId} onTall={setTall} />
           <Panel entity={entity} desk={desk} onClose={() => setSelected(null)} delivery={delivery.button(false)} />
         </>}
-        {team && <TeamSetup key={projectId} projectId={projectId} over={board !== null} auto={fresh === projectId} nodes={ws.nodes} refresh={refresh} teams={teams} onCopied={setCopied} onReady={refresh} />}
-        {!projects.length && <><div className="welcome"><Logo /><h1>{T("打开一个项目", "Open a project")}</h1><p>{T("几个 Agent 一起改它的代码，每一步都看得见，你点头才交付。", "Several agents work on its code together. You see every step, and nothing is delivered without you.")}</p></div>{newProject}<button className="more shelf" onClick={() => setLinks("tailscale")}>{T("只让这台电脑帮别的电脑干活", "Only have this computer work for another one")}</button>{archived.length > 0 && <button className="more shelf" onClick={() => setShelf(true)}>{T("已归档的项目", "Archived projects")}</button>}</>}
+        {team && PHONE && <div className="start"><b>{T("这个项目的 Agent 还没有设置好", "The agents of this project are not set up yet")}</b><p className="h">{onTheComputer()}</p></div>}
+        {team && !PHONE && <TeamSetup key={projectId} projectId={projectId} over={board !== null} auto={fresh === projectId} nodes={ws.nodes} refresh={refresh} teams={teams} onCopied={setCopied} onReady={refresh} />}
+        {!projects.length && <><div className="welcome"><Logo /><h1>{T("打开一个项目", "Open a project")}</h1><p>{T("几个 Agent 一起改它的代码，每一步都看得见，你点头才交付。", "Several agents work on its code together. You see every step, and nothing is delivered without you.")}</p></div>{PHONE ? <p className="h">{onTheComputer()}</p> : <>{newProject}<button className="more shelf" onClick={() => setLinks("tailscale")}>{T("只让这台电脑帮别的电脑干活", "Only have this computer work for another one")}</button>{archived.length > 0 && <button className="more shelf" onClick={() => setShelf(true)}>{T("已归档的项目", "Archived projects")}</button>}</>}</>}
       </main></Slide>
       {files && small && board && tree && <Dialog title={T("文件", "Files")} onClose={() => setFiles(false)}>{tree(openFile)}</Dialog>}
+      {searching && project && <Search projectId={project.project_id} name={project.name} onClose={() => setSearching(false)} onTalk={talkTo} onSaid={(one) => { setSought(one); talkTo(one.hit.conversation_id); }} onFile={(path) => openFile({ projectId: project.project_id, ref: "integration", path })} />}
       {opening && projects.length > 0 && <Dialog title={T("打开项目", "Open a project")} onClose={() => setOpening(false)}>{newProject}</Dialog>}
       {machines && <Machines nodes={ws.nodes} snap={ws.snap} refresh={refresh} tick={tick} onTailscale={() => { setMachines(false); setLinks("tailscale"); }} onClose={() => setMachines(false)} />}
       {shelf && <Archived projects={archived} refresh={refresh} onClose={() => setShelf(false)} onBack={(id) => { setShelf(false); choose(id); }} />}

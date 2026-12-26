@@ -2,6 +2,36 @@
 
 What each release changes for people who use BrainSwat. Versions follow [PEP 440](https://peps.python.org/pep-0440/): `b` marks a beta.
 
+## 0.6.0b2
+
+BrainSwat on your phone, pictures for the orchestrator, undo of a task you approved, search, and pages for memory and skills. Upgrade every Worker together with the server; [the guide](docs/en/guides/upgrade-and-backup.md) says how, and how to go back.
+
+**The workbench**
+
+- Stopping stops the orchestrator too. "Stop batch" now ends its running turn within seconds instead of letting it think to the end at the cost of your quota. While it answers, a stop button in the place of Send ends only that answer, and the tasks go on. What it had said stays, and your next message continues in the same session. Workers on other computers have to be upgraded for it.
+- Show the orchestrator what you see: paste a screenshot into the message box, choose files with the paper clip, or drop them on the page in a browser (up to 10 a message, 20 MB each). Only the orchestrator gets them, also when it runs on another computer with a current BrainSwat, and it writes what matters into the tasks. They never enter your project. If the model is not known to see pictures, the page says so before you send.
+- Search with Ctrl+K, or "Search" in the sidebar: find a conversation by its title or by something said in it, also in archived ones, and a file by its name. Click a sentence and the conversation opens at it.
+- Memory has a page of its own, opened from the sidebar: what the orchestrator remembers for this project beside what holds in every project. Change a note by clicking it, drag it to the other side, delete it and undo that, open the conversation it came from, and answer the orchestrator's suggestions.
+- Skills have a page of their own, opened from the sidebar: add a skill from a folder or a Git address, look at its files and scripts first, and tick in one table which agents get it. It also lists the skills in the project and those already on this computer, and says who finds them. Claude Code, Codex, AGY and OpenCode can be given skills.
+- Fixed: an orchestrator whose quota was used up kept waiting for the reset its tool had named, and its card kept saying "Out of quota", also after you had bought more. It goes on as soon as a newer reading shows quota, and "try now" in its details does not wait for that.
+- Fixed: on a phone, a file or the changes of a task opened half hidden under the conversation.
+- Fixed: a long conversation sometimes stopped far above its newest entry when it was opened. It also shows long messages whole now, instead of the first 2,000 characters.
+- Fixed: on the start page, a card put down above all others jumped away and took the rest of the canvas with it.
+
+**On your phone**
+
+- Use BrainSwat on your phone, also with the Windows program. Switch it on under "Connections", "Open on your phone", and scan a code once. Follow the work, send messages and files, approve or send back, undo and deliver; settings stay on the computer. It goes over your own Tailscale, only phones you added get in, and you can remove each one. [How to](docs/en/guides/remote-access.md#open-it-on-your-phone). It has not been tried on a real phone yet.
+
+**Tasks**
+
+- Undo a task you approved, as long as it is not delivered: with the arrow on its line in the conversation, beside its name when you look at all changes before delivering, or in its details. Its change leaves BrainSwat's branch and the other tasks' changes stay; your own branches are not touched. The project's checks run first. If later work changed the same places, nothing changes and you can have an agent take it out. An undone task can be put back or done again. [How it works](docs/en/guides/verification.md#undo-a-task-you-approved).
+- A task that waits for a task of an earlier batch now starts once that one is approved. It used to wait for ever.
+
+**BrainSwat for Windows**
+
+- The window has no title bar of its own any more. The workbench reaches the top edge, with the buttons to minimise, maximise and close in its top right corner, in the colours you chose for BrainSwat. Drag the window by any empty space at the top; double-click there to maximise it. In a browser nothing changes.
+- On a small screen a new window fits between the edges; until now its right and bottom edge could lie outside.
+
 ## 0.6.0b1
 
 BrainSwat becomes an ordinary program: on Windows you install it with a double-click, open a folder, and your coding agents start working in a new workbench. Upgrade every Worker together with the server; [the guide](docs/en/guides/upgrade-and-backup.md) says how, and how to go back.

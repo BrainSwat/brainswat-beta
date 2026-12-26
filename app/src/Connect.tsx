@@ -3,7 +3,8 @@ import { api, q, useRead } from "./api";
 import { T, clock } from "./i18n";
 import { Dialog, useAct, useCopy, useSay } from "./ui";
 import { sure, Select } from "./controls";
-import { LetIn } from "./LetIn";
+import { Phones } from "./Phone";
+import { QrCode } from "./QrCode";
 import { Tailscale, useTailnet } from "./Tailnet";
 import type { MachineNode } from "./types";
 
@@ -115,31 +116,11 @@ function Tokens() {
 
 /* ---------------- phone ---------------- */
 
-type Qr = { addData: (text: string) => void; make: () => void; getModuleCount: () => number; isDark: (row: number, col: number) => boolean };
-declare global { interface Window { qrcode?: (type: number, level: string) => Qr } }
-
-function useQr(text: string | null): { path: string; size: number } | null {
-  const [ready, setReady] = useState(Boolean(window.qrcode));
-  useEffect(() => {
-    if (window.qrcode) return;
-    const script = Object.assign(document.createElement("script"), { src: "/js/vendor-qrcode.js", onload: () => setReady(true) });
-    document.head.append(script);
-  }, []);
-  if (!text || !ready || !window.qrcode) return null;
-  const code = window.qrcode(0, "M");
-  code.addData(text);
-  code.make();
-  const size = code.getModuleCount();
-  let path = "";
-  for (let y = 0; y < size; y += 1) for (let x = 0; x < size; x += 1) if (code.isDark(y, x)) path += `M${x} ${y}h1v1h-1z`;
-  return { path, size };
-}
-
+/** The older way, for a server that has an address of its own: a sign-in like that on the computer. */
 function PhoneLogin() {
   const [code, setCode] = useState<{ code_id: string; url: string; expires_at: number; base_is_loopback: boolean } | null>(null);
-  const [state, setState] = useState<"idle" | "waiting" | "used" | "expired" | "local">("idle");
+  const [state, setState] = useState<"idle" | "waiting" | "used" | "expired">("idle");
   const { busy, act } = useAct();
-  const qr = useQr(state === "waiting" && code ? code.url : null);
   useEffect(() => {
     if (state !== "waiting" || !code) return;
     const timer = setInterval(() => void api<{ status: string }>(`/api/live/mobile-login/${q(code.code_id)}`).then((r) => {
@@ -148,25 +129,18 @@ function PhoneLogin() {
     return () => clearInterval(timer);
   }, [state, code]);
   const make = () => void act(async () => {
-    try {
-      const made = await api<{ code_id: string; url: string; expires_at: number; base_is_loopback: boolean }>("/api/live/mobile-login", "POST");
-      setCode({ ...made, url: made.url.replace("/?login_code=", "/app/?login_code=") });
-      setState("waiting");
-    } catch (err) {
-      if ((err as { status?: number }).status !== 409) throw err;
-      setState("local");
-    }
+    const made = await api<{ code_id: string; url: string; expires_at: number; base_is_loopback: boolean }>("/api/live/mobile-login", "POST");
+    setCode({ ...made, url: made.url.replace("/?login_code=", "/app/?login_code=") });
+    setState("waiting");
   });
   if (state === "waiting" && code?.base_is_loopback) return <p className="h">{T("这个页面是用只在这台电脑上有效的地址打开的。换成手机能连到的地址打开它，再显示二维码。", "This page was opened at an address that works on this computer only. Open it at one your phone can reach, then show the QR code.")}</p>;
-  if (state === "local") return <LetIn says={T("现在只有这台电脑能打开这个页面。", "Only this computer can open this page now.")}
-    application={T("Windows 应用只在这台电脑上打开，手机连不上。要在手机上用，请改用命令行安装的 BrainSwat。", "The Windows application opens on this computer only; a phone cannot reach it. To use a phone, install BrainSwat from the command line instead.")} />;
   if (state === "waiting") return <>
-    {qr && <svg className="qr" viewBox={`-3 -3 ${qr.size + 6} ${qr.size + 6}`} role="img" aria-label={T("登录二维码", "Sign-in QR code")} shapeRendering="crispEdges"><rect x="-3" y="-3" width="100%" height="100%" fill="#fff" /><path d={qr.path} fill="#000" /></svg>}
+    <QrCode text={code!.url} label={T("登录二维码", "Sign-in QR code")} />
     <p className="h">{T(`用手机相机扫。只能用一次，${clock(new Date(code!.expires_at * 1000).toISOString())} 前有效。`, `Scan it with your phone's camera. It works once, until ${clock(new Date(code!.expires_at * 1000).toISOString())}.`)}</p></>;
   return <>
     {state === "used" && <div className="st ok"><i /><span>{T("手机已登录。", "The phone is signed in.")}</span></div>}
     {state === "expired" && <p className="h">{T("二维码过期了。", "The code has expired.")}</p>}
-    {state === "idle" && <p className="h">{T("在手机上看进度、批准改动。", "Follow the work and approve changes from your phone.")}</p>}
+    {state === "idle" && <p className="h">{T("手机打开这个页面现在的地址，和在电脑上一样什么都能做。", "The phone opens this page at its present address and can do everything the computer can.")}</p>}
     <div className="acts"><button disabled={busy} onClick={make}>{state === "idle" ? T("显示二维码", "Show the QR code") : T("再生成一个", "Make another")}</button></div></>;
 }
 
@@ -268,7 +242,8 @@ export function Connections({ onClose, at, tick, nodes, onMachines }: { onClose:
     <Part title="GitHub"><GitHub {...github} /></Part>
     <Part title="Tailscale" head={head}><Tailscale net={tailnet} nodes={nodes} onMachines={onMachines} /></Part>
     <Part title={T("其他 Git 网站", "Other Git hosts")}><Tokens /></Part>
-    <Part title={T("用手机打开", "Open on your phone")}><PhoneLogin /></Part>
+    <Part title={T("用手机打开", "Open on your phone")}><Phones net={tailnet} />
+      {tailnet.doc?.phones.by_address && <details><summary>{T("不用 Tailscale 应用登录", "Sign in without the Tailscale app")}</summary><PhoneLogin /></details>}</Part>
     <Part title={T("手机通知", "Phone messages")}><PhoneNotify /></Part>
     <Part title={T("Office 文件预览", "Office file preview")}><Office /></Part>
   </Dialog>;

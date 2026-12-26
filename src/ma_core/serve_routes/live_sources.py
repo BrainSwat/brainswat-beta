@@ -16,12 +16,13 @@ import asyncio
 import subprocess
 from typing import Any
 
-from fastapi import FastAPI, HTTPException, Response
+from fastapi import FastAPI, HTTPException, Request, Response
 
 from ma_broker.scheduler import BrokerScheduler, StateConflictError
 from ma_broker.scheduling.projects import _git_at
 from ma_broker.scheduling.source_items import MAIN_SOURCE
 from ma_core.messages import tr
+from ma_core.serve_routes._support import for_phone
 
 
 def register_live_source_routes(app: FastAPI, *, sched: BrokerScheduler) -> None:
@@ -90,7 +91,7 @@ def register_live_source_routes(app: FastAPI, *, sched: BrokerScheduler) -> None
         }
 
     @app.get("/api/live/projects/{project_id}/sources")
-    async def live_project_sources(project_id: str, response: Response) -> dict[str, Any]:
+    async def live_project_sources(request: Request, project_id: str, response: Response) -> dict[str, Any]:
         response.headers["Cache-Control"] = "no-store"
         project = sched.get_project(project_id)
         if not project:
@@ -101,7 +102,7 @@ def register_live_source_routes(app: FastAPI, *, sched: BrokerScheduler) -> None
             sources = [{**sched.source_view(item), "node_id": None} for item in items] or [main_source(project)]
             return {"project_id": project_id, "several": bool(items), "sources": sources}
 
-        return await asyncio.to_thread(look)
+        return for_phone(request, "sources", await asyncio.to_thread(look))
 
     @app.put("/api/live/projects/{project_id}/sources/{source_id}/github-pr")
     async def live_set_source_github_pr(project_id: str, source_id: str, body: dict[str, Any]) -> dict[str, Any]:

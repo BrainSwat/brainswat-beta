@@ -386,6 +386,8 @@ class ExecutionInvocation:
     # The permission level the Broker resolved for this task (ma_core/permission_levels.py). Empty from an older Broker
     # and for a managed Brain turn: `sandbox_mode` alone decides then, as before the levels.
     permission_level: str = ""
+    # F90: the directory of the skills this run is given (`ma_worker/skills.py`); None when there are none.
+    skills_dir: Path | None = None
 
     def __post_init__(self) -> None:
         if not self.permission_level:

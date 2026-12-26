@@ -14,7 +14,7 @@ from ma_broker.scheduler import BrokerScheduler, StateConflictError
 from ma_broker.scheduling.nodes import AccountRefreshRateLimitError
 from ma_core.config import BrokerConfig
 from ma_core.release import ReleaseUnavailable, find_release
-from ma_core.serve_routes._support import require_operator
+from ma_core.serve_routes._support import for_phone, require_operator
 from ma_core.version import build_id, package_version
 
 
@@ -51,7 +51,7 @@ def register_live_node_routes(
     app: FastAPI, *, cfg: BrokerConfig, sched: BrokerScheduler, get_embedded_node_id: Callable[[], str | None],
 ) -> None:
     @app.get("/api/live/nodes")
-    async def live_nodes() -> dict[str, Any]:
+    async def live_nodes(request: Request) -> dict[str, Any]:
         embedded_node_id = get_embedded_node_id()
         unavailable = None
         try:
@@ -73,12 +73,12 @@ def register_live_node_routes(
                 env_probe=_env_probe_summary(sched.latest_node_env_probe(node_id)),
             )
         # B82: each node carries worker_version / worker_build / version_status against these.
-        return {
+        return for_phone(request, "nodes", {
             "network_mode": cfg.network_mode,
             "broker_version": package_version(),
             "broker_build": build_id(),
             "nodes": nodes,
-        }
+        })
 
     def queue_cli(node_id: str, cli: str, kind: str, request: Request) -> dict[str, Any]:
         require_operator(app, cfg, request)
@@ -254,8 +254,8 @@ def register_live_node_routes(
         return {"node_id": node_id, "diagnostics": sched.list_node_diagnostics(node_id, limit=limit)}
 
     @app.get("/api/live/diagnostics/{diag_id}")
-    async def live_get_diagnostic(diag_id: str) -> dict[str, Any]:
+    async def live_get_diagnostic(request: Request, diag_id: str) -> dict[str, Any]:
         diag = sched.get_diagnostic(diag_id)
         if not diag:
             raise HTTPException(status_code=404, detail="Diagnostic not found")
-        return diag
+        return for_phone(request, "diagnostic", diag)

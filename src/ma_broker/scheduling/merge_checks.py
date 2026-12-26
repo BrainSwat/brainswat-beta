@@ -21,6 +21,7 @@ import uuid
 from typing import Any
 
 from ma_core.config import utc_now_iso
+from ma_broker.scheduling.common import StateConflictError
 from ma_broker.scheduling.verification import PROJECT_PREPARE_CAPABILITY
 from ma_git.integration_merger import accept_and_merge_branch, advance_branch, delete_branch
 
@@ -190,6 +191,11 @@ class MergeChecksMixin:
         git_cfg = project["config"]["git"]
         integration_branch = git_cfg.get("integration_branch", "agent/integration")
         stage = stage_branch_for(check["project_id"], check_id)
+        try:  # asked at acceptance too, but an undo can have come while this check waited or ran
+            self.require_nothing_undone(check["project_id"], check["task_branch"])
+        except StateConflictError as exc:
+            self._error_merge_check_in_tx(conn, check, summary=str(exc), events=events)
+            return False
         outcome = accept_and_merge_branch(
             remote_clones_dir=self.config.remote_clones_dir,
             bare_repo_path=self.config.bare_repos_dir / f"{check['project_id']}.git",

@@ -6,6 +6,7 @@ import { Knobs } from "./Knobs";
 import { AgentBody, ProjectBody } from "./Cards";
 import { envWhere } from "./env";
 import { envLine, otherLine, plannerLine, projectLine, type LineState } from "./flow";
+import { PHONE } from "./frame";
 import { T } from "./i18n";
 import { Lines, type Line, type useEvents } from "./Lines";
 import { useWires } from "./Link";
@@ -57,7 +58,7 @@ export function Canvas({ board, desk, selected, onSelect, covered, hidden, sever
       const at = e.target as HTMLElement;
       if (hidden || e.defaultPrevented || e.repeat || isCovered() || at.closest("input, textarea, select, [contenteditable]")) return;
       const entity = desk.entities.find((x) => x.id === selected);
-      if ((e.key === "Delete" || e.key === "Backspace") && entity && !at.closest("#order")) {
+      if ((e.key === "Delete" || e.key === "Backspace") && entity && !PHONE && !at.closest("#order")) {
         e.preventDefault();
         void remove(entity);
       } else if ((e.ctrlKey || e.metaKey) && !e.shiftKey && e.key.toLowerCase() === "z" && undo.current) {
@@ -81,8 +82,10 @@ export function Canvas({ board, desk, selected, onSelect, covered, hidden, sever
   const planners = new Set(board.cards.map((c) => entityOf(ws.state, c.entity_id)).filter((e) => e && plansNow(e, ws.brains)).map((e) => e!.id));
   // A phone shows the cards in two columns, big enough to read; where they stand on the canvas stays as it is.
   const rank = (e: Entity) => (planners.has(e.id) ? 0 : e.kind === "project" ? 1 : 2);
-  // At rest the cards are low, so their rows stand closer; where they are saved stays as it is.
-  const floor = board.cards.length ? Math.min(...board.cards.map((c) => c.y)) : 0;
+  // At rest the cards are low, so their rows stand closer; where they are saved stays as it is. They close up towards one
+  // height that stays the same while the canvas is shown: a card put down above all others must not move them.
+  const some = board.cards.length > 0;
+  const floor = useMemo(() => (some ? Math.min(...board.cards.map((c) => c.y)) : 0), [board.id, plain, some]);
   const low = plain && !phone ? 0.6 : 1;
   const cards = board.cards.flatMap((card) => {
     const entity = entityOf(ws.state, card.entity_id);
@@ -245,7 +248,7 @@ export function Canvas({ board, desk, selected, onSelect, covered, hidden, sever
     if (e.button !== 0 || (!node && target.closest("button, a, textarea, input, select, form"))) return;
     const id = target.closest<HTMLElement>("[data-card]")?.dataset.card;
     const from = { x: e.clientX, y: e.clientY };
-    const card = id !== undefined && !phone ? nodes.find((n) => n.entity.id === id)! : null;
+    const card = id !== undefined && !phone && !PHONE ? nodes.find((n) => n.entity.id === id)! : null;
     const start = card ?? view;
     let at: { x: number; y: number } | null = null;
     // The bin, in pixels of the screen; it comes when the drag has gone on for a while.
@@ -334,7 +337,7 @@ export function Canvas({ board, desk, selected, onSelect, covered, hidden, sever
     if (to.project_id === projectId) return line("project", from, projectLine(agent, runs, ws.inbox, given.has(from.id)));
     return line("other", from, otherLine(agent, to.project_id, ws.snap));
   });
-  const wires = useWires({ board, desk, lines, box, view, area, phone, planners, undo });
+  const wires = useWires({ board, desk, lines, box, view, area, phone: phone || PHONE, planners, undo });
   const [away, setAway] = useState(document.hidden);
   useEffect(() => {
     const seen = () => setAway(document.hidden);
@@ -376,7 +379,7 @@ export function Canvas({ board, desk, selected, onSelect, covered, hidden, sever
                     <div><h3>{entity.name}</h3><p className="role">{mine ? <>{!several && <span title={T("交付到这个分支", "Delivered to this branch")}><Icon name="branch" size={12} />{project?.config.git.protected_branches[0]}</span>}
                       {checks.length ? <span title={[T("每个任务都要通过的检查", "What every task has to pass"), ...checks].join("\n")}><Icon name="flask" size={12} />{T(`${checks.length} 条检查`, `${checks.length} ${checks.length === 1 ? "check" : "checks"}`)}</span> : <span>{T("还没有验收命令", "No check command yet")}</span>}</>
                       : entity.kind === "project" ? T("项目", "Project") : <span>{envWhere(entity, ws.nodes)}</span>}</p></div></div>}
-                {entity.kind === "agent" && <Knobs entity={entity} worker={worker} desk={desk} />}
+                {entity.kind === "agent" && !PHONE && <Knobs entity={entity} worker={worker} desk={desk} />}
                 {entity.kind === "agent" ? <AgentBody {...body} plain={plain} entity={entity} worker={worker} brain={brain} />
                   : mine ? <ProjectBody {...body} project={project} delivery={delivery} deliver={deliver} plain={plain} />
                     : entity.kind === "env" && envCard(entity, ws.snap.env_locks, (a) => agentName(desk, a)).lines.map((line) => <div key={line.text} className={`st ${line.tone}`} title={[line.text, line.why].filter(Boolean).join("\n")}><i /><span>{line.text}</span></div>)}
@@ -387,7 +390,7 @@ export function Canvas({ board, desk, selected, onSelect, covered, hidden, sever
           {wires.layer}
         </div>
       </div>
-      <button id="add" type="button" className="ghost" onClick={() => setAdding(true)}><Icon name="plus" size={14} />{T("添加", "Add")}</button>
+      {!PHONE && <button id="add" type="button" className="ghost" onClick={() => setAdding(true)}><Icon name="plus" size={14} />{T("添加", "Add")}</button>}
       {adding && <AddToCanvas desk={desk} onClose={() => setAdding(false)} />}
       {!phone && <Bin held={held} covered={covered.bottom} />}
       <div id="zoom">

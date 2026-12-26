@@ -227,7 +227,7 @@ class RunsMixin:
                     """
                     SELECT t.task_id, CASE WHEN EXISTS (
                         SELECT 1 FROM task_deps d LEFT JOIN tasks p
-                          ON p.task_id = d.depends_on_task_id AND p.run_id = t.run_id
+                          ON p.task_id = d.depends_on_task_id AND p.project_id = t.project_id
                         WHERE d.task_id = t.task_id AND p.status IS NOT 'ACCEPTED'
                     ) THEN 'BLOCKED_DEPS' ELSE 'QUEUED' END AS next_status
                     FROM tasks t WHERE t.run_id = ? AND t.status = 'AWAITING_APPROVAL'
@@ -297,8 +297,11 @@ class RunsMixin:
             raise LookupError(f"Run '{run_id}' not found")
         return run
 
-    def _complete_brain_runs_in_tx(self, conn, brain_id: str, events: list[dict[str, Any]]) -> None:
-        """Settle the Brain's active runs at a turn boundary."""
+    def _complete_brain_runs_in_tx(
+        self, conn, brain_id: str, events: list[dict[str, Any]], *, planner_stopped: bool = False,
+    ) -> None:
+        """Settle the Brain's active runs at a turn boundary. `planner_stopped`: the operator ended that turn, so a run
+        that completes here does not wake the Brain again for its report."""
         now = utc_now_iso()
         runs = conn.execute(
             "SELECT run_id, project_id FROM runs WHERE owner_brain_id = ? AND status = 'ACTIVE'",
@@ -308,7 +311,7 @@ class RunsMixin:
             run_id = run["run_id"]
             self._complete_run_if_settled_in_tx(
                 conn, project_id=run["project_id"], run_id=run_id, now=now, events=events,
-                summary=f"Run '{run_id}' completed", payload={},
+                summary=f"Run '{run_id}' completed", payload={"planner_stopped": True} if planner_stopped else {},
             )
 
     def _complete_run_if_settled_in_tx(
@@ -600,7 +603,7 @@ class RunsMixin:
             existing_accepted = {
                 row["task_id"]
                 for row in conn.execute(
-                    "SELECT task_id FROM tasks WHERE run_id = ? AND status = 'ACCEPTED'", (run_id,)
+                    "SELECT task_id FROM tasks WHERE project_id = ? AND status = 'ACCEPTED'", (project_id,)
                 ).fetchall()
             }
             now = datetime.now(timezone.utc).isoformat(timespec="microseconds").replace("+00:00", "Z")
@@ -774,6 +777,8 @@ class RunsMixin:
         }
         if sources := self.source_items(project_id):
             snapshot["sources"] = [{key: item[key] for key in ("folder", "kind", "branch")} for item in sources]
+        if undone := self.undone_for_planner(project_id):
+            snapshot["undone_by_operator"] = undone
         if unreviewed:
             snapshot["auto_merged_unreviewed"] = [row["task_id"] for row in unreviewed]
         if brain_id is not None:
@@ -936,8 +941,11 @@ class RunsMixin:
         }
         progress_by_task = self.active_task_progress(project_id=project_id)
 
+        undos = self.undo_views(project_id)
         tasks_by_run: dict[str, list[dict[str, Any]]] = {}
         for task in raw_tasks:
+            if task["task_id"] in undos:  # F85
+                task["undo"] = undos[task["task_id"]]
             task.pop("not_before", None)
             decode_task_escalation(task)
             sandbox_mode, objective, explore, effort, base_from_task = self.storage.loads(task.pop("from_spec"))

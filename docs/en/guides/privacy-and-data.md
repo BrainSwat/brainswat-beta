@@ -10,7 +10,7 @@ BrainSwat has no account of its own and collects nothing: no usage statistics, n
 
 | To | What | When |
 | --- | --- | --- |
-| The vendor of each agent (OpenAI, Anthropic, Google and so on) | Your messages, the task and the code the agent reads | Whenever it works, plans or answers. It runs under your account, and [that vendor's terms](brain-and-autonomy.md#accounts-and-vendor-terms) apply |
+| The vendor of each agent (OpenAI, Anthropic, Google and so on) | Your messages, the pictures and files you show the orchestrator, the task and the code the agent reads | Whenever it works, plans or answers. It runs under your account, and [that vendor's terms](brain-and-autonomy.md#accounts-and-vendor-terms) apply |
 | The provider of OpenCode's free models | The same | Only if you add OpenCode; you are asked first |
 | Another provider set in Claude Code, such as DeepSeek | The same. BrainSwat itself also asks it for its list of models, and DeepSeek for your balance, with the key you set there | When it is set up |
 
@@ -20,8 +20,9 @@ An agent, or a command it runs, can reach other addresses too, unless its [permi
 
 | To | What | When |
 | --- | --- | --- |
-| GitHub or another Git host | The results you deliver, and the title and text of the pull request | When you open, sync or deliver a project from there. Also by itself, if you set the project to open pull requests or a scheduled run to sync first |
-| Your other computers | The code and the tasks they work on | After you [paired or joined them](add-a-machine.md). Each of them can fetch the code of every project here, so add only your own |
+| GitHub or another Git host | The results you deliver, and the title and text of the pull request | When you open, sync or deliver a project from there, or add a skill from there. Also by itself, if you set the project to open pull requests or a scheduled run to sync first |
+| Your other computers | The code and the tasks they work on, and the skills you ticked for their agents | After you [paired or joined them](add-a-machine.md). Each of them can fetch the code of every project here, so add only your own |
+| A phone you added | What the page shows: conversations, tasks, changes and files, over your own Tailscale | When you open the page on it |
 | Tailscale | Its program talks to Tailscale's own servers | When you use it |
 | The chat service for messages to your phone | Project names, titles of tasks and batches, names of agents. Never code, file contents or error texts | When something waits for you, a batch finishes or the orchestrator stops |
 
@@ -49,8 +50,10 @@ Everything is in the data directory:
 | In there | What it holds | How long |
 | --- | --- | --- |
 | `broker.db`, `studio_state.json` | Projects, conversations, tasks, results and what the orchestrator remembers; the canvases | Until you delete the project |
+| `attachments` | Pictures and files you added in conversations | Until you delete the project, also after archiving; what you added and did not send is deleted after a day |
 | `repos`, `clones`, `artifacts` | BrainSwat's own copy of each project's code, and what the tasks produced | Until you delete the project |
-| `local_worker` | The agents' work copies | A finished one is removed after about 24 hours; a copy of the repository stays |
+| `skills` | The skills you added | Until you remove them |
+| `local_worker` | The agents' work copies | A finished one is removed after about 24 hours; a copy of the repository stays. Pictures and files the orchestrator looked at go after a week without use |
 | `local_imports` | Copies of the plain folders you opened | They stay |
 | `joined` | Code and tasks of computers this one works for | Until it leaves them |
 | `logs` | The server's log, and a record of events by project | They stay |
@@ -63,6 +66,7 @@ The agents also keep their own histories and sign-ins in their own folders. Brai
 
 - Your sign-ins to the agents stay with the agents. BrainSwat does not store them.
 - The GitHub login, tokens for Git hosts and the address for phone messages are files in `secrets`. They are not in the database, and the page does not show them again.
+- Of a phone you added, the database holds its name, its Tailscale ID, when it was added and last used, and a hash of its credential, never the credential.
 - The credentials BrainSwat issues to your other computers are in the database, so they are in its backups too.
 - **None of this is encrypted.** The files in `secrets` can be read only by your user account. Treat a copy of the data directory like a password.
 

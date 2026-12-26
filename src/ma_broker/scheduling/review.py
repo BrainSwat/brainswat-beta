@@ -487,6 +487,9 @@ class ReviewMixin:
         if folders and not read_only_task:
             self._require_changes_inside_sources(proj, task_id, report["git"]["branch"], folders)
 
+        if not read_only_task and not is_explore(spec):
+            self.require_nothing_undone(project_id, report["git"]["branch"])
+
         outside = scope_outside_files(spec, report)
         actor_kind = "claude_brain" if brain_id is not None else "human"
         if outside and (auto_merge or (brain_id is not None and not scope_override_reason)):
@@ -742,7 +745,9 @@ class ReviewMixin:
                 },
             )
         )
-        unlocked_ids = self._unlock_downstream_in_tx(conn, task["run_id"], now)
+        if own_merge:
+            self._settle_undo_helper_in_tx(conn, task_id, merged_commit, events)
+        unlocked_ids = self._unlock_downstream_in_tx(conn, project_id, now)
         self._complete_run_if_settled_in_tx(
             conn,
             project_id=project_id,
@@ -755,24 +760,17 @@ class ReviewMixin:
         return unlocked_ids
 
 
-    def _unlock_downstream_in_tx(self, conn, run_id: str, now_iso: str) -> list[str]:
-        blocked_rows = conn.execute(
-            "SELECT task_id FROM tasks WHERE run_id = ? AND status = 'BLOCKED_DEPS'", (run_id,)
-        ).fetchall()
-        accepted_set = {
-            r["task_id"]
-            for r in conn.execute("SELECT task_id FROM tasks WHERE run_id = ? AND status = 'ACCEPTED'", (run_id,)).fetchall()
-        }
-        unlocked: list[str] = []
-        for row in blocked_rows:
-            tid = row["task_id"]
-            deps = [
-                r["depends_on_task_id"]
-                for r in conn.execute("SELECT depends_on_task_id FROM task_deps WHERE task_id = ?", (tid,)).fetchall()
-            ]
-            if all(d in accepted_set for d in deps):
-                conn.execute("UPDATE tasks SET status = 'QUEUED', updated_at = ? WHERE task_id = ?", (now_iso, tid))
-                unlocked.append(tid)
+    def _unlock_downstream_in_tx(self, conn, project_id: str, now_iso: str) -> list[str]:
+        """Queue the tasks whose dependencies are all accepted now. A dependency may belong to another run of the project."""
+        unlocked = [row["task_id"] for row in conn.execute(
+            """
+            SELECT t.task_id FROM tasks t WHERE t.project_id = ? AND t.status = 'BLOCKED_DEPS' AND NOT EXISTS (
+                SELECT 1 FROM task_deps d LEFT JOIN tasks p ON p.task_id = d.depends_on_task_id AND p.project_id = t.project_id
+                WHERE d.task_id = t.task_id AND p.status IS NOT 'ACCEPTED'
+            ) ORDER BY t.rowid
+            """, (project_id,),
+        ).fetchall()]
+        conn.executemany("UPDATE tasks SET status = 'QUEUED', updated_at = ? WHERE task_id = ?", [(now_iso, task_id) for task_id in unlocked])
         return unlocked
 
     def reject_and_requeue_task(

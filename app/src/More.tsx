@@ -6,7 +6,7 @@ import { LetIn } from "./LetIn";
 import { fetchNewest, syncUrl } from "./newest";
 import { syncLine } from "./placeText";
 import { usePlaces } from "./Sources";
-import type { Memory, Note, Project, Schedule, Snapshot, SyncPlan, Tailnet, TimerRule } from "./types";
+import type { Project, Schedule, Snapshot, SyncPlan, Tailnet, TimerRule } from "./types";
 import { stageOf } from "./tailnetText";
 import { useAct, useCopy, useSay } from "./ui";
 import { sure, Select } from "./controls";
@@ -125,37 +125,6 @@ export function Automation({ projectId }: { projectId: string }) {
     {editing === "new" ? <RuleForm rule={null} busy={busy} onCancel={() => setEditing(null)} onSave={(body) => void send(url, "POST", body)} />
       : <div className="acts"><button onClick={() => setEditing("new")}>{T("加一条", "Add one")}</button></div>}
     {!!data?.rules.length && <p className="h">{T(`时间按运行 BrainSwat 的电脑（${data.time_zone}）。`, `Times are those of the computer that runs BrainSwat (${data.time_zone}).`)}</p>}
-  </>;
-}
-
-/* ---------------- memory ---------------- */
-
-export function Memories({ projectId }: { projectId: string }) {
-  const url = `/api/live/projects/${q(projectId)}/memory`;
-  const { data, error, read } = useRead<Memory>(url);
-  const [text, setText] = useState("");
-  const [scope, setScope] = useState<"project" | "service">("project");
-  const [editing, setEditing] = useState<Note | null>(null);
-  const { busy, act } = useAct();
-  const send = (path: string, method: string, body?: unknown, after?: () => void) => void act(async () => { await api(path, method, body); after?.(); await read(); });
-  const one = (note: Note) => `/api/live/memory/${q(note.note_id)}`;
-  const layer = (name: "project" | "service", title: string) => data && data[name].length > 0 && <><p className="h">{title}</p>
-    {data[name].map((note) => editing?.note_id === note.note_id
-      ? <form key={note.note_id} className="inline" onSubmit={(e) => { e.preventDefault(); send(one(note), "PATCH", { text: editing.text }, () => setEditing(null)); }}>
-        <textarea rows={2} autoFocus maxLength={data.max_chars} value={editing.text} onChange={(e) => setEditing({ ...editing, text: e.target.value })} aria-label={T("内容", "Text")} />
-        <div className="acts"><button disabled={busy || !editing.text.trim()}>{T("保存", "Save")}</button><button type="button" className="ghost" onClick={() => setEditing(null)}>{T("取消", "Cancel")}</button></div></form>
-      : <div key={note.note_id} className="rule"><span>{note.text}<small>{note.author === "operator" ? T("你写的", "Written by you") : T(`${note.author_name ?? note.author} 记下的`, `Noted by ${note.author_name ?? note.author}`)}</small></span>
-        <div className="acts"><button onClick={() => setEditing(note)}>{T("改", "Edit")}</button>
-          <button disabled={busy} onClick={() => send(`${one(note)}/${name === "project" ? "promote" : "demote"}`, "POST", name === "project" ? undefined : { project_id: projectId })}>{name === "project" ? T("用到所有项目", "Use in every project") : T("只用在这个项目", "Only this project")}</button>
-          <button disabled={busy} onClick={async () => { if (await sure({ title: T("删除这条？", "Delete this note?"), text: note.text, act: T("删除", "Delete"), danger: true })) send(one(note), "DELETE"); }}>{T("删除", "Delete")}</button></div></div>)}</>;
-  return <>
-    <h4>{T("规划者记住的事", "What the orchestrator remembers")}</h4>
-    {error && <p className="err">{error}</p>}
-    {layer("project", T("这个项目", "This project"))}{layer("service", T("所有项目", "Every project"))}
-    <form className="inline" onSubmit={(e) => { e.preventDefault(); send(url, "POST", { scope, text }, () => setText("")); }}>
-      <textarea rows={2} maxLength={data?.max_chars ?? 200} value={text} onChange={(e) => setText(e.target.value)} aria-label={T("让它记住", "Remember")} placeholder={T("让它记住一条，例如：提交说明用英文", "Something to remember, for example: write commit messages in English")} />
-      {text.trim() && <div className="acts"><Select value={scope} onChange={(e) => setScope(e.target.value as "project" | "service")} aria-label={T("用在哪里", "Where")}><option value="project">{T("这个项目", "This project")}</option><option value="service">{T("所有项目", "Every project")}</option></Select>
-        <button disabled={busy}>{T("记住", "Remember")}</button></div>}</form>
   </>;
 }
 

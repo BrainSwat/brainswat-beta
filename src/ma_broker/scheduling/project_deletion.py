@@ -91,6 +91,7 @@ class ProjectDeletionMixin:
             ("merge_clone", cfg.remote_clones_dir / project_id),
             ("artifacts", cfg.artifacts_dir / project_id),
             ("landing_artifacts", cfg.artifacts_dir / "land-main" / project_id),
+            ("attachments", self._files_dir(project_id)),
         ]
 
     def _project_deletion_blockers(
@@ -121,8 +122,9 @@ class ProjectDeletionMixin:
             })
         checks = conn.execute(
             "SELECT (SELECT COUNT(*) FROM merge_checks WHERE project_id = ? AND status IN ('PENDING', 'QUEUED', 'RUNNING'))"
-            " + (SELECT COUNT(*) FROM run_checks WHERE project_id = ? AND status = 'RUNNING') AS n",
-            (project_id, project_id),
+            " + (SELECT COUNT(*) FROM run_checks WHERE project_id = ? AND status = 'RUNNING')"
+            " + (SELECT COUNT(*) FROM task_undos WHERE project_id = ? AND status IN ('VERIFYING', 'READY')) AS n",
+            (project_id, project_id, project_id),
         ).fetchone()["n"]
         if checks:
             blockers.append({
@@ -249,6 +251,7 @@ class ProjectDeletionMixin:
                 },
             )
         self._broadcast_events([event])
+        self.drop_unused_skill_files()
         return {
             "deleted": True, "project_id": project_id, "name": project["name"], "deleted_at": deleted_at,
             "removed": counts, "brains": brains, "leftovers": self._remove_project_files(project_id),

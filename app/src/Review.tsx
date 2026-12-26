@@ -18,6 +18,8 @@ import { plainTitle } from "./taskTalk";
 import { storedTheme } from "./Theme";
 import type { FileDiff, TaskDetail, TaskDiff } from "./types";
 import { Prose } from "./ui";
+import { UndoButton } from "./Undo";
+import { canUndo, undoWord } from "./undoText";
 
 const PatchView = lazy(() => import("./PatchView"));
 const TAGS: Record<string, [string, string]> = { A: ["新文件", "new"], D: ["删掉了", "deleted"], R: ["改了名", "renamed"], C: ["复制来的", "copied"] };
@@ -38,8 +40,8 @@ function Change({ file, split, theme, onShow }: { file: FileDiff; split: boolean
 
 const WIDE = 600; // room for the list of files beside their changes, and for old and new beside each other
 /** The frame both share: what it is about and its buttons above, the files on the left, their changes on the right. */
-function Sheet({ title, sub, acts, note, diff, error, sourceOf }: {
-  title: string; sub: ReactNode; acts: ReactNode; note: ReactNode; diff: TaskDiff | null; error: string; sourceOf: (file: FileDiff) => Source | null;
+function Sheet({ title, sub, acts, note, diff, error, undo, sourceOf }: {
+  title: string; sub: ReactNode; acts: ReactNode; note: ReactNode; diff: TaskDiff | null; error: string; undo?: (taskId: string, title: string) => ReactNode; sourceOf: (file: FileDiff) => Source | null;
 }) {
   const open = useContext(OpenFile);
   const box = useRef<HTMLElement>(null);
@@ -60,7 +62,7 @@ function Sheet({ title, sub, acts, note, diff, error, sourceOf }: {
   return <section ref={box} className={`changeset ${wide ? "" : "narrow"}`} aria-label={title}>
     <header><div className="grow"><h2>{title}</h2><p>{sub}{diff && <Num {...all} />}</p></div>{acts}</header>
     <div className="split">
-      <aside aria-label={T("改了的文件", "Changed files")}>{diff && groups.map((g) => <div key={g.id || "all"} className="group"><h3>{g.title === null ? diff?.tasks?.length ? T("其他改动", "Other changes") : T(`${diff?.total_files ?? 0} 个文件`, `${diff?.total_files ?? 0} ${diff?.total_files === 1 ? "file" : "files"}`) : <><State is="ok" size={14} /><span>{plainTitle(g.title)}</span></>}</h3>
+      <aside aria-label={T("改了的文件", "Changed files")}>{diff && groups.map((g) => <div key={g.id || "all"} className="group"><h3>{g.title === null ? diff?.tasks?.length ? T("其他改动", "Other changes") : T(`${diff?.total_files ?? 0} 个文件`, `${diff?.total_files ?? 0} ${diff?.total_files === 1 ? "file" : "files"}`) : <><State is="ok" size={14} /><span>{plainTitle(g.title)}</span>{undo?.(g.id, plainTitle(g.title))}</>}</h3>
         {g.files.map((f) => { const key = `${g.id} ${f.path}`; return <button key={key} type="button" className={`changed ${picked?.key === key ? "on" : ""}`} title={f.path} onClick={() => jump(key, f.path)}><Path path={f.path} /><Num add={f.additions} del={f.deletions} /></button>; })}</div>)}</aside>
       <div className="changes" ref={body}>
         <div className="notebar"><div className="grow">{note}</div>{!wide && diff && diff.files.length > 1 && <Select ghost value={picked?.path ?? ""} aria-label={T("跳到哪个文件", "Go to a file")} onChange={(e) => jump(e.target.value, e.target.value)}>
@@ -121,5 +123,6 @@ export function BatchReview({ hand, desk, lead }: { hand: Handover; desk: Desk; 
   return <Sheet title={hand.title} diff={diff} error={error}
     sub={diff && <span>{[n > 0 && T(`${n} 个任务`, `${n} ${n === 1 ? "task" : "tasks"}`), T(`${diff.total_files} 个文件`, `${diff.total_files} ${diff.total_files === 1 ? "file" : "files"}`)].filter(Boolean).join(T("，", ", "))}</span>}
     acts={<div className="decide"><button type="button" className={lead ? "you" : ""} disabled={hand.going !== null} onClick={hand.go}>{hand.going ?? hand.act}</button></div>}
-    note={<><p>{hand.sentence}</p>{hand.bare && <p className="why"><Icon name="warn" /><span>{hand.bare.text}{hand.bare.fill && <> <button type="button" className="link" onClick={hand.bare.fill}>{T("填验收命令", "Enter a check command")}</button></>}</span></p>}</>} sourceOf={(f) => ({ projectId: desk.projectId, ref: "integration", path: f.path })} />;
+    note={<><p>{hand.sentence}</p>{hand.bare && <p className="why"><Icon name="warn" /><span>{hand.bare.text}{hand.bare.fill && <> <button type="button" className="link" onClick={hand.bare.fill}>{T("填验收命令", "Enter a check command")}</button></>}</span></p>}</>} undo={hand.going ? undefined : (id, title) => { const task = desk.ws.snap.snapshot?.runs.flatMap((r) => r.tasks).find((t) => t.task_id === id); const word = task && undoWord(task);
+      return word ? <button type="button" className="link" onClick={() => desk.openTask(id)}>{word}</button> : task && canUndo(task) && <UndoButton taskId={id} title={title} desk={desk} />; }} sourceOf={(f) => ({ projectId: desk.projectId, ref: "integration", path: f.path })} />;
 }

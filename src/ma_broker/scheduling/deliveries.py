@@ -299,6 +299,8 @@ class DeliveriesMixin:
         )}
         if "VERIFYING" in syncs:
             return "sync_open", msg("delivery.sync_open")
+        if self.undo_open(project_id):
+            return "undo_open", msg("undo.delivery_waits")
         if syncs:
             return "sync_conflict", msg("delivery.sync_conflict")
         return None

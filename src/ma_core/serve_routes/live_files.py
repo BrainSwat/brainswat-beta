@@ -23,6 +23,7 @@ from ma_broker.scheduler import BrokerScheduler
 from ma_core import file_preview, integrations
 from ma_core.config import BrokerConfig
 from ma_core.office_preview import OfficeError
+from ma_core.operator_auth import from_phone
 from ma_core.serve_routes.live_sync import batch_base, main_branch
 from ma_git.repo_files import Blob, RepoFileError, branch_head, find_blob, list_folder, merge_base, read_blob, stream_blob
 from ma_git.task_diff import TaskDiffUnavailable, resolve_task_commits
@@ -221,7 +222,7 @@ def register_live_file_routes(app: FastAPI, *, cfg: BrokerConfig, sched: BrokerS
         # The frame may go to any address of this server, so a page could ask for itself again with mode=online. Only
         # Studio's own page loads the frame as "same-origin". Browsers leave the header out on plain http to another
         # machine; there the frame's request lacks the sign-in cookie and is refused before it gets here.
-        if request.headers.get("sec-fetch-site", "" if cfg.network_mode == "local" else "same-origin") != "same-origin":
+        if request.headers.get("sec-fetch-site", "" if cfg.network_mode == "local" and not from_phone(request) else "same-origin") != "same-origin":
             raise HTTPException(status_code=403, detail="Only Studio may open a page preview")
         if file_preview.file_kind(path) != "page":
             raise HTTPException(status_code=415, detail="Not a web page")

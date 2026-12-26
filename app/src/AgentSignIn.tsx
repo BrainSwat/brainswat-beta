@@ -1,6 +1,7 @@
 // The sign-in of a coding agent, wherever one is shown as not signed in: a button, how it is getting on, what to do.
 import { useEffect, useRef, useSyncExternalStore, type ReactNode } from "react";
 import { api, q } from "./api";
+import { PHONE } from "./frame";
 import { T } from "./i18n";
 import { cliOf, signInView, type Press, type SignIns } from "./signIn";
 import type { MachineNode } from "./types";
@@ -27,7 +28,8 @@ const listen = (tell: () => void) => {
 /** `inList`: the agent's own line in a list of them, with the button that starts it at its end. `onCard`: only the state
     and the buttons, there is no room for more; `onMore` opens the place that says the rest. `told`: why it is asked for
     stands above it already. */
-export function AgentSignIn({ cli, node, refused, refresh, inList, onCard, onMore, told }: {
+export const AgentSignIn = (props: Parameters<typeof SigningIn>[0]) => (PHONE ? <p className="h">{T("登录要在电脑上做。", "Signing in is done on the computer.")}</p> : <SigningIn {...props} />);
+function SigningIn({ cli, node, refused, refresh, inList, onCard, onMore, told }: {
   cli: string; node: MachineNode; refused?: string; refresh: () => Promise<void>; inList?: { label: ReactNode; more?: ReactNode }; onCard?: boolean; onMore?: () => void; told?: boolean;
 }) {
   const all = useSyncExternalStore(listen, () => known);

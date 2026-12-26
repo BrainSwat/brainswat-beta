@@ -26,11 +26,13 @@ from ma_broker.scheduling.brain_turns import shown_turn_steps, stopped_reason
 from ma_broker.scheduling.dispatch import _WORKER_STALE_AFTER_SEC
 from ma_broker.scheduling.explore import is_explore
 from ma_broker.scheduling.common import (
-    TERMINAL_TASK_STATUSES, TOKEN_ENDED, PolicyViolationError, StateConflictError, validate_autonomy,
+    TERMINAL_TASK_STATUSES, TOKEN_ENDED, PolicyViolationError, StateConflictError, message_text, validate_autonomy,
 )
 from ma_broker.scheduling.lifecycle import OPEN_RUN_STATUSES
 from ma_broker.scheduling.plan_growth import plan_growth
 from ma_broker.scheduling.recovery import AMENDMENT_HEADING
+from ma_broker.scheduling.task_undo import HELPER_PREFIX
+from ma_broker.scheduling.turn_stop import TURN_STOPPED
 
 LEGACY_PREFIX = "run:"
 MESSAGE_EVENTS = ("brain.message", "brain.reply")
@@ -54,6 +56,7 @@ _EVENT_CARDS = {
     "task.failed_retryable": "attempt_failed",
     "task.failed_exhausted": "task_failed",
     "task.permission_granted": "permission_granted",
+    "task.undone": "undone",
     "run.paused_circuit_open": "paused",
     "run.paused_environment": "paused",
     "run.resumed": "resumed",
@@ -87,6 +90,11 @@ DIRECT_TEXT_LIMIT = 7500  # as in the dispatch route; the task schema ends at 80
 OPERATOR_IDS = ("operator", "studio")
 # Where `continue_task_session` adds the earlier task to the objective of a follow-up.
 FOLLOW_UP_MARK = "\n\n(Derived follow-up from accepted task"
+
+def operator_words(text: str) -> str:
+    """A task's objective, or what came with sending it to work again, without what the Broker added."""
+    return text.split(FOLLOW_UP_MARK)[0].split(AMENDMENT_HEADING)[0]
+
 
 class ConversationsMixin:
     # ---- writes -------------------------------------------------------------------------------------------------
@@ -198,7 +206,7 @@ class ConversationsMixin:
         taken = self._take_batch_over_in_tx(conn, row, brain_id) if gone else []
         kept = self._agents_kept(row, brain_id)
         conn.execute(
-            "UPDATE conversations SET brain_id = ?, session_id = NULL, instructions_hash = NULL, context_tokens = NULL,"
+            "UPDATE conversations SET brain_id = ?, session_id = NULL, instructions_hash = NULL, context_tokens = NULL, stops_json = NULL,"
             " allowed_agents_json = ? WHERE conversation_id = ?",
             (brain_id, self.storage.dumps(kept) if kept else None, conversation_id),
         )
@@ -384,9 +392,10 @@ class ConversationsMixin:
         return {"archived": archived, "kept_unread": unread}
 
     def post_conversation_message(
-        self, conversation_id: str, text: str, *, brain_id: str | None = None,
+        self, conversation_id: str, text: str, *, brain_id: str | None = None, file_ids: list[str] | None = None,
     ) -> dict[str, Any]:
-        """The operator's message to the conversation's Brain; it wakes the Brain like any operator message.
+        """The operator's message to the conversation's Brain; it wakes the Brain like any operator message. `file_ids`:
+        the uploads that go along (F84).
 
         `brain_id` gives the conversation to that planner first (`_change_planner_in_tx`), in the transaction that
         stores the message: a refusal of either changes nothing.
@@ -399,8 +408,10 @@ class ConversationsMixin:
         )
         message = self.post_operator_message(
             brain_id or row["brain_id"], row["project_id"], text, run_id=open_run["run_id"] if open_run else None,
-            conversation_id=conversation_id, change_planner=brain_id is not None,
+            conversation_id=conversation_id, change_planner=brain_id is not None, file_ids=file_ids,
         )
+        if not text.strip() and file_ids:
+            text = self.message_file(file_ids[0])["name"]
         if row["title"] == DEFAULT_TITLE and _title_from(text):
             with self.storage.transaction() as conn:
                 conn.execute(
@@ -633,8 +644,8 @@ class ConversationsMixin:
             changes_clause, change_params = "", []
         else:
             message_filter, message_params = "conversation_id = ?", [conversation_id]
-            changes_clause = "event_type = ? AND json_extract(event_json, '$.payload.conversation_id') = ? OR "
-            change_params = [PLANNER_CHANGED, conversation_id]
+            changes_clause = "event_type IN (?, ?) AND json_extract(event_json, '$.payload.conversation_id') = ? OR "
+            change_params = [PLANNER_CHANGED, TURN_STOPPED, conversation_id]
         run_marks = ", ".join("?" for _ in run_ids)
         card_marks = ", ".join("?" for _ in FEED_EVENTS)
         message_marks = ", ".join("?" for _ in MESSAGE_EVENTS)
@@ -1045,6 +1056,7 @@ class ConversationsMixin:
         task_ids = sorted({e["task_id"] for e in events if e.get("task_id")})
         run_ids = sorted({e["run_id"] for e in events if e.get("run_id")})
         messages = self._rows_by("brain_messages", "message_id", message_ids)
+        files = self._files_of_messages(message_ids)
         tasks = self._rows_by("tasks", "task_id", task_ids)
         runs = self._rows_by("runs", "run_id", run_ids)
         started = self._rows_by(
@@ -1072,10 +1084,9 @@ class ConversationsMixin:
                 message = messages.get(payload["message_id"])
                 if message is None or payload.get("handed_over"):  # said once, given to a second planner
                     continue
-                text = message["text"]
                 card = {**base, "kind": "operator_message" if event_type == "brain.message" else "brain_reply",
-                        "message_id": message["message_id"], "text": text[:FEED_TEXT_LIMIT],
-                        "truncated": len(text) > FEED_TEXT_LIMIT}
+                        "message_id": message["message_id"], "text": message_text(message["text"]),  # whole: 4,000 characters at most
+                        **({"attached": files[message["message_id"]]} if message["message_id"] in files else {})}
                 if event_type == "brain.reply":
                     card["brain_id"] = message["brain_id"]  # who said it: the conversation may have changed hands
                     card.update(in_reply_to=message["in_reply_to"], notify_only=bool(message["notify_only"]))
@@ -1093,12 +1104,16 @@ class ConversationsMixin:
                 cards.append(card)
             elif event_type == PLANNER_CHANGED:
                 cards.append({**base, "kind": "planner_changed", "brain_id": payload["brain_id"]})
+            elif event_type == TURN_STOPPED:
+                cards.append({**base, "kind": "turn_stopped", "brain_id": payload["brain_id"]})
             elif event_type in _MERGED_CARDS:
                 kind = _MERGED_CARDS[event_type]
                 if event_type == "task.created" and payload.get("status") == "AWAITING_APPROVAL":
                     kind = "plan_proposed"
                 if payload.get("exploration"):
                     kind = "explored"  # F69: accepted without merging, so never shown among the merged tasks
+                if payload.get("restored"):
+                    kind = "restored"  # F85: put back after an undo
                 last = cards[-1] if cards else None
                 said = {}
                 if kind == "tasks_dispatched" and (event.get("actor") or {}).get("id") in OPERATOR_IDS:
@@ -1106,9 +1121,10 @@ class ConversationsMixin:
                     # came with sending a task to work again (nothing, for a plain retry).
                     again = bool(event.get("attempt_no"))
                     spec = self.storage.loads((tasks.get(event["task_id"]) or {}).get("spec_json"), {})
-                    text = str(payload.get("message") or payload.get("said") or "") if again else str(
-                        (spec.get("objective") or {}).get("summary") or "")
-                    text = text.split(FOLLOW_UP_MARK)[0].split(AMENDMENT_HEADING)[0]
+                    text = operator_words(str(payload.get("message") or payload.get("said") or "") if again else str(
+                        (spec.get("objective") or {}).get("summary") or ""))
+                    if event["task_id"].startswith(HELPER_PREFIX) and not again:
+                        text = spec.get("title") or ""  # F85: its instructions are the Broker's words
                     said = {"by": "operator", "text": text[:FEED_TEXT_LIMIT], "truncated": len(text) > FEED_TEXT_LIMIT,
                             **({"again": True} if again else {})}
                 if last and not said and last["kind"] == kind and last["run_id"] == event.get("run_id") \
@@ -1203,6 +1219,12 @@ class ConversationsMixin:
                 line["explored"] = row["n"]  # F69: `accepted` means merged here
             elif row["status"] in groups:
                 line[groups[row["status"]]] += row["n"]
+        for row in self.storage.query_all(  # F85: among the cancelled ones
+            f"SELECT run_id, COUNT(*) AS n FROM tasks t WHERE run_id IN ({', '.join('?' for _ in run_ids)}) AND status = 'CANCELLED'"
+            " AND EXISTS (SELECT 1 FROM task_undos u WHERE u.task_id = t.task_id AND u.action = 'UNDO' AND u.status = 'DONE')"
+            " GROUP BY run_id", tuple(run_ids),
+        ):
+            counts[row["run_id"]]["undone"] = row["n"]
         return counts
 
     def _rows_by(self, table: str, key: str, values: list[str]) -> dict[str, dict[str, Any]]:
@@ -1229,6 +1251,8 @@ class ConversationsMixin:
                 "brain_id": brain["brain_id"], "managed": bool(brain["managed"]), "driver_state": brain["driver_state"],
                 "driver_detail": stored(brain["driver_detail"], brain["driver_detail_i18n"]), "turn_here": turn_here,
                 "stopped": stopped_reason(brain),
+                # F86: whether the operator can end that turn (`can`, `too_old`), or has (`stopping`).
+                "turn_stop": self.turn_stop_view(brain["lease_holder"]) if turn_here else None,
                 # F55: that turn's latest steps as its Worker reports them (none from a Worker older than F55).
                 "steps": shown_turn_steps(self.storage.loads(brain["turn_steps_json"], None)) if turn_here else None,
             } if brain else None,

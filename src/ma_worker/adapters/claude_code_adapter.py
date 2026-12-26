@@ -54,6 +54,7 @@ from ma_worker.claude_provider import run_env
 from ma_worker.discovery import discover_cli_models, discover_cli_version
 from ma_worker.harness import _SHELL_ASSIGNMENT, verification_command_segments
 from ma_worker.sandbox_placeholders import remove_placeholders
+from ma_worker.skills import CLAUDE_SETTINGS, claude_read_rule
 from ma_worker.win_job import ManagedProcess, spawn_managed_process
 
 logger = logging.getLogger(__name__)
@@ -482,6 +483,8 @@ class ClaudeCodeCliAdapter(ExecutorAdapter):
         if invocation.permission_level == EDIT:
             # These run in the CLI itself, not in the sandbox, and the repository's settings could allow them.
             settings["permissions"]["deny"] = list(WEB_TOOLS)
+        if invocation.skills_dir:
+            settings |= CLAUDE_SETTINGS
         if invocation.permission_level == READ or self._confined(invocation):
             # The CLI starts these programs of the repository itself, outside the sandbox and the tool rules.
             settings |= {"disableAllHooks": True, "apiKeyHelper": ""}
@@ -513,9 +516,14 @@ class ClaudeCodeCliAdapter(ExecutorAdapter):
             cmd.extend(["--resume", invocation.resume_session_id])
         if settings := self._run_settings(invocation):
             cmd.extend(["--settings", json.dumps(settings, separators=(",", ":"))])
+        skill_rules: list[str] = []
+        if invocation.skills_dir:
+            cmd.extend(["--plugin-dir", str(invocation.skills_dir)])
+            skill_rules = [claude_read_rule(invocation.skills_dir)]
         if invocation.sandbox_mode == "read-only":
             cmd.extend([
-                "--permission-mode", "dontAsk", "--tools", "Read,Glob,Grep",
+                "--permission-mode", "dontAsk", "--tools", "Read,Glob,Grep,Skill" if skill_rules else "Read,Glob,Grep",
+                *(["--allowedTools", *skill_rules] if skill_rules else []),
                 "--disallowedTools", "Edit", "Write", "NotebookEdit", "Bash", "mcp__*",
             ])
         else:
@@ -538,7 +546,7 @@ class ClaudeCodeCliAdapter(ExecutorAdapter):
             level_tools: tuple[str, ...] = ()
             if invocation.permission_level == EDIT_NET and not self._own_tools:
                 level_tools = WEB_TOOLS if self._confined(invocation) else (*WEB_TOOLS, *PACKAGE_MANAGER_TOOLS)
-            tools = [*self.allowed_tools, *level_tools, *verification_tools, *env_mcp_tools]
+            tools = [*self.allowed_tools, *level_tools, *verification_tools, *env_mcp_tools, *skill_rules]
             if tools:
                 cmd.extend(["--allowedTools", *tools])
         return cmd

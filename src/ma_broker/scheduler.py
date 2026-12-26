@@ -18,6 +18,8 @@ from ma_core.events import JsonlEventLedger
 from ma_broker.scheduling.events import EventsMixin
 from ma_broker.scheduling.brains import BrainsMixin
 from ma_broker.scheduling.brain_turns import BrainTurnsMixin
+from ma_broker.scheduling.turn_stop import TurnStopMixin
+from ma_broker.scheduling.message_files import MessageFilesMixin
 from ma_broker.scheduling.brain_stall import BrainStallMixin, brain_stall_sec_from_env
 from ma_broker.scheduling.projects import ProjectsMixin
 from ma_broker.scheduling.pull_requests import PullRequestsMixin
@@ -47,9 +49,13 @@ from ma_broker.scheduling.winding_down import WindingDownMixin
 from ma_broker.scheduling.env_calls import EnvCallsMixin
 from ma_broker.scheduling.env_locks import EnvLocksMixin
 from ma_broker.scheduling.memory import MemoryMixin
+from ma_broker.scheduling.phones import PhonesMixin
+from ma_broker.scheduling.search import SearchMixin
+from ma_broker.scheduling.skills import SkillsMixin
 from ma_broker.scheduling.tailnet import TailnetMixin
 from ma_broker.scheduling.task_notes import TaskNotesMixin
 from ma_broker.scheduling.task_permission import TaskPermissionMixin
+from ma_broker.scheduling.task_undo import TaskUndoMixin
 from ma_broker.scheduling.common import (  # noqa: F401  (re-exported)
     PolicyViolationError,
     ACTIONABLE_EVENT_TYPES,
@@ -60,11 +66,11 @@ from ma_broker.scheduling.common import (  # noqa: F401  (re-exported)
 
 
 class BrokerScheduler(
-    EventsMixin, BrainsMixin, BrainTurnsMixin, BrainStallMixin, ProjectsMixin, RunsMixin, DispatchMixin, ReviewMixin, RecoveryMixin, NodesMixin, NodeImportsMixin,
+    EventsMixin, BrainsMixin, BrainTurnsMixin, TurnStopMixin, MessageFilesMixin, BrainStallMixin, ProjectsMixin, RunsMixin, DispatchMixin, ReviewMixin, RecoveryMixin, NodesMixin, NodeImportsMixin,
     LifecycleMixin, MergeChecksMixin, RunChecksMixin, PullRequestsMixin, BranchCleanupMixin, ExplorationMixin, ConversationsMixin, InboxMixin, QuotaRoutingMixin,
     ProjectDeletionMixin, UpstreamMixin, BaselineSyncMixin, TimerRulesMixin, EnvLocksMixin, EnvCallsMixin,
     OperatorNotifyMixin, MemoryMixin, TaskNotesMixin, SourceItemsMixin, DeliveriesMixin,
-    TaskPermissionMixin, WindingDownMixin, BalanceMixin, TailnetMixin,
+    TaskPermissionMixin, WindingDownMixin, BalanceMixin, TailnetMixin, PhonesMixin, TaskUndoMixin, SearchMixin, SkillsMixin,
 ):
     """Core state machine coordinating Runs, DAG Tasks, Worker Leases, Git Merges, and Circuit Breakers."""
 

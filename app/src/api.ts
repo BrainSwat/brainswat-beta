@@ -26,8 +26,8 @@ export async function api<R>(path: string, method = "GET", body?: unknown, signa
     method,
     signal,
     cache: "no-store",
-    headers: { "X-BSwat-Lang": lang, ...(body === undefined ? {} : { "Content-Type": "application/json" }) },
-    body: body === undefined ? undefined : JSON.stringify(body),
+    headers: { "X-BSwat-Lang": lang, ...(body === undefined ? {} : { "Content-Type": body instanceof Blob ? "application/octet-stream" : "application/json" }) },
+    body: body === undefined || body instanceof Blob ? body : JSON.stringify(body),
   });
   if (isRefusal(res)) signedOut();
   const payload = await res.json().catch(() => ({}));
@@ -43,11 +43,11 @@ export async function api<R>(path: string, method = "GET", body?: unknown, signa
 export const q = encodeURIComponent;
 export const pause = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
-/** Read once when shown and again after each action. */
-export function useRead<R>(path: string) {
+/** Read once when shown and again after each action; nothing without a path. */
+export function useRead<R>(path: string | null) {
   const [data, setData] = useState<R | null>(null);
   const [error, setError] = useState("");
-  const read = useCallback(() => api<R>(path).then((d) => { setData(d); setError(""); }, (err: Error) => setError(err.message)), [path, lang]);
+  const read = useCallback(async () => path === null ? undefined : api<R>(path).then((d) => { setData(d); setError(""); }, (err: Error) => setError(err.message)), [path, lang]);
   useEffect(() => { void read(); }, [read]);
   return { data, error, read };
 }

@@ -807,6 +807,7 @@ class NodesMixin:
                 "agent_envs": node_agent_envs,
             },
             "pending_diagnostics": pending_diags,
+            "stopped_turns": self.stopped_turns(node_id),
             # So that a stopped agent ends with the next poll; its next heartbeat would tell the Worker much later.
             "cancelled_leases": [row["lease_id"] for row in self.storage.query_all(
                 "SELECT lease_id FROM leases WHERE node_id = ? AND status = 'CANCELLED' AND last_heartbeat_at > ?",
@@ -1459,12 +1460,13 @@ class NodesMixin:
             project_id = event["project_id"]
             self._broadcast_events([event], None if project_id == "_global" else project_id)
         if row["kind"] == "verify_merge":
-            # The same diagnostic serves post-merge verification, a run's closing check, a sync's merge (B136) and a
-            # delivery to several sources; each ignores the others'.
+            # The same diagnostic serves post-merge verification, a run's closing check, a sync's merge (B136), a
+            # delivery to several sources and an undo (F85); each ignores the others'.
             self.complete_merge_check(diag_id=diag_id, result=result)
             self.complete_run_check(diag_id=diag_id, result=result)
             self.complete_sync_check(diag_id=diag_id, result=result)  # B136: a sync's merge
             self.complete_delivery_check(diag_id=diag_id, result=result)
+            self.complete_undo_check(diag_id=diag_id, result=result)
         return {"diag_id": diag_id, "status": status, "finished_at": now_iso, "result": result}
 
     def _store_refreshed_account(

@@ -1893,6 +1893,32 @@ class WorkerEnvironmentReportTests(InvariantTestCase):
                 self.sched.cancel_task(project_id=PID, task_id=task_id)
 
 
+class ControlPlaneCarriesNoContentTests(InvariantTestCase):
+    """Invariant 4 for what the operator adds to a message (F84)."""
+
+    def test_an_added_file_is_only_referred_to_in_events_turns_and_the_database(self) -> None:
+        content = b"\x89PNG\r\n\x1a\n" + b"seen-on-the-screen"
+
+        async def upload():
+            yield content
+
+        self.sched.create_brain(brain_id="planner", name="P", project_ids=[PID])
+        self.sched.register_worker({
+            "schema_version": "1.0", "node_id": "node-p", "host_os": "linux", "reported_at": utc_now_iso(),
+            "worker_capabilities": ["brain.turn_files"],
+            "executors": [{"agent_id": "planner", "executor_type": "codex", "adapter_mode": "cli_exec", "health": "READY",
+                           "health_detail": "", "capabilities": ["static_review"], "max_concurrency": 1, "current_load": 0}],
+        })
+        self.sched.set_brain_managed("planner", enabled=True, workdir="/work")
+        talk = self.sched.create_conversation(project_id=PID, brain_id="planner")["conversation_id"]
+        file = asyncio.run(self.sched.store_message_file(PID, "a.png", upload()))
+        self.sched.post_conversation_message(talk, "look", file_ids=[file["file_id"]])
+        (turn,) = self.sched.schedule_brain_turns()
+        self.assertEqual([item["file_id"] for item in self.sched.get_diagnostic(turn["diag_id"])["payload"]["files"]],
+                         [file["file_id"]])
+        self.assertNotIn("seen-on-the-screen", "\n".join(self.storage._conn.iterdump()))
+
+
 class TaskClosureTests(InvariantTestCase):
     guardrails = {"max_retries_per_task": 1, "max_consecutive_failures": 10}
 
@@ -4279,6 +4305,35 @@ class PostMergeVerificationTests(InvariantTestCase):
         self.answer("t2")
         self.assertEqual(self.integration_head(), second["candidate_commit"])
 
+    def test_an_undo_adds_a_verified_commit_and_rewrites_nothing(self) -> None:
+        """F85, invariants 2, 3 and 7: a task is taken out by a new commit that a Worker verified, or not at all."""
+        self.submit("t1", "t2")
+        for task_id, name in (("t1", "a.txt"), ("t2", "b.txt")):
+            self.finish(task_id, name)
+            self.sched.accept_and_merge_task(project_id=PID, task_id=task_id)
+            self.answer(task_id)
+        both = self.integration_head()
+
+        def undo_and_answer(passed: bool) -> None:
+            self.assertEqual(self.sched.undo_task(PID, "t1")["status"], "VERIFYING")
+            self.assertEqual((self.integration_head(), self.task("t1")["status"]), (both, "ACCEPTED"))
+            row = self.storage.query_one("SELECT * FROM task_undos ORDER BY rowid DESC LIMIT 1")
+            self.assertGreater(row["deadline_ts"], time.time())
+            self.sched.record_diagnostic_result(diag_id=row["diag_id"], result={
+                "status": "PASSED" if passed else "FAILED",
+                "checks": [{"name": "suite", "passed": passed, "exit_code": 0 if passed else 1}],
+            })
+
+        undo_and_answer(False)
+        self.assertEqual((self.integration_head(), self.task("t1")["status"]), (both, "ACCEPTED"))
+        undo_and_answer(True)
+        self.assertEqual(self.task("t1")["status"], "CANCELLED")
+        listed = subprocess.run(
+            ["git", "--git-dir", str(self.bare), "log", "--format=%H", "--first-parent", "-n", "2", "agent/integration"],
+            capture_output=True, text=True, check=True,
+        ).stdout.split()
+        self.assertEqual(listed[1], both, "one commit on top of what was there")
+
     def test_integration_moved_meanwhile_rebuilds_instead_of_overwriting(self) -> None:
         self.submit("t1", "t2")
         self.finish("t1", "a.txt")
@@ -4957,6 +5012,23 @@ class BrainTurnTests(InvariantTestCase):
         self.finish(turn, ok=False)  # a duplicate result for a finished turn changes nothing
         self.assertEqual((self.brain()["lease_holder"], self.brain()["turn_failures"]), (next_turn["diag_id"], 0))
 
+    def test_a_stopped_turn_keeps_its_lease_until_its_worker_ends_it_and_is_not_tried_again(self) -> None:
+        self.register(worker_capabilities=["brain.turn_stop"], executors=[{
+            "agent_id": self.BRAIN, "executor_type": "codex", "adapter_mode": "cli_exec", "health": "READY",
+            "health_detail": "", "capabilities": ["static_review"], "max_concurrency": 1, "current_load": 0,
+        }])
+        talk = self.sched.create_conversation(project_id=PID, brain_id=self.BRAIN)["conversation_id"]
+        self.sched.post_conversation_message(talk, "one")
+        (turn,) = self.sched.schedule_brain_turns()
+        self.sched.get_worker_runtime_config("node-1")
+        self.sched.post_conversation_message(talk, "two")
+        self.assertEqual(self.sched.stop_conversation_turn(talk)["state"], "stopping")
+        self.assertEqual(self.sched.schedule_brain_turns(), [], "its CLI may still run: no second one beside it")
+        self.finish(turn, ok=False)
+        self.assertEqual((self.brain()["driver_state"], self.brain()["turn_failures"]), ("IDLE", 0))
+        (following,) = self.sched.schedule_brain_turns()
+        self.assertEqual(len(self.payload(following)["event_seqs"]), 1, "only what the stopped turn was not about")
+
     def test_valid_interactive_heartbeat_suppresses_turns(self) -> None:
         brain = self.brain()
         with self.storage.transaction() as conn:
@@ -5057,8 +5129,8 @@ class BrainTurnTests(InvariantTestCase):
         self.finish(retry)
 
         planned = self.sched.start_conversation_run(conversation, goal="by the operator")["run"]["run_id"]
-        self.sched.cancel_run(project_id=PID, run_id=planned)
         (woken,) = self.sched.schedule_brain_turns()
+        self.sched.cancel_run(project_id=PID, run_id=planned)
         late = self.sched.reply_from_brain(self.BRAIN, PID, "more", propose_run={"goal": "more"})["proposal"]
         self.assertIsNone(late["run_id"])
         self.assertIn("no operator message", late["note"])
@@ -5185,6 +5257,55 @@ class BrainTurnTests(InvariantTestCase):
         (turn,) = self.sched.schedule_brain_turns()
         self.finish(turn)
         self.assertEqual((self.brain()["driver_state"], self.brain()["turn_quota_waits"]), ("IDLE", 0))
+
+    def read_quota(self, remaining: float, *, age_sec: int = -60, weekly: float = 90) -> None:
+        now = datetime.now(timezone.utc).replace(microsecond=0)
+        resets_at = (now + timedelta(hours=5)).isoformat()
+        self.register(executors=[{
+            "agent_id": self.BRAIN, "executor_type": "codex", "adapter_mode": "cli_exec", "health": "READY",
+            "health_detail": "", "capabilities": ["static_review"], "max_concurrency": 1, "current_load": 0,
+            "account": {
+                "auth_mode": "subscription", "source": "test", "checked_at": utc_now_iso(),
+                "observed_at": (now - timedelta(seconds=age_sec)).isoformat().replace("+00:00", "Z"),
+                "windows": [{"name": "5h", "remaining_percent": remaining, "resets_at": resets_at},
+                            {"name": "weekly", "remaining_percent": weekly, "resets_at": resets_at}],
+            },
+        }])
+
+    def test_a_brain_goes_on_as_soon_as_a_newer_reading_shows_quota_but_only_once_in_a_row(self) -> None:
+        """B207: more quota was bought, and the Brain still waited for the reset its CLI had named."""
+        self.sched.post_operator_message(self.BRAIN, PID, "status?")
+        spent = {"detail": "You've hit your usage limit", "resets_at": (datetime.now(timezone.utc) + timedelta(days=1)).isoformat()}
+        (turn,) = self.sched.schedule_brain_turns()
+        self.finish(turn, ok=False, quota=spent)
+        self.assertEqual(self.sched.release_brain_quota_waits(), [], "no reading")
+        for label, reading in {
+            "still used up": {"remaining": 0}, "one window is used up": {"remaining": 100, "weekly": 0},
+            "read before the failure": {"remaining": 100, "age_sec": 60},
+        }.items():
+            self.read_quota(**reading)
+            self.assertEqual(self.sched.release_brain_quota_waits(), [], label)
+            self.assertEqual(self.sched.schedule_brain_turns(), [], label)
+        self.read_quota(100)
+        self.assertEqual(self.sched.release_brain_quota_waits(), [self.BRAIN])
+        (shown,) = [b for b in self.sched.list_brains() if b["brain_id"] == self.BRAIN]
+        self.assertEqual((shown["driver_state"], shown["quota_resume_at"]), ("IDLE", None), "the page says so at once")
+        (turn,) = self.sched.schedule_brain_turns()
+        self.assertIn("status?", self.payload(turn)["prompt"])
+        # The provider refuses again: that reading was wrong, so this wait is served in full.
+        self.finish(turn, ok=False, quota=spent)
+        self.read_quota(100, age_sec=-120)
+        self.assertEqual(self.sched.release_brain_quota_waits(), [])
+        self.assertEqual(self.sched.schedule_brain_turns(), [])
+        # The operator can still have it try at once, and a turn that succeeds makes the next wait a first one again.
+        self.sched.wake_brain(self.BRAIN)
+        (turn,) = self.sched.schedule_brain_turns()
+        self.finish(turn)
+        self.sched.post_operator_message(self.BRAIN, PID, "and now?")
+        (turn,) = self.sched.schedule_brain_turns()
+        self.finish(turn, ok=False, quota=spent)
+        self.read_quota(100, age_sec=-180)
+        self.assertEqual(self.sched.release_brain_quota_waits(), [self.BRAIN])
 
     def test_another_model_gives_a_stopped_brain_exactly_one_more_turn(self) -> None:
         from ma_broker.scheduling.brain_turns import BRAIN_TURN_MAX_FAILURES

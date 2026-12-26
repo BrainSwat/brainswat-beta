@@ -148,6 +148,62 @@ async def test_a_suggestion_waits_in_the_inbox_until_the_operator_moves_the_note
     assert retake.status_code == 403, "a preference the operator put into a project is theirs there"
 
 
+async def test_a_deleted_or_moved_note_comes_back_as_it_was(env):
+    sched, studio, remember = env["sched"], env["studio"], env["remember"]
+    whole = lambda: sched.storage.query_all("SELECT * FROM memory_notes ORDER BY note_id")  # noqa: E731
+    waiting = lambda: [i["note_id"] for i in sched.get_operator_inbox(PID)["items"] if i["kind"] == "memory_suggestion"]  # noqa: E731
+    note = (await remember("Report once per batch.", applies_everywhere=True)).json()["note"]["id"]
+    with sched.storage.transaction() as conn:  # an old note, of a conversation
+        conn.execute("UPDATE memory_notes SET created_at = '2026-01-02T03:04:05Z', updated_at = '2026-02-03T04:05:06Z', source_conversation_id = 'c-1'")
+    before = whole()
+    for change in ("DELETE", "POST"):
+        assert (await studio(change, f"memory/{note}" + ("/promote" if change == "POST" else ""))).status_code == 200
+        assert "project" not in (await env["snapshot"]()).get("memory", {}) and waiting() == [], "gone at once for the planner"
+        assert (await studio("POST", f"memory/{note}/restore")).status_code == 200
+        assert whole() == before and waiting() == [note], "author, origin, times, layer and the open question"
+        assert (await studio("POST", f"memory/{note}/restore")).status_code == 409, "once"
+
+    # What says the same in the other layer took its place there; the undo brings back this one.
+    await studio("POST", f"projects/{PID}/memory", scope="service", text="Report once per batch.")
+    assert (await studio("POST", f"memory/{note}/promote")).json()["note_id"] != note
+    assert (await studio("POST", f"memory/{note}/restore")).status_code == 200
+    assert await layers(env) == (["Report once per batch."], ["Report once per batch."])
+
+
+async def test_an_undo_never_overwrites_what_came_after(env):
+    sched, studio, remember = env["sched"], env["studio"], env["remember"]
+    add = lambda text, scope="project": studio("POST", f"projects/{PID}/memory", scope=scope, text=text)  # noqa: E731
+    back = lambda note: studio("POST", f"memory/{note}/restore", lang="zh")  # noqa: E731
+
+    moved = (await add("Ask first.")).json()["note_id"]
+    await studio("POST", f"memory/{moved}/promote")
+    await studio("PATCH", f"memory/{moved}", text="Always ask first.")
+    assert (await back(moved)).status_code == 409 and await layers(env) == (["Always ask first."], [])
+
+    said = (await add("Use cents.")).json()["note_id"]
+    await studio("DELETE", f"memory/{said}")
+    await remember("Use cents.")
+    assert "内容相同" in (await back(said)).json()["detail"]
+    for index in range(1, MEMORY_LIMITS["project"]):
+        await add(f"rule {index}")
+    last = (await studio("GET", f"projects/{PID}/memory")).json()["project"][-1]["note_id"]
+    await studio("DELETE", f"memory/{last}")
+    await add("in its place")
+    assert "到上限了" in (await back(last)).json()["detail"] and len((await layers(env))[1]) == MEMORY_LIMITS["project"]
+
+    with sched.storage.transaction() as conn:
+        conn.execute("UPDATE memory_undo SET changed_at = '2026-01-01T00:00:00Z'")
+    sched.reap_memory_undo()
+    assert sched.storage.query_all("SELECT * FROM memory_undo") == [], "a deleted text is not kept"
+    assert "撤销不了" in (await back(last)).json()["detail"]
+
+
+async def test_what_the_operator_changes_is_in_the_planners_next_snapshot(env):
+    note = (await env["remember"]("Round at the end.")).json()["note"]["id"]
+    assert (await env["studio"]("PATCH", f"memory/{note}", text="Round each line.")).status_code == 200
+    assert (await env["snapshot"]())["memory"]["project"] == [{"id": note, "text": "Round each line.", "by": "operator"}]
+
+
 async def test_every_snapshot_carries_the_notes_without_taking_room_from_tasks_and_runs(env):
     sched, studio = env["sched"], env["studio"]
     sched.set_topology_policy(PID, {"brain_dispatch": {BRAIN: ["local-mock-1"]}})

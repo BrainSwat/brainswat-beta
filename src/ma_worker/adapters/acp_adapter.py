@@ -75,6 +75,7 @@ from ma_worker.adapters.base import (
     with_summary_instructions,
 )
 from ma_worker.discovery import discover_cli_version, find_program
+from ma_worker.skills import opencode_env
 from ma_worker.win_job import ManagedProcess, spawn_managed_process
 
 PROTOCOL_VERSION = 1
@@ -433,6 +434,8 @@ class AcpAdapter(ExecutorAdapter):
 
     def _launch_env(self, invocation: ExecutionInvocation | None = None) -> dict[str, str]:
         env = super()._launch_env(invocation)
+        if invocation is not None and invocation.skills_dir:  # only OpenCode is ever given any
+            env |= opencode_env(invocation.skills_dir, env.get("OPENCODE_CONFIG_CONTENT"))
         return {**env, **workbuddy.RUN_ENV} if self.workbuddy else env
 
     # ---- model probe ----------------------------------------------------------------------------------

@@ -7,6 +7,7 @@ import { draftSent, moveDraft, sending, setDraft, useDraft, useSending } from ".
 import { anotherOpen, asked, nextStep, noteState, timeline, type Entry } from "./taskTalk";
 import { Gallery, Said } from "./Files";
 import { pictured } from "./markdown";
+import { PHONE } from "./frame";
 import { T, clock, lang } from "./i18n";
 import { OPEN_RUN, RUNNING, activity, headline } from "./model";
 import { standOf } from "./TaskDialog";
@@ -15,6 +16,8 @@ import { Agreement, LevelChoice, LevelTag, SendButton, agreeFirst, usePermission
 import { LEVELS, levelOf, sending as sendingWith } from "./permissionText";
 import type { Conversation, InboxItem, Level, Run, Task, TaskDetail } from "./types";
 import { Icon, Prose, useAct, useSay } from "./ui";
+import { UndoPart } from "./Undo";
+import { isUndone } from "./flow";
 
 const AWAY = {
   offline: ["规划者离线了，你可以直接决定。", "The orchestrator is offline, so you can decide."],
@@ -106,7 +109,7 @@ export function Child({ taskId, desk, tick, view, planner, open }: {
   const task = detail?.task;
   const runs = desk.ws.snap.snapshot?.runs ?? [];
   const busyElsewhere = Boolean(task && anotherOpen(runs, view.run_ids, task.run_id, OPEN_RUN));
-  const next = task ? nextStep(task.status, { run: busyElsewhere, closed: view.read_only || Boolean(view.archived_at) }) : null;
+  const next = task ? nextStep(task.status, { run: busyElsewhere, closed: view.read_only || Boolean(view.archived_at), undone: isUndone(task) }) : null;
   const who = agentName(desk, task?.target_agent);
   const { item, mine: found, early } = decisionFor(taskId, detail, desk);
   const entries = detail ? timeline(detail, (id) => agentName(desk, id) || T("执行者", "an agent"), { id: view.brain_id, name: planner }) : [];
@@ -114,9 +117,9 @@ export function Child({ taskId, desk, tick, view, planner, open }: {
   // A message that starts the agent again gives it a permission; a task that only looks keeps to that.
   const [level, setLevel] = useState<Level | null>(null);
   const starts = next?.how === "continue" || next?.how === "retry";
-  const permission = usePermission(starts ? task!.target_agent : null, desk);
+  const permission = usePermission(starts && !PHONE ? task!.target_agent : null, desk);
   const auto = task ? levelOf(task, permission) : "edit_net";
-  const chooses = starts && auto !== "read";
+  const chooses = starts && !PHONE && auto !== "read";
   const plan = sendingWith(permission, who, chooses ? level : null, auto);
   const live = Boolean(task && RUNNING.includes(task.status));
   const from = task ? asked(task.spec.objective.summary).from : null;
@@ -171,6 +174,7 @@ export function Child({ taskId, desk, tick, view, planner, open }: {
         {from && <p className="h">{T("接着这个任务做的：", "Goes on from: ")}<button className="link" onClick={() => open(from)}>{runs.flatMap((r) => r.tasks).find((t) => t.task_id === from)?.title.replace(/^\[续\] /, "") ?? from}</button></p>}
         {entries.map((entry, i) => <Row key={entry.id} entry={entry} desk={desk} detail={detail} planner={planner} live={live && i === entries.length - 1} />)}
         {live && <p className="busy m" aria-live="off">{(task.progress?.last_action && activity(task.progress.last_action)) || T(`${who} 正在做…`, `${who} is working…`)}</p>}
+        <UndoPart key={taskId} task={task} desk={here} tick={detail} told />
         {item && <div className={found ? "m ask" : "m done"}><b>{found || !early ? headline(item) : T("等规划者审查", "Waiting for the orchestrator's review")}</b>
           <p>{[!found && (early ? T("你也可以现在就决定。", "You can also decide now.") : T("规划者会决定，你也可以现在就决定。\n", "The orchestrator decides about it; you can also decide now.\n")), whyMe(item), untested ? T(`${who} 做完了，没有验收命令检查过它。`, `${who} finished it; no check has tested it.`) : itemDetail(item, desk)].filter(Boolean).join(T("", " "))}</p>
           {desk.reviewing.has(taskId) ? <Reviewing /> : <ItemActions item={item} desk={here} primary={found && !desk.reviewing.size} />}</div>}

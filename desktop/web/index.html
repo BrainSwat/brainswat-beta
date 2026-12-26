@@ -1,13 +1,32 @@
 <!doctype html>
+<html data-shell="windows">
 <meta charset="utf-8">
 <title>BrainSwat</title>
 <style>
   :root { color-scheme: light dark }
   body { margin: 0; height: 100vh; display: grid; place-content: center; justify-items: center; gap: 18px; background: light-dark(#f7f7f5, #111215); }
   img { width: 72px; height: 72px }
-  i { width: 120px; height: 3px; border-radius: 2px; overflow: hidden; background: light-dark(#e4e4e0, #2a2c31) }
-  i::after { content: ""; display: block; width: 40px; height: 100%; border-radius: 2px; background: #ff6a00; animation: go 1.1s ease-in-out infinite alternate }
+  body > i { width: 120px; height: 3px; border-radius: 2px; overflow: hidden; background: light-dark(#e4e4e0, #2a2c31) }
+  body > i::after { content: ""; display: block; width: 40px; height: 100%; border-radius: 2px; background: #ff6a00; animation: go 1.1s ease-in-out infinite alternate }
   @keyframes go { to { transform: translateX(80px) } }
-  @media (prefers-reduced-motion: reduce) { i::after { animation: none } }
+  @media (prefers-reduced-motion: reduce) { body > i::after { animation: none } }
+  /* the top of the window, as app/src/window.css has it */
+  .hold { position: fixed; inset: 0 0 auto; height: 48px; app-region: drag }
+  .caption { position: fixed; right: 0; top: 0; display: flex; color: light-dark(#595953, #aaaaa2) }
+  .caption i { display: grid; place-items: center; width: 46px; height: 48px }
+  .caption svg { width: 16px; height: 16px; fill: none; stroke: currentColor; stroke-width: 1 }
+  [data-window~=min-hot] .min, [data-window~=max-hot] .max { background: light-dark(#1a1a1214, #ffffff1a) }
+  [data-window~=min-down] .min, [data-window~=max-down] .max { background: light-dark(#1a1a122b, #ffffff29) }
+  [data-window~=close-hot] .close { background: #c42b1c; color: #fff }
+  [data-window~=close-down] .close { background: #a92518; color: #fff }
+  [data-window~=away] .caption { opacity: .5 }
+  .again, [data-window~=maximised] .once { display: none }
+  [data-window~=maximised] .again { display: inline }
 </style>
+<div class="hold"></div>
 <img src="icon.png" alt="BrainSwat"><i></i>
+<div class="caption" aria-hidden="true">
+  <i class="min"><svg viewBox="0 0 16 16"><path d="M3.5 8h9"/></svg></i>
+  <i class="max"><svg viewBox="0 0 16 16"><rect class="once" x="3.5" y="3.5" width="9" height="9" rx="1"/><path class="again" d="M5.5 5.5v-1a1 1 0 0 1 1-1h5a1 1 0 0 1 1 1v5a1 1 0 0 1-1 1h-1m-7-4a1 1 0 0 1 1-1h5a1 1 0 0 1 1 1v5a1 1 0 0 1-1 1h-5a1 1 0 0 1-1-1z"/></svg></i>
+  <i class="close"><svg viewBox="0 0 16 16"><path d="m3.5 3.5 9 9m0-9-9 9"/></svg></i>
+</div>

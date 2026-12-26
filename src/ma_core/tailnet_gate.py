@@ -1,5 +1,6 @@
 """The entrance for other computers of the tailnet: a second listener on this computer's Tailscale address, and the gate
-in front of the application that decides who passes.
+in front of the application that decides who passes. The one for a phone (`ma_core/phone_gate.py`) is built from the same
+parts: `Gate` and `Entrance`.
 
 The gate trusts nothing the application's own checks trust in local mode: not the client's address, not the shared Worker,
 HMAC and operator secrets (public `dev-*` values there). A caller is one paired node, by the credential issued to it, or a
@@ -44,6 +45,7 @@ RETRY_SEC = 5.0
 STOP_SEC = 3  # as the main server (`ma_core/serve.py`)
 
 _ID = r"[A-Za-z0-9_-]{1,96}"
+_PATH = re.compile(r"(/[A-Za-z0-9_-][A-Za-z0-9._-]*)+")
 _REQUESTS = "/api/tailnet/requests"
 _REQUEST = re.compile(rf"{_REQUESTS}/({_ID})")
 _ENV_LOCKS = re.compile(r"/api/v1/worker/env-locks/(acquire|heartbeat|release)")
@@ -53,8 +55,10 @@ _NODE_CALLS = (
     ("GET", _CONFIG),
     ("GET", re.compile(r"/api/v1/worker/stream")),
     ("GET", re.compile(r"/api/v1/worker/release(/wheel)?")),
+    ("GET", re.compile(rf"/api/v1/worker/skills/{_ID}")),
     ("POST", re.compile(rf"/api/v1/worker/tasks/{_ID}/(heartbeat|report|artifacts)")),
     ("POST", re.compile(rf"/api/v1/worker/diagnostics/{_ID}/(result|progress)")),
+    ("GET", re.compile(rf"/api/v1/worker/diagnostics/{_ID}/files/{_ID}")),
 )
 _BRAIN = re.compile(rf"/api/v1/brain(/{_ID})+")
 _GIT_REFS = re.compile(rf"/git/{_ID}\.git/info/refs")
@@ -78,12 +82,14 @@ class _No(Exception):
         self.status, self.detail, self.reason, self.challenge = status, detail, reason, challenge
 
 
-async def _answer(send: Send, status: int, body: dict[str, Any], *, challenge: bool = False) -> None:
+async def _answer(send: Send, status: int, body: dict[str, Any], *, challenge: bytes = b"", cookie: str = "") -> None:
     data = json.dumps(body, ensure_ascii=False).encode()
     headers = [(b"content-type", b"application/json"), (b"content-length", str(len(data)).encode()),
                (b"cache-control", b"no-store")]
-    if challenge:  # git sends its credential only when it is asked for one
-        headers.append((b"www-authenticate", b'Basic realm="ma-git"'))
+    if challenge:
+        headers.append((b"www-authenticate", challenge))
+    if cookie:
+        headers.append((b"set-cookie", cookie.encode("latin-1")))
     await send({"type": "http.response.start", "status": status, "headers": headers})
     await send({"type": "http.response.body", "body": data})
 
@@ -137,11 +143,15 @@ def _token(authorization: bytes | None, *, basic: bool = False) -> str:
     return ""
 
 
-class TailnetGate:
-    def __init__(self, app: ASGIApp, sched: Any, host: TailnetHost, *, network: str = TAILNET, recheck_sec: float = RECHECK_SEC) -> None:
+class Gate:
+    """What every gate on this address does: it reads a request in one way only, and ends what runs when its caller may no
+    longer be here. `_serve` decides."""
+
+    single: frozenset[bytes] = _SINGLE
+    challenge = b'Basic realm="ma-git"'  # git sends its credential only when it is asked for one
+
+    def __init__(self, app: ASGIApp, *, network: str = TAILNET, recheck_sec: float = RECHECK_SEC) -> None:
         self._app = app
-        self._sched = sched
-        self._host = host
         self._network = ipaddress.ip_network(network)
         self._recheck_sec = recheck_sec
         self.authority = ""  # `address:port` it is reached at; set by the listener
@@ -155,11 +165,17 @@ class TailnetGate:
             await self._serve(scope, receive, send)
         except _No as no:
             await _answer(send, no.status, {"detail": no.detail, **({"reason": no.reason} if no.reason else {})},
-                          challenge=no.challenge)
+                          challenge=self.challenge if no.challenge else b"")
         except Refused as refused:
             await _answer(send, refused.status, {"detail": refused.reason, "reason": refused.reason})
 
+    async def _serve(self, scope: Scope, receive: Receive, send: Send) -> None:
+        raise NotImplementedError
+
     # --- what is odd is refused, not repaired -------------------------------------------------------------------------
+
+    def _plain(self, path: str) -> bool:
+        return _PATH.fullmatch(path) is not None
 
     def _checked(self, scope: Scope) -> tuple[str, dict[bytes, bytes]]:
         """The path and the headers, if there is only one way to read them."""
@@ -172,17 +188,16 @@ class TailnetGate:
         path = scope.get("path", "")
         if (
             scope.get("raw_path", path.encode()) != path.encode("utf-8", "replace") or scope.get("root_path")
-            or not re.fullmatch(r"(/[A-Za-z0-9_-][A-Za-z0-9._-]*)+", path)
+            or not self._plain(path)
         ):
             raise _No()
         headers: dict[bytes, bytes] = {}
         for name, value in scope.get("headers", []):
             name = name.lower()
-            if name in headers and name in _SINGLE:
+            if name in headers and name in self.single:
                 raise _No(400, "Bad request")
             headers[name] = value
-        # No page in a browser has business here: another site could otherwise ask to join in the user's name.
-        if b"origin" in headers or b"sec-fetch-site" in headers or headers.get(b"host", b"").decode("latin-1") != self.authority:
+        if headers.get(b"host", b"").decode("latin-1") != self.authority:
             raise _No()
         try:
             named = parse_qs(scope.get("query_string", b"").decode("latin-1"), keep_blank_values=True, max_num_fields=32)
@@ -192,10 +207,48 @@ class TailnetGate:
             raise _No(400, "Bad request")
         return path, headers
 
+    async def _watched(self, scope: Scope, receive: Receive, send: Send, still: Callable[[], Any]) -> None:
+        """Run the application for as long as the caller may be here: a Brain waits up to an hour for events, and a
+        computer that was removed must not go on listening."""
+        started = False
+
+        async def sending(message: dict[str, Any]) -> None:
+            nonlocal started
+            started = started or message["type"] == "http.response.start"
+            await send(message)
+
+        work = asyncio.ensure_future(self._app(scope, receive, sending))
+        try:
+            while not (await asyncio.wait({work}, timeout=self._recheck_sec))[0]:
+                if asyncio.iscoroutine(asked := still()):
+                    await asked
+            work.result()
+        except _No:
+            if not started:
+                raise  # once the work has ended, see below
+        finally:
+            await self._end(work)
+
+    @staticmethod
+    async def _end(work: asyncio.Future[Any]) -> None:
+        if not work.done():
+            work.cancel()
+            await asyncio.gather(work, return_exceptions=True)
+
+
+class TailnetGate(Gate):
+    def __init__(self, app: ASGIApp, sched: Any, host: TailnetHost, *, network: str = TAILNET, recheck_sec: float = RECHECK_SEC) -> None:
+        super().__init__(app, network=network, recheck_sec=recheck_sec)
+        self._sched = sched
+        self._host = host
+
     # --- who passes ---------------------------------------------------------------------------------------------------
 
     async def _serve(self, scope: Scope, receive: Receive, send: Send) -> None:
         path, headers = self._checked(scope)
+        # No page in a browser has business here: another site could otherwise ask to join in the user's name.
+        if b"origin" in headers or b"sec-fetch-site" in headers:
+            raise _No()
         method = scope["method"]
         authorization = headers.get(b"authorization")
         if path.startswith("/api/tailnet/"):
@@ -291,33 +344,6 @@ class TailnetGate:
             headers.append((b"x-ma-worker-node", node_id.encode("latin-1")))
         return {**scope, "headers": headers}
 
-    async def _watched(self, scope: Scope, receive: Receive, send: Send, still: Callable[[], Any]) -> None:
-        """Run the application for as long as the caller may be here: a Brain waits up to an hour for events, and a
-        computer that was removed must not go on listening."""
-        started = False
-
-        async def sending(message: dict[str, Any]) -> None:
-            nonlocal started
-            started = started or message["type"] == "http.response.start"
-            await send(message)
-
-        work = asyncio.ensure_future(self._app(scope, receive, sending))
-        try:
-            while not (await asyncio.wait({work}, timeout=self._recheck_sec))[0]:
-                still()
-            work.result()
-        except _No:
-            if not started:
-                raise  # once the work has ended, see below
-        finally:
-            await self._end(work)
-
-    @staticmethod
-    async def _end(work: asyncio.Future[Any]) -> None:
-        if not work.done():
-            work.cancel()
-            await asyncio.gather(work, return_exceptions=True)
-
     # --- asking to join -----------------------------------------------------------------------------------------------
 
     async def _joining(
@@ -384,7 +410,7 @@ class Entrance:
     the scheduler belongs, and whatever happens to it, the main server goes on."""
 
     def __init__(
-        self, gate: TailnetGate, *, on_change: Callable[[], None], ports: tuple[int, ...] = TAILNET_PORTS,
+        self, gate: Gate, *, on_change: Callable[[], None], ports: tuple[int, ...] = TAILNET_PORTS,
         bind: Callable[[str, int], socket.socket] = _bind, retry_sec: float = RETRY_SEC,
     ) -> None:
         self._gate = gate

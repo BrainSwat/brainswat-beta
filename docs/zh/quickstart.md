@@ -22,7 +22,7 @@ curl -fsSL https://raw.githubusercontent.com/BrainSwat/brainswat-beta/main/insta
 
 脚本不需要 sudo，自带 Python。装完终端找不到 `bswat` 时，照脚本最后几行说的做，再重开终端。
 
-**在 Windows 上用命令行装：** 要在手机上打开，或者让别的电脑用命令加入时，用这种方式代替安装包。先装 [Git for Windows](https://git-scm.com/download/win)，再在 PowerShell 里运行：
+**在 Windows 上用命令行装：** 要在别的电脑的浏览器里打开，或者让别的电脑用命令加入时，用这种方式代替安装包。先装 [Git for Windows](https://git-scm.com/download/win)，再在 PowerShell 里运行：
 
 ```powershell
 irm https://raw.githubusercontent.com/BrainSwat/brainswat-beta/main/install.ps1 | iex

@@ -261,6 +261,8 @@ def register_live_upstream_routes(app: FastAPI, *, cfg: BrokerConfig, sched: Bro
         commit = upstream["integration_commit"]
         if not commit:
             raise HTTPException(status_code=409, detail=f"Project '{project_id}' has no code yet")
+        if sched.undo_open(project_id):
+            raise HTTPException(status_code=409, detail=tr("undo.delivery_waits"))
         target = str((body or {}).get("branch") or "").strip().removeprefix("refs/heads/") or upstream["push_branch"]
         refuse = [*upstream["protected_branches"], upstream["branch"], upstream["local_branch"], "main", "master"]
         if not valid_branch_name(target):

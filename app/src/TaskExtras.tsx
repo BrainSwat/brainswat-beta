@@ -1,6 +1,7 @@
 import { useState } from "react";
 import type { Desk } from "./Actions";
 import { api, q } from "./api";
+import { PHONE } from "./frame";
 import { T } from "./i18n";
 import type { Attempt, InboxItem, Task, TaskDetail } from "./types";
 import { useAct, useCopy, useSay } from "./ui";
@@ -30,7 +31,7 @@ export function OpenSession({ attempt, taskId, desk }: { attempt: Attempt; taskI
 /** What the operator can answer to a task that stopped because it may not do enough, before anyone else has. */
 export function raiseItem(task: Task, projectId: string): InboxItem | undefined {
   const needs = task.permission?.needs;
-  if (!needs) return undefined;
+  if (!needs || PHONE) return undefined;
   return { kind: "needs_decision", run_id: null, task_id: task.task_id, task_title: task.title, agent_id: task.target_agent, permission: task.permission,
     actions: [{ id: "retry", method: "POST", path: `/api/live/tasks/${q(task.task_id)}/retry`, body: { project_id: projectId, permission_level: needs.level } }] };
 }
@@ -63,6 +64,7 @@ export function Exploration({ detail, desk }: { detail: TaskDetail; desk: Desk }
       await desk.refresh();
     });
   };
+  if (PHONE) return null;
   return <div className="acts"><button disabled={busy || Boolean(branch.usedBy)} onClick={remove}>{T("删除这次探索的分支", "Delete this exploration's branch")}</button>
     {branch.usedBy && <p className="h">{T(`「${branch.usedBy.title}」正接着它做，做完才能删。`, `“${branch.usedBy.title}” goes on from it; delete it after that ends.`)}</p>}</div>;
 }

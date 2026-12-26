@@ -17,6 +17,15 @@ export interface Task {
   progress?: { stalled?: boolean; last_action?: string | null; started_at?: string; fix_round?: number; files_changed?: number; additions?: number; deletions?: number;
     verification?: { name: string; index: number; total: number }; env_wait?: { env_id: string } } | null;
   verification?: { report_status: string | null; summary: string | null; results: { name: string; passed: boolean }[] };
+  undo?: Undo;
+}
+/** Taking an accepted task's change out again, or putting it back (`RESTORE`): the last one of the task. */
+export interface Undo {
+  undo_id: string; action: "UNDO" | "RESTORE"; status: "VERIFYING" | "READY" | "DONE" | "CONFLICT" | "FAILED" | "ERROR"; checked: boolean;
+  files: string[]; failed_checks: { name: string; detail?: string }[]; reason: string | null; helper: { task_id: string; status: string } | null; at: string;
+}
+export interface UndoPlan {
+  action: Undo["action"]; available: boolean; reason: string | null; checks: boolean; dependents: { task_id: string; title: string; status: string }[]; last: Undo | null;
 }
 
 export interface Run { run_id: string; title: string; status: string; started_at: string; tasks: Task[] }
@@ -40,7 +49,7 @@ export interface TimerRule {
   consecutive_failures: number; disabled_reason: string | null; next_fire_local: string | null;
   recent_fires: { fired_at: string; outcome: string; reason: string | null; run_result: string | null }[];
 }
-export interface Note { note_id: string; text: string; author: string; author_name?: string; updated_at: string }
+export interface Note { note_id: string; text: string; author: string; author_name?: string; updated_at: string; suggestion: "pending" | "declined" | null; source: { conversation_id: string; project_id: string; title: string | null } | null }
 export interface Memory { service: Note[]; project: Note[]; limits: { service: number; project: number }; max_chars: number }
 export interface SyncPlan {
   kind: string | null; available: boolean; reason_code: string | null; reason: string | null; behind: number | null; ahead: number | null;
@@ -103,16 +112,19 @@ export interface FeedCard {
   seq: number; at: string; kind: string; run_id: string | null; text?: string; truncated?: boolean; summary?: string;
   tasks?: TaskLine[]; task?: TaskLine; title?: string; goal?: string; message_id?: string; feedback?: string; reason?: string;
   reasons?: string[]; failed_checks?: string[]; started_by?: string; from_message_id?: string | null;
-  counts?: { accepted: number; failed: number; cancelled: number; explored?: number };
+  counts?: { accepted: number; failed: number; cancelled: number; explored?: number; undone?: number };
   proposal?: { title?: string; goal?: string; tasks?: { title?: string }[]; run_id: string | null; startable: boolean };
   turn?: { steps: string[]; count: number; after_reply: boolean };
   pr_url?: string; pr_number?: number; auto_merged?: boolean;
 }
 export interface FeedState {
   brain: { brain_id: string; driver_state: string; driver_detail: string; turn_here: boolean; managed: boolean;
+    /** Whether the turn here can be stopped, or is being stopped. */ turn_stop: "can" | "too_old" | "stopping" | null;
     stopped: { reason: string; limit: boolean } | null; steps: { steps: string[] } | null } | null;
   run: { run_id: string; status: string } | null;
 }
+/** What became of a stop: see `stop_conversation_turn`. */
+export type TurnStop = "stopping" | "stopped" | "away" | "too_old" | "own_session" | "other_work" | "idle";
 export interface Feed { conversation: Conversation; cards: FeedCard[]; state: FeedState; next_seq: number; more: boolean }
 
 export interface Offer { binary: string; name: string; executor_type: string; need: "consent" | "install" | "login" }
@@ -155,7 +167,7 @@ export interface Attempt {
     metrics?: { output_tokens?: number }; verification_results?: { name: string; cmd?: string; passed: boolean; skipped?: boolean; exit_code?: number | null; output_tail?: string }[] } | null;
 }
 export interface TaskDetail {
-  task: Task & { archived_at?: string | null; escalation_reasons?: string[]; spec: { objective: { summary: string }; verification?: { commands?: Command[]; [key: string]: unknown }; task_type?: string; sandbox_mode?: string; permission_level?: Level }; notes?: TaskNote[] };
+  task: Task & { archived_at?: string | null; merge_commit?: string | null; escalation_reasons?: string[]; spec: { objective: { summary: string }; verification?: { commands?: Command[]; [key: string]: unknown }; task_type?: string; sandbox_mode?: string; permission_level?: Level }; notes?: TaskNote[] };
   attempts: Attempt[]; events: TaskEvent[];
   logs: { artifact_id: string; attempt_no: number; filename: string; content: string; truncated: boolean }[];
 }
@@ -210,6 +222,12 @@ export interface JointPlan {
 export interface SyncedPlace { source_id: string; folder: string; new_commits?: number | null; changed?: boolean | null; state?: string | null; message?: string | null }
 export interface SyncPlan { sources?: SyncedPlace[] }
 // What a card of the talk says about one attempt of a task.
+/** A picture or another file that the operator added to a message; what it is was decided by its content. */
+export interface MessageFile { file_id: string; name: string; kind: "picture" | "file"; size: number }
+export interface FeedCard { attached?: MessageFile[] }
+/** Whether files get to this planner, and whether its model is known to see pictures. */
+export interface PlannerFiles { state: "yes" | "too_old" | "own_session"; pictures: boolean }
+export interface Brain { files?: PlannerFiles | null }
 export interface FeedCard { brain_id?: string; attempt_no?: number; report_status?: string | null; digest?: { summary?: string } | null; level?: Level }
 // What an agent may do while it works on a task, lowest first.
 export type Level = "read" | "edit" | "edit_net" | "full";
@@ -266,10 +284,25 @@ export interface Tailnet {
   tailscale: { state: TailscaleState; detail: string; account: string; computer: string; ip: string; login_url: string | null; command: string | null };
   install: { supported: boolean; running: boolean; step: "download" | "check" | "install" | "firewall" | null; percent: number | null; reason: string | null; message: string | null; download_bytes: number; download_page: string };
   entrance: { state: "off" | "on" | "waiting" | "error"; address: string | null; reason: string | null; firewall?: "ok" | "missing" | "not_needed" };
+  phones: { enabled: boolean; entrance: { state: "off" | "on" | "waiting" | "error"; address: string | null; reason: string | null }; list: { id: string; name: string; added_at: string; last_seen_at: string | null }[]; /** This server can also be reached without it. */ by_address: boolean };
   peers: TailnetPeer[]; peers_at: string | null; looking: boolean;
   asking: TailnetAsking | null; requests: TailnetRequest[]; hosts: TailnetHost[];
   /** The computers that work for this one; how they are is in the list of computers. */ helpers: { node_id: string; instance_id: string; name: string }[];
 }
-export interface InboxItem { name?: string; code?: string } // `tailnet_request`: the computer that asks to join, and its code
+export interface InboxItem { name?: string; code?: string; /** On a phone: other choices are left out. */ on_the_computer?: boolean } // `tailnet_request`: the computer that asks to join, and its code
 /** Why the operator cannot make this agent a planner; null when they can. */
 export interface Worker { no_planner?: { code: string; text: string } | null }
+
+export type SkillSource = { folder?: string; commit?: string } & ({ kind: "folder"; path: string } | { kind: "git"; url: string } | { kind: "project" });
+/** `why`: what keeps it from being given a skill; `here`: it runs on this computer. */
+export interface SkillAgent { agent_id: string; name: string; cli: string; planner: boolean; why: "cli" | "old" | "window" | "folder" | null; here: boolean }
+/** One that was added; `agents` are the ticks. */
+export interface AddedSkill { skill_id: string; name: string; description: string; hash: string; source: SkillSource; agents: string[]; scripts: boolean; broken?: boolean }
+/** One the agents find by themselves; `agents` says who, null where nobody has checked. */
+export interface FoundSkill { kind: "project" | "home"; place: string; name: string; description: string; agents: Record<string, boolean | null>; scripts: boolean; broken?: boolean }
+export interface SkillsOverview { agents: SkillAgent[]; added: AddedSkill[]; found: FoundSkill[] }
+/** `text` is null for what is not text; `cut`: only its beginning. */
+export interface SkillFile { path: string; size: number; script: boolean; text: string | null; cut: boolean }
+/** `left_out`: what an agent is not handed. */
+export interface SkillContent { hash: string; name: string; description: string; folder: string; files: SkillFile[]; left_out: string[] }
+export interface SkillChange { hash: string; files: { path: string; was: SkillFile | null; now: SkillFile | null }[] }

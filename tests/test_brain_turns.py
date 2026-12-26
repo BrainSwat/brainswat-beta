@@ -1236,7 +1236,8 @@ async def test_a_message_that_asks_for_work_is_begun_in_its_own_turn_once_at_eve
 
     # A turn that answers no message may only propose: the operator starts that one from its card.
     planned = scheduler.start_conversation_run(conversation, goal="由你点开工")["run"]["run_id"]
-    scheduler.cancel_run(project_id=PROJECT, run_id=planned)
+    with scheduler.storage.transaction() as conn:  # over, with an event of it still to be read
+        conn.execute("UPDATE runs SET status = 'COMPLETED' WHERE run_id = ?", (planned,))
     (turn,) = scheduler.schedule_brain_turns()
     prompt = _payload(scheduler, turn)["prompt"]
     assert "do not start runs or add tasks" in prompt and "you decide what the message calls for" not in prompt
@@ -1422,7 +1423,7 @@ async def test_worker_refreshes_the_brain_agents_account_after_each_turn(tmp_pat
     diag = {"diag_id": "diag-1", "agent_id": BRAIN, "payload": {"brain_id": BRAIN}}
     assert await worker._diag_brain_turn(diag, DiagnosticResult()) is True
     assert probes == [(adapter, {"after_task": True})]
-    assert await worker._diag_brain_turn({"agent_id": "missing", "payload": {}}, DiagnosticResult()) is False
+    assert await worker._diag_brain_turn({"diag_id": "diag-2", "agent_id": "missing", "payload": {}}, DiagnosticResult()) is False
     assert len(probes) == 1
 
     # A used-up limit reaches the Broker with the turn's result; without a named reset, the account's is used.

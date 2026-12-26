@@ -26,11 +26,11 @@ export const STATE_LOOK: Record<Is, { glyph: Glyph; say: () => string }> = {
   merge: { glyph: "merge", say: () => T("合入中", "Merging") }, merged: { glyph: "ok", say: () => T("已合入", "Merged") },
   kept: { glyph: "ok", say: () => T("做完了", "Done") }, asks: { glyph: "review", say: () => T("等规划者决定", "Orchestrator decides") },
   conflict: { glyph: "bad", say: () => T("合入冲突", "Merge conflict") }, failed: { glyph: "bad", say: () => T("没做成", "Failed") },
-  gone: { glyph: "stop", say: () => T("已取消", "Cancelled") },
+  gone: { glyph: "stop", say: () => T("已取消", "Cancelled") }, undone: { glyph: "back", say: () => T("已撤销", "Undone") },
 };
 
 /** The shape for a state (`State.tsx`). */
-export const standIcon = (p: Pick<Phase, "is" | "mood">): Stand => (p.is === "gone" ? "gone" : p.mood === "rest" || p.mood === "hold" ? "wait" : p.mood);
+export const standIcon = (p: Pick<Phase, "is" | "mood">): Stand => (["gone", "undone"].includes(p.is) ? "gone" : p.mood === "rest" || p.mood === "hold" ? "wait" : p.mood);
 
 /** In a few words where a task stands; `reviewed`: the planner has it before it right now. */
 export function stateWords(p: Phase, more: { checked?: { index: number; total: number }; reviewed?: boolean } = {}): string {
@@ -60,6 +60,7 @@ export const EVENT_LOOK: Record<Kind, { mood: Mood; glyph: Glyph; line: "give" |
   failed: { mood: "bad", glyph: "bad", line: "project", half: true, say: () => T("没做成", "Failed") },
   stopped: { mood: "bad", glyph: "bad", line: "project", half: true, say: () => T("停下了", "Stopped") },
   cancelled: { mood: "rest", glyph: "stop", line: null, say: () => T("已取消", "Cancelled") },
+  undone: { mood: "rest", glyph: "back", line: null, say: () => T("已撤销", "Undone") },
   batchDone: { mood: "ok", glyph: "ok", line: null, say: () => T("这一批做完了", "The batch is done") },
   batchStopped: { mood: "rest", glyph: "stop", line: null, say: () => T("这一批停止了", "The batch was stopped") },
   batchPaused: { mood: "you", glyph: "hold", line: null, say: () => T("这一批暂停了", "The batch is paused") },

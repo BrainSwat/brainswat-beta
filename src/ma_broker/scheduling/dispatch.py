@@ -13,6 +13,7 @@ from ma_core.config import utc_now_iso
 from ma_core.permission_levels import PERMISSION_CAPABILITY, gaps_of, level_of
 from ma_core.schemas import validate_payload
 from ma_core.security import redact_secrets
+from ma_core.skills import SKILLS_CAPABILITY
 from ma_core.verification_commands import VerificationCommandError
 
 from ma_broker.scheduling.common import PolicyViolationError, StateConflictError, _parse_utc_dt
@@ -414,7 +415,7 @@ class DispatchMixin:
             SELECT d.task_id, d.depends_on_task_id
             FROM task_deps d
             JOIN tasks t ON t.task_id = d.task_id
-            LEFT JOIN tasks p ON p.task_id = d.depends_on_task_id AND p.run_id = t.run_id
+            LEFT JOIN tasks p ON p.task_id = d.depends_on_task_id AND p.project_id = t.project_id
             WHERE d.task_id IN ({placeholders}) AND (p.status IS NULL OR p.status != 'ACCEPTED')
             ORDER BY d.depends_on_task_id ASC
             """,
@@ -1035,6 +1036,9 @@ class DispatchMixin:
                 topology_block = ((policies[row["project_id"]].get("agent_prompts") or {}).get(row["target_agent"]) or "").strip()
                 # F56: older Workers ignore it; newer ones repeat it in the prompt and with each fix round's feedback.
                 task_language = str(policies[row["project_id"]].get("task_language") or "")
+                skills = (
+                    self._skills_for_in_tx(conn, row["target_agent"], [row["project_id"]]) if SKILLS_CAPABILITY in capabilities else []
+                )
                 claimed.append(
                     {
                         "task_spec": spec,
@@ -1051,6 +1055,7 @@ class DispatchMixin:
                         **({"topology_block": topology_block} if topology_block else {}),
                         **({"task_language": task_language} if task_language else {}),
                         **({"source_folders": folders} if folders else {}),  # older Workers ignore it
+                        **({"skills": skills} if skills else {}),
                         **({"model_choice": model_choice} if model_choice and "not_applied" not in model_choice else {}),
                         **({"permission": {"level": level}} if "not_applied" not in permission else {}),
                     }

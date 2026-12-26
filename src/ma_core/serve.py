@@ -16,7 +16,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 import uvicorn
-from fastapi.responses import RedirectResponse
+from fastapi.responses import HTMLResponse, RedirectResponse
 from fastapi import FastAPI, HTTPException, Request, Response
 from fastapi.staticfiles import StaticFiles
 
@@ -26,6 +26,7 @@ from ma_core.compression import CompressionMiddleware
 from ma_core.config import VALID_NETWORK_MODES, BrokerConfig, WorkerConfig, self_url
 from ma_core.messages import LanguageMiddleware
 from ma_core.operator_auth import (
+    from_phone,
     install_operator_auth,
     mcp_brain_hint,
     operator_login_url,
@@ -49,6 +50,7 @@ from ma_core.serve_routes.live_conversations import register_live_conversation_r
 from ma_core.serve_routes.live_env import register_live_env_routes
 from ma_core.serve_routes.live_deliveries import register_live_delivery_routes
 from ma_core.serve_routes.live_files import register_live_file_routes
+from ma_core.serve_routes.live_message_files import register_message_file_routes
 from ma_core.serve_routes.live_integrations import register_live_integration_routes
 from ma_core.serve_routes.live_nodes import register_live_node_routes
 from ma_core.serve_routes.live_runs import register_live_run_routes
@@ -56,13 +58,17 @@ from ma_core.serve_routes.live_upstream import register_live_upstream_routes
 from ma_core.serve_routes.live_source_imports import recover_source_imports, register_live_source_import_routes
 from ma_core.serve_routes.live_sources import register_live_source_routes
 from ma_core.serve_routes.live_sync import register_live_sync_routes
+from ma_core.serve_routes.live_undo import register_live_undo_routes
 from ma_core.serve_routes.live_sign_in import register_live_sign_in_routes
 from ma_core.serve_routes.live_tailnet import register_live_tailnet_routes
 from ma_core.serve_routes.live_team import register_live_team_routes
 from ma_core.serve_routes.live_app import register_live_app_routes
 from ma_core.serve_routes.live_memory import register_live_memory_routes
+from ma_core.serve_routes.live_search import register_live_search_routes
+from ma_core.serve_routes.live_skills import register_live_skill_routes
 from ma_core.serve_routes.live_timer_rules import register_live_timer_rule_routes
 from ma_core.serve_routes.studio import register_studio_routes
+from ma_core.short_folders import ShortFolders
 from ma_core.upgrade_backup import backup_before_upgrade, current_build
 from ma_worker.daemon import WorkerDaemon
 from ma_worker.thread import WorkerThread
@@ -167,13 +173,17 @@ def create_unified_app(
     register_live_source_import_routes(app, cfg=cfg, sched=sched, broker_url=broker_url, get_embedded_node_id=get_embedded_node_id)
     register_live_delivery_routes(app, sched=sched)
     register_live_sync_routes(app, cfg=cfg, store=store, sched=sched, get_embedded_node_id=get_embedded_node_id)
+    register_live_undo_routes(app, store=store, sched=sched)
     register_live_conversation_routes(app, store=store, sched=sched)
     register_live_timer_rule_routes(app, store=store, sched=sched)  # F49
     register_live_memory_routes(app, sched=sched)  # F76
+    register_live_search_routes(app, cfg=cfg, sched=sched)
+    register_live_skill_routes(app, cfg=cfg, store=store, sched=sched, get_embedded_node_id=get_embedded_node_id)  # F90
     register_live_app_routes(app, sched=sched)
     register_live_team_routes(app, cfg=cfg, store=store, sched=sched, broker_url=broker_url)
     register_live_sign_in_routes(app, cfg=cfg, sched=sched, get_embedded_node_id=get_embedded_node_id)
     register_live_file_routes(app, cfg=cfg, sched=sched)  # F64: file previews
+    register_message_file_routes(app, sched=sched)  # F84: pictures and files in a conversation
     register_live_integration_routes(app, cfg=cfg)  # F67: also registers each integration's own routes
     tailnet = register_live_tailnet_routes(app, cfg=cfg, sched=sched)
     inner_lifespan = app.router.lifespan_context
@@ -244,7 +254,11 @@ def create_unified_app(
     async def workbench_index(request: Request) -> Response:
         if not (STATIC_DIR / "app" / "index.html").is_file():
             raise HTTPException(status_code=404, detail="The workbench is not built: run `npm ci && npm run build` in app/")
-        response = await studio_asset(request, "app/index.html")
+        if not from_phone(request):
+            response = await studio_asset(request, "app/index.html")
+        else:  # the page then leaves out what a phone may not do
+            page = (STATIC_DIR / "app" / "index.html").read_text(encoding="utf-8")
+            response = HTMLResponse(page.replace("<html ", "<html data-phone ", 1), headers={"Cache-Control": "no-store"})
         response.headers["Content-Security-Policy"] = (
             "default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; frame-ancestors 'self'; "
             "base-uri 'none'; form-action 'self'"
@@ -290,6 +304,7 @@ def create_unified_app(
 
     # F39: Studio's `X-BSwat-Lang` header sets the language of operator-facing text for the request.
     app.add_middleware(LanguageMiddleware)
+    app.add_middleware(ShortFolders, sched=sched, data_dir=cfg.data_dir)
     app.add_middleware(CompressionMiddleware)
     install_operator_auth(app, cfg, is_brain_token=sched.is_brain_token)
     return app

@@ -643,6 +643,37 @@ async def test_a_push_that_fails_after_the_first_leaves_a_part_and_a_retry_does_
     assert [row["attempts"] for row in attempts] == [2, 2, 1]  # api: its push, its pull request
 
 
+async def test_a_task_is_undone_for_all_places_or_not_at_all(world):
+    """F85: one commit takes it out of every folder; what one of its places got already keeps it whole."""
+    places = three(world)
+    world.work("Everywhere", CHANGE)
+    world.work("Tools only", {"tools/more.py": "more\n"})
+    assert world.sched.undo_task(PID, "t1", unchecked=True)["status"] == "DONE"
+    kinds = {item["folder"]: item["kind"] for item in world.plan()["details"]["items"]}
+    assert kinds == {"api": "unchanged", "tools": "branch", "docs": "unchanged"}
+    world.sched.undo_task(PID, "t1", restore=True, unchecked=True)
+
+    real = deliveries.push_commit
+
+    def fails(repo, *, remote, dry_run, **kwargs):
+        if remote == str(places["tools"]) and not dry_run:
+            return {"outcome": "push_rejected", "reason": "remote rejected (pre-receive hook declined)"}
+        return real(repo, remote=remote, dry_run=dry_run, **kwargs)
+
+    world.monkeypatch.setattr(deliveries, "push_commit", fails)
+    delivery_id = await world.start()
+    world.check()
+    await world.sched.advance_deliveries()
+    assert states(world.view(delivery_id)) == {"api": "PUSHED", "tools": "FAILED", "docs": "PENDING"}
+    assert "under way" in world.sched.undo_plan(PID, "t2")["reason"]
+    world.sched.cancel_delivery(PID, delivery_id)
+    assert "“api”" in world.sched.undo_plan(PID, "t1")["reason"], "a part of it is out"
+    assert world.sched.undo_plan(PID, "t2")["available"], "its only place got nothing"
+    with world.sched.storage.transaction() as conn:  # the push was cut off by a crash: it may have arrived
+        conn.execute("UPDATE project_deliveries SET result_json = json_set(result_json, '$.uncertain', json_array(?))", (world.ids["tools"],))
+    assert "“tools”" in world.sched.undo_plan(PID, "t2")["reason"]
+
+
 async def test_a_pull_request_that_cannot_be_opened_keeps_the_branch_and_is_opened_on_retry(world):
     places = three(world)
     world.work("Work", CHANGE)

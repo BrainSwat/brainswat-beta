@@ -317,6 +317,63 @@ MESSAGES: dict[str, tuple[str, str]] = {
         "项目 '{project_id}' 已归档；开始新工作前请先取消归档",
         "Project '{project_id}' is archived; unarchive it before starting new work",
     ),
+    # --- F85: undoing an accepted task (scheduling/task_undo.py). The first ones are whole answers to "why not?" ---
+    "undo.archived": ("项目已归档。", "The project is archived."),
+    "undo.running": ("正在处理，稍等一下。", "It is under way already."),
+    "undo.other_open": ("另一个任务正在撤销，等它结束再来。", "Another task is being undone. Try again when that has ended."),
+    "undo.not_undone": ("它没有被撤销，或者已经重新做了。", "It is not undone, or it is being done again already."),
+    "undo.by_agent": ("它是由 Agent 去掉的，不能直接放回来。可以再做一次。", "An agent took it out, so it cannot simply be put back. You can have it done again."),
+    "undo.merged_nothing": ("它没有改动项目，没什么可撤销的。", "It changed nothing in the project, so there is nothing to undo."),
+    "undo.not_accepted": ("它还没有合入，或者已经撤销了。", "It is not merged, or it is undone already."),
+    "undo.brought_yours": ("它带进来的是你自己的新改动，不能撤销。", "It brought your own new changes in, so it cannot be undone."),
+    "undo.took_out": ("它是替你去掉另一个任务的改动的，不能撤销。", "It took another task's change out for you, so it cannot be undone."),
+    "undo.with_agent": ("已经交给 Agent 去掉了，等它做完。", "An agent is taking it out already."),
+    "undo.not_there": ("现在的代码里没有它的改动了。", "Its change is not in the present code."),
+    "undo.delivering": ("正在交付，等它结束再撤销。", "A delivery is under way. Undo it when that has ended."),
+    "undo.in_pull_request": (
+        "它的改动已经随 Pull Request 发出去了，这里撤不回来。要去掉它，就派一个新任务。",
+        "Its change went out with a pull request, so it cannot be undone here. To take it out, hand over a new task.",
+    ),
+    "undo.in_folder": (
+        "它的改动已经写回你的文件夹，这里撤不回来。要去掉它，就派一个新任务。",
+        "Its change is in your folder already, so it cannot be undone here. To take it out, hand over a new task.",
+    ),
+    "undo.in_branch": (
+        "它的改动已经在你的分支 {branch} 上，这里撤不回来。要去掉它，就派一个新任务。",
+        "Its change is on your branch {branch} already, so it cannot be undone here. To take it out, hand over a new task.",
+    ),
+    "undo.on_node": (
+        "它的改动已经送回项目所在的电脑，这里撤不回来。要去掉它，就派一个新任务。",
+        "Its change went back to the project's computer, so it cannot be undone here. To take it out, hand over a new task.",
+    ),
+    "undo.in_place": (
+        "它的改动已经交付到「{folder}」，这里撤不回来。要去掉它，就派一个新任务。",
+        "Its change was delivered to “{folder}”, so it cannot be undone here. To take it out, hand over a new task.",
+    ),
+    "undo.cannot_tell": (
+        "看不出它的改动是不是已经在你的仓库里，所以先不撤销。", "It is not clear whether your repository has its change already, so it is not undone.",
+    ),
+    "undo.delivery_waits": ("正在撤销一个任务，等它结束再交付。", "A task is being undone. Deliver when that has ended."),
+    "undo.stale_branch": (
+        "它接着的是已经撤销的改动，合入会少一部分。请让它从头再做一次。",
+        "It goes on from a change that was undone, so a part would be missing. Have it done again from scratch.",
+    ),
+    "undo.redo_from_base": (
+        "这次的改动已经撤销，不能接着它的代码做，只能从现在的代码重新开始。",
+        "This attempt's change was undone, so nothing can go on from its code. Start from the present code instead.",
+    ),
+    "undo.operator_only": (
+        "任务 '{task_id}' 是操作员撤销的；只有操作员能让它再做一次",
+        "The operator undid task '{task_id}'; only the operator has it done again",
+    ),
+    "undo.git_failed": ("没能去掉它的改动，什么都没变。", "Its change could not be taken out. Nothing was changed."),
+    "undo.no_worker": ("没有在线的电脑能跑检查，什么都没变。", "No computer is online to run the checks. Nothing was changed."),
+    "undo.check_did_not_run": ("检查没能跑完，什么都没变。", "The checks could not be run to the end. Nothing was changed."),
+    "undo.check_failed": ("去掉它以后检查没通过，所以什么都没变。", "Without it the checks fail, so nothing was changed."),
+    "undo.kept_moving": ("一直有新的改动合入，这次没撤成。请再试一次。", "New changes kept coming in, so nothing was undone. Try again."),
+    "undo.nothing_to_hand_over": ("没有要交给 Agent 的撤销。", "There is no undo to hand to an agent."),
+    "undo.agent_may_not": ("'{agent}' 不能改这个项目的代码。", "'{agent}' may not change this project's code."),
+    "undo.helper_title": ("去掉「{title}」的改动", "Take out the change of “{title}”"),
     "run.finish_needs_reason": (
         "收尾验收失败的批次要填写结束原因", "A reason is required to finish a run whose closing check failed",
     ),
@@ -418,6 +475,32 @@ MESSAGES: dict[str, tuple[str, str]] = {
     "brain.turn_timeout": (
         "托管轮次超时未回报，租约已回收", "The managed turn timed out without a report; its lease was reclaimed",
     ),
+    "files.gone": ("这个文件已经不在了", "This file is no longer there"),
+    "files.too_large": ("文件超过 {limit} MB，发不了", "The file is larger than {limit} MB and cannot be sent"),
+    "files.empty": ("这个文件是空的", "This file is empty"),
+    "files.sent": ("这个文件已经发出去了，拿不回来", "This file was sent already and cannot be taken back"),
+    "files.too_many": ("一条消息最多带 {limit} 个文件", "A message takes at most {limit} files"),
+    "files.not_there": (
+        "有个文件已经不在或已经发过了，去掉它再发一次", "One of the files is gone or was sent already; take it out and send again",
+    ),
+    "files.too_old": (
+        "规划者那台电脑上的 BrainSwat 太旧，收不了文件，先更新它",
+        "BrainSwat on the orchestrator's computer is too old to get files; update it first",
+    ),
+    "files.own_session": (
+        "规划者是你自己开的会话，文件送不过去；直接放进那个窗口",
+        "The orchestrator is a session that you opened yourself, and files do not get there; put them into that window",
+    ),
+    "brain.turn_stopped": ("你让它停下了", "You stopped it"),
+    "brain.file_missing": (
+        "⚠️ 文件 {name} 没能送到规划者那里：{reason}", "⚠️ The file {name} did not reach the orchestrator: {reason}",
+    ),
+    "brain.new_session": (
+        "它原来的会话接不上了，这一轮用一个新会话", "Its session cannot be continued; this turn runs in a new one",
+    ),
+    "brain.turn_left": (
+        "⚠️ 停止时有进程没能确认已结束，可能还在运行", "⚠️ Not every process could be confirmed to have ended; one may still run",
+    ),
     "brain.stood_down": ("已不再规划", "It no longer orchestrates"),
     "brain.token_ended": (
         "它已不再规划。在它的卡片上重新打开「也当规划者」", "It no longer orchestrates. Switch “Orchestrates too” on again on its card",
@@ -438,6 +521,7 @@ MESSAGES: dict[str, tuple[str, str]] = {
     "brain.retry_operator": ("已叫醒，再试一次", "Woken; trying once more"),
     "brain.retry_model": ("模型已更换，再试一次", "The model was changed; trying once more"),
     "brain.retry_balance": ("账户又有余额了，再试一次", "The account has a balance again; trying once more"),
+    "brain.retry_quota": ("额度恢复了，继续", "Its quota is back; going on"),
     "brain.turn_failed": (
         "第 {failures} 次失败（{limit} 次熔断）：{detail}", "Failure {failures} (the breaker opens at {limit}): {detail}",
     ),
@@ -538,7 +622,44 @@ MESSAGES: dict[str, tuple[str, str]] = {
     "memory.full": ("这一层已经有 {limit} 条，到上限了：先删一条。", "This layer holds {limit} notes, which is its limit: delete one first."),
     "memory.duplicate": ("这一层已经有一条内容相同的笔记。", "Another note in this layer already says this."),
     "memory.same_layer": ("这条笔记已经在那一层了。", "The note is in that layer already."),
+    "memory.no_undo": ("撤销不了了：这条笔记后来又变过，或者已经过了几分钟。", "This can no longer be undone: the note has changed since, or a few minutes have passed."),
     "memory.no_suggestion": ("这条笔记没有待处理的建议。", "This note has no open suggestion."),
+    # --- Skills (ma_core/skills.py, scheduling/skills.py) ---
+    "skills.none": ("里面没有技能：找不到 SKILL.md。", "There is no skill in it: no SKILL.md was found."),
+    "skills.no_folder": ("找不到这个文件夹：{path}", "The folder is not there: {path}"),
+    "skills.unreadable": ("读不了：{error}", "It cannot be read: {error}"),
+    "skills.too_big": (
+        "{where} 太大了。一个技能最多 {files} 个文件，共 {megabytes} MB。",
+        "{where} is too large. A skill has at most {files} files and {megabytes} MB.",
+    ),
+    "skills.too_many": ("里面的技能超过 {count} 个。请选小一点的范围。", "There are more than {count} skills in it. Choose a smaller part."),
+    "skills.too_wide": ("这个文件夹太大了。请直接选技能所在的文件夹。", "This folder is too large. Choose the folder of the skill itself."),
+    "skills.link": (
+        "里面有链接，不能添加：{path}。链接可能指向文件夹外面。",
+        "It holds a link, so it cannot be added: {path}. A link may lead out of the folder.",
+    ),
+    "skills.bad_path": ("有个文件名在别的电脑上用不了：{path}", "One file name cannot be used on every computer: {path}"),
+    "skills.not_text": ("{where} 里的 SKILL.md 不是 UTF-8 文字。", "The SKILL.md in {where} is not UTF-8 text."),
+    "skills.no_name": ("{where} 没有能用的名字：要有英文字母或数字。", "{where} has no usable name: it needs letters a to z or digits."),
+    "skills.no_description": (
+        "{where} 没有写说明（description）。Agent 靠它决定什么时候用。",
+        "{where} has no description. Agents go by it to decide when to use the skill.",
+    ),
+    "skills.look_again": ("内容已经不在手边了，请再读取一次。", "The content is no longer at hand. Read it once more."),
+    "skills.name_taken": ("这个项目里已经有叫 {name} 的技能了。先移除那一个。", "This project already has a skill called {name}. Remove that one first."),
+    "skills.full": ("一个项目最多 {count} 个技能。", "A project can have at most {count} skills."),
+    "skills.gone": ("这个技能已经不在了。", "This skill is gone."),
+    "skills.moved": ("原来的地方已经没有这个技能了。现在用的这一份不受影响。", "The skill is no longer where it came from. The copy in use is not affected."),
+    "skills.not_here": (
+        "这一轮没有带上勾选的技能：规划者在你自己的文件夹里工作，Codex 只能从那里读，BrainSwat 不往里面放东西。",
+        "The ticked skills were left out of this turn: the planner works in a folder of yours, Codex reads them only from there, and BrainSwat puts nothing into it.",
+    ),
+    "skills.in_project": (
+        "项目代码里已经有 {path}，放不下勾选的同名技能。请给其中一个改名。",
+        "The project's code already holds {path}, so the ticked skill of that name has no place. Rename one of them.",
+    ),
+    "skills.not_fetched": ("没有拿到勾选的技能：{error}", "The ticked skills could not be fetched: {error}"),
+    "skills.not_for": ("{agent} 用不了添加的技能。", "{agent} cannot use skills that you add."),
     "batch.no_base": (
         "没有记下这个项目的代码是从哪个版本来的，所以列不出这一批的改动。",
         "The version this project's code came from is not recorded, so the changes of this batch cannot be listed.",
@@ -980,9 +1101,6 @@ MESSAGES: dict[str, tuple[str, str]] = {
         "它的 BrainSwat 工具（ma-broker）没有启动，所以这一轮没有运行。请重新把它设为规划者",
         "It could not start its BrainSwat tools (ma-broker), so the turn was not run. Activate it as the orchestrator again.",
     ),
-    "dsh.new_session": (
-        "它原来的会话接不上了，这一轮用一个新会话", "Its session cannot be continued; this turn runs in a new one",
-    ),
     "dsh.not_activated": (
         "它在这台电脑上还不是规划者，请先把它设为规划者", "It is not activated as an orchestrator on this computer yet: activate it first.",
     ),
@@ -1024,6 +1142,22 @@ MESSAGES: dict[str, tuple[str, str]] = {
     "tailnet.update_there": (
         "请在那台电脑上更新 BrainSwat", "Update BrainSwat on that computer",
     ),
+    # --- The workbench on a phone (ma_core/phone_gate.py, serve_routes/live_phones.py) ---
+    "phone.on_the_computer": ("手机上做不了这一步，请在电脑上做", "This cannot be done from a phone; do it on the computer"),
+    "phone.not_the_delivery": (
+        "现在不能这样交付。请刷新，或在电脑上看看交付的设置", "It cannot be delivered this way now. Refresh, or look at the delivery on the computer",
+    ),
+    "phone.removed": ("这部手机没有登录，或已经被移除。请在电脑上重新添加", "This phone is not signed in, or was removed. Add it again on the computer"),
+    "phone.wrong_code": ("这个码已经过期或用过了，请在电脑上重新生成", "This code has expired or was already used; make a new one on the computer"),
+    "phone.pause": ("试错的次数太多了，请等一分钟再试", "Too many wrong codes; try again in a minute"),
+    "phone.not_sure": ("现在无法确认这是你的手机，请稍后再试", "BrainSwat cannot tell right now whether this phone is yours; try again shortly"),
+    "phone.other_user": (
+        "这台设备登录的是另一个 Tailscale 账号，请换成和电脑上相同的账号",
+        "This device uses another Tailscale account; sign in to the one your computer uses",
+    ),
+    "phone.off": ("请先打开「用手机打开」", "Switch on \"Open on your phone\" first"),
+    "phone.no_address": ("入口还没有打开，请稍等，或看看上面的提示", "It cannot be reached yet; wait a moment, or see the note above"),
+    "phone.gone": ("这部手机已经不在列表里了", "That phone is no longer in the list"),
     # --- Delivering to several code sources (scheduling/deliveries.py, serve_routes/live_deliveries.py) ---
     "sources.why.not_there": (
         "{repository} 的 {branch} 分支还没有本地的全部提交，所以写到本地新分支",

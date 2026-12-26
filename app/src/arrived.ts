@@ -25,7 +25,7 @@ export function foundLines({ folders, file, found }: Arrived): { tone: "ok" | "w
   if (!found) return [];
   const lines: ReturnType<typeof foundLines> = [];
   const name = folders[0]!.split(/[\\/]/).filter(Boolean).pop() ?? folders[0]!; // the end of a long path is out of sight in the field
-  if (file) lines.push({ tone: "wait", text: T(`${file} 是一个文件，要打开的是它所在的文件夹。`, `${file} is a file. The folder it lies in is the one to open.`) });
+  if (file) lines.push({ tone: "wait", text: T(`${file} 是一个文件，要打开的是它所在的文件夹。想给规划者看的话，在对话框里点回形针，或者直接粘贴。`, `${file} is a file. The folder it lies in is the one to open. To show the file to the orchestrator, use the paper clip in the message box, or paste it there.`) });
   if (found.error) lines.push({ tone: "bad", text: found.error });
   else if (found.branch) lines.push({ tone: "ok", text: T(`${name}：Git 仓库，分支 ${found.branch}`, `${name}: a Git repository, branch ${found.branch}`) });
   else if (!found.repositories.length) lines.push({ tone: "ok", text: T(`${name}：普通文件夹，不是 Git 仓库`, `${name}: a folder, not a Git repository`) });

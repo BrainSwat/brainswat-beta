@@ -1,6 +1,7 @@
 import { useState } from "react";
 import { agentName, type Desk } from "./Actions";
 import { api, q } from "./api";
+import { PHONE } from "./frame";
 import { T, clock } from "./i18n";
 import { OpenSession, branchGone } from "./TaskExtras";
 import { Agreement, LevelChoice, usePermission } from "./Permission";
@@ -8,6 +9,7 @@ import { LEVELS, levelName, levelOf, sending } from "./permissionText";
 import type { Command, Level, TaskDetail, TaskEvent } from "./types";
 import { useAct, useSay } from "./ui";
 import { DROP, sure, Select } from "./controls";
+import { isUndone } from "./flow";
 
 const askedFor = (p: Record<string, any>): Level | undefined => LEVELS.find((level) => level === (p.needs_permission ?? p.digest?.needs_permission)?.level);
 
@@ -39,7 +41,9 @@ export function step(ev: TaskEvent, name: (id: string) => string): { text: strin
     case "task.quota_wait_released": return say("额度恢复，继续排队", "Quota is back, queued again");
     case "task.merge_verifying": return say("合入前再跑一遍验收", "Running the checks on the merged code");
     case "task.merge_conflict": return say("和别的改动冲突", "Conflicts with other changes", "wait");
-    case "task.accepted": return p.exploration ? say("探索已收下，没有合入", "Exploration accepted, not merged", "ok") : say("已批准并合入", "Approved and merged", "ok");
+    case "task.undone": return say("已撤销，它的改动去掉了", "Undone: its change is out again");
+    case "task.undo_stopped": return p.action === "RESTORE" ? say("没能放回来，什么都没变", "It could not be put back; nothing was changed", "wait") : say("没撤成，什么都没变", "It was not undone; nothing was changed", "wait");
+    case "task.accepted": return p.restored ? say("放回来了", "Put back", "ok") : p.exploration ? say("探索已收下，没有合入", "Exploration accepted, not merged", "ok") : say("已批准并合入", "Approved and merged", "ok");
     case "task.rejected": return { text: T("打回重做", "Sent back") + why, tone: "wait" };
     case "task.cancelled": return say("已取消", "Cancelled", "wait"); // stands out, or a stopped task looks as if it had just ended
     case "task.dropped": return say("已放弃", "Dropped");
@@ -106,7 +110,7 @@ export function Again({ detail, desk, onOpen }: { detail: TaskDetail; desk: Desk
   const more = task.status === "ACCEPTED" && !branchGone(desk, task.task_id); // nothing to go on from without the branch
   const url = `/api/live/tasks/${q(task.task_id)}`;
   const [level, setLevel] = useState<Level | null>(null);
-  const permission = usePermission(open ? agent : null, desk);
+  const permission = usePermission(open && !PHONE ? agent : null, desk);
   const auto = levelOf(task, permission);
   const plan = sending(permission, agentName(desk, agent), auto === "read" ? null : level, auto);
   const agents = desk.entities.filter((e) => e.kind === "agent" && desk.ws.snap.workers.some((w) => w.agent_id === (e.agent_id ?? e.id)));
@@ -139,13 +143,14 @@ export function Again({ detail, desk, onOpen }: { detail: TaskDetail; desk: Desk
       placeholder={more ? T("还要做什么？", "What else should it do?") : T("这次要注意什么？可以不填", "What should it do differently? Optional")} />
     <label>{T("谁来做", "Who")}<Select value={agent} onChange={(e) => setAgent(e.target.value)}>{agents.map((e) => <option key={e.id} value={e.agent_id ?? e.id}>{e.name}</option>)}
       {!agents.some((e) => (e.agent_id ?? e.id) === agent) && <option value={agent}>{agentName(desk, agent)}</option>}</Select></label>
-    {redo && <label>{T("从哪里开始", "Start from")}<Select value={from} onChange={(e) => setFrom(e.target.value)}>
+    {redo && isUndone(task) && <p className="h">{T("上次的改动已经撤销，会从现在的代码重新做。", "The last attempt's change was undone, so it starts again from the present code.")}</p>}
+    {redo && !isUndone(task) && <label>{T("从哪里开始", "Start from")}<Select value={from} onChange={(e) => setFrom(e.target.value)}>
       <option value="last">{T("接着上一次的代码", "The last attempt's code")}</option>
       {pushed.slice(1).map((a) => <option key={a.attempt_no} value={a.attempt_no}>{T(`接着第 ${a.attempt_no} 次的代码`, `The code of attempt ${a.attempt_no}`)}</option>)}
       <option value="base">{T("从头做，不要之前的代码", "From scratch, without the earlier code")}</option></Select></label>}
     {auto === "read" ? <p className="h">{T("这个任务只能看。要改代码，另派一个任务。", "This task only looks. To change code, hand over a new one.")}</p>
-      : <label>{T("权限", "Permission")}<LevelChoice value={level} auto={auto} levels={LEVELS.slice(1)} permission={permission} onPick={setLevel} /></label>}
-    {redo && <details><summary>{T("改验收命令", "Change the checks")}</summary>
+      : !PHONE && <label>{T("权限", "Permission")}<LevelChoice value={level} auto={auto} levels={LEVELS.slice(1)} permission={permission} onPick={setLevel} /></label>}
+    {redo && !PHONE && <details><summary>{T("改验收命令", "Change the checks")}</summary>
       {commands.map((c, i) => <input key={i} value={c.cmd} aria-label={T(`命令 ${i + 1}`, `Command ${i + 1}`)} onChange={(e) => setCommands((now) => now.map((x, n) => (n === i ? { ...x, cmd: e.target.value } : x)))} />)}
       <button type="button" className="more" onClick={() => setCommands((now) => [...now, { name: `check-${now.length + 1}`, cmd: "", required: true }])}>{T("加一条", "Add one")}</button>
       <p className="h">{T("只影响这个任务。清空一条就是去掉它。", "Only for this task. Empty a line to remove it.")}</p></details>}
@@ -160,6 +165,6 @@ export function Again({ detail, desk, onOpen }: { detail: TaskDetail; desk: Desk
     {!ENDED.includes(task.status) && <button className="ghost" disabled={busy} onClick={async () => {
       if (await sure(DROP())) simple("drop", {}, T("已放弃", "Dropped"));
     }}>{T("放弃这个任务", "Drop it")}</button>}
-    {ENDED.includes(task.status) && <button className="ghost" disabled={busy} onClick={() => simple("archive", { archived: !task.archived_at }, task.archived_at ? T("已放回来", "Back in the list") : T("已归档", "Archived"))}>{task.archived_at ? T("取消归档", "Unarchive") : T("归档", "Archive")}</button>}
+    {ENDED.includes(task.status) && !PHONE && <button className="ghost" disabled={busy} onClick={() => simple("archive", { archived: !task.archived_at }, task.archived_at ? T("已放回来", "Back in the list") : T("已归档", "Archived"))}>{task.archived_at ? T("取消归档", "Unarchive") : T("归档", "Archive")}</button>}
   </div>;
 }

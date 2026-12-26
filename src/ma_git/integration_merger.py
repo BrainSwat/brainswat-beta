@@ -154,6 +154,43 @@ def accept_and_merge_branch(
     return MergeOutcome(merged=True, integration_commit=head_sha, base_commit=base_sha)
 
 
+def revert_commit(
+    *, remote_clones_dir: Path, bare_repo_path: Path, project_id: str, commit: str, message: str,
+    integration_branch: str, stage_ref: str,
+) -> MergeOutcome:
+    """Take what `commit` brought in out again, as a new commit on top of the integration head, pushed to `stage_ref`:
+    the integration branch itself does not move (`advance_branch` does that). Where a later change touched the same
+    places nothing is made, and `conflict_files` names them. A change that is gone already gives an empty commit, so
+    that doing it again after a crash ends as it should."""
+    branch, target = integration_branch.removeprefix("refs/heads/"), stage_ref.removeprefix("refs/heads/")
+    clone_dir = ensure_remote_clone(remote_clones_dir, bare_repo_path, project_id, branch)
+    base_sha = _git(clone_dir, "rev-parse", "HEAD").stdout.strip()
+    parents = _git(clone_dir, "rev-list", "--parents", "-n", "1", commit).stdout.split()[1:]
+    if not parents:
+        return MergeOutcome(merged=False, error_message=f"Commit '{commit}' cannot be taken out")
+    try:
+        reverted = _git(clone_dir, "revert", "--no-commit", *(["-m", "1"] if len(parents) > 1 else []), commit)
+        if reverted.returncode != 0:
+            unmerged = _git(clone_dir, "diff", "--name-only", "-z", "--diff-filter=U").stdout
+            return MergeOutcome(
+                merged=False, base_commit=base_sha, conflict_files=[name for name in unmerged.split("\0") if name],
+                error_message=reverted.stderr.strip(),
+            )
+        made = _git(
+            clone_dir, "-c", f"user.name={AUTHOR}", "-c", "user.email=brain@multi-agent.local",
+            "commit", "--allow-empty", "-m", message,
+        )
+        if made.returncode != 0:
+            return MergeOutcome(merged=False, error_message=made.stderr.strip())
+        candidate = _git(clone_dir, "rev-parse", "HEAD").stdout.strip()
+        pushed = _git(clone_dir, "push", "--force", "origin", f"HEAD:refs/heads/{target}")
+        if pushed.returncode != 0:
+            return MergeOutcome(merged=False, error_message=f"Push failed: {pushed.stderr.strip()}")
+        return MergeOutcome(merged=True, integration_commit=candidate, base_commit=base_sha)
+    finally:  # the shared merge clone goes back to the real integration head, without a half-done revert
+        _git(clone_dir, "reset", "--hard", f"origin/{branch}")
+
+
 def advance_branch(bare_repo_path: Path, branch: str, new_commit: str, expected_old: str) -> bool:
     """Compare-and-swap `branch` in the bare repo from `expected_old` to `new_commit` (B22)."""
     ref = f"refs/heads/{branch.removeprefix('refs/heads/')}"

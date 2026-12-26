@@ -29,6 +29,8 @@ def matches_awaited_event(
     payload = event.get("payload") or {}
     if payload.get("goes_on"):
         return False  # the task already goes on with what the operator said: nothing to review yet
+    if event_type == "task.undone" and not payload.get("blocks"):
+        return False  # F85: the operator's own act; the planner reads it in the project snapshot of its next turn
     if event_type == "run.dag_rejected":
         return brain_id is not None and payload.get("target_brain_id") == brain_id
     if (target_brain_id := payload.get("target_brain_id")) is not None:

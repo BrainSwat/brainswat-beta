@@ -15,11 +15,13 @@ import os
 import re
 import shlex
 import shutil
+from collections.abc import Mapping
 from pathlib import Path, PureWindowsPath
 from typing import Any
 
 from ma_core.messages import english, msg
-from ma_core.usage import CONTEXT_DROP_RATIO
+from ma_core.skills import Files
+from ma_core.usage import CONTEXT_DROP_RATIO, add_usage
 from ma_worker.adapters.agy_adapter import AGY_BRAIN_ALLOW, PERMISSION_DENIED_MARKER, AgyCliOrSdkAdapter, AgyRoundUsage
 from ma_worker.adapters.base import CLI_AUTH_FAILURE, ENV_MCP_NAME, ExecutionInvocation
 from ma_worker.adapters.claude_code_adapter import ClaudeCodeCliAdapter, claude_result_usage
@@ -33,13 +35,16 @@ from ma_worker.brain_provision import (
 from ma_worker.claude_provider import run_env
 from ma_worker.brain_supervisor import CLAUDE_BRAIN_PERMISSIONS, quota_from_text
 from ma_worker.progress import summarize_action
-from ma_worker.win_job import spawn_managed_process
+from ma_worker.skills import CLAUDE_SETTINGS, lay_out
+from ma_worker.win_job import OUTPUT_DRAIN_WAIT_SEC, TREE_EXIT_WAIT_SEC, ManagedProcess, spawn_managed_process
 
 
 logger = logging.getLogger(__name__)
 SESSION_ID = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9_-]{0,127}")
 MAX_TURN_TIMEOUT_SEC = 3600
 _TAIL_LINES = 5
+# What Claude Code (2.1.358) and Codex (0.177.3) say of a session that they no longer have.
+LOST_SESSION = re.compile(r"No conversation found with session ID|no rollout found for thread id")
 # F55 (docs/14 §3.3): a turn's last message is cut like a reply card; its steps are kept up to this many, latest last.
 TURN_REPLY_LIMIT = 2000
 TURN_STEPS_KEPT = 40
@@ -136,12 +141,13 @@ def code_prompt(
 def turn_command(
     adapter: Any, cli: str, invocation: ExecutionInvocation, prompt: str, *, claude_config: Path | None = None,
     claude_server: Path | None = None, review_dirs: tuple[Path, ...] = (), codex_server: list[str] | None = None,
-    dsh_server: dict[str, Any] | None = None,
+    dsh_server: dict[str, Any] | None = None, pictures: tuple[Path, ...] = (), files: Path | None = None,
 ) -> tuple[list[str], bool]:
     """The adapter's own command for this turn and whether the prompt goes to stdin. `review_dirs`: what the Worker
     prepared for the turn to read; git directories for Claude Code, code copies and the review files for AGY.
     The Brain's `ma-broker` server for this turn: `claude_server` as a second MCP file, `codex_server` as per-run Codex
-    options, `dsh_server` as a row of the overlay DeepSeek Harness gets."""
+    options, `dsh_server` as a row of the overlay DeepSeek Harness gets. `files`: the folder of what the operator added to
+    the conversation, and `pictures` those of it that go to the model with the prompt, where the CLI can do that."""
     if cli == "codex" and isinstance(adapter, CodexCliAdapter):
         cmd = adapter.build_command(invocation)
         # Headless: the Brain's ma-broker tools must not wait for an approval nobody can give. Per run, like
@@ -152,13 +158,14 @@ def turn_command(
         cmd[at:at] = [
             "--skip-git-repo-check", *(codex_server or []), *adapter.servers_off(ENV_MCP_NAME),
             "-c", f'mcp_servers.{SERVER_NAME}.default_tools_approval_mode="approve"',
+            *(f"--image={path}" for path in pictures),
         ]
         return cmd, True
     if cli == "agy" and isinstance(adapter, AgyCliOrSdkAdapter):
         # Headless AGY auto-denies everything its settings do not name: a Brain's turn gets MCP tools and no command.
         cmd = adapter.build_command(
             invocation, prompt, resume_session_id=invocation.resume_session_id, allow=AGY_BRAIN_ALLOW,
-            add_dirs=review_dirs,
+            add_dirs=(*review_dirs, *([files] if files else ())),
         )
         return cmd, False
     if cli == "dsh" and isinstance(adapter, DshAdapter) and dsh_server is not None:
@@ -187,6 +194,8 @@ def turn_command(
             cmd += ["--effort", adapter.reasoning_effort]
         if invocation.resume_session_id:
             cmd += ["--resume", invocation.resume_session_id]
+        if invocation.skills_dir:
+            cmd += ["--plugin-dir", str(invocation.skills_dir), "--settings", json.dumps(CLAUDE_SETTINGS)]
         return cmd, True
     raise ValueError(f"Agent '{getattr(adapter, 'agent_id', '?')}' is not a {cli} executor on this node")
 
@@ -238,6 +247,7 @@ class TurnUsage:
         # Codex reports the thread's running total: what it was before this turn is subtracted.
         self._before = rollout_usage(session_id) if cli == "codex" and session_id else {}
         self._agy = AgyRoundUsage()
+        self._requests: dict[Any, dict[str, Any]] = {}  # Claude Code's, by message
         self.usage: dict[str, Any] = {}
         self._context = 0
         self._first_context = 0
@@ -253,8 +263,12 @@ class TurnUsage:
     def note(self, evt: dict[str, Any]) -> None:
         if self.cli == "claude_code" and evt.get("type") == "system" and evt.get("subtype") == "compact_boundary":
             self._compacted = True
-        elif self.cli == "claude_code" and evt.get("type") == "assistant" and not evt.get("parent_tool_use_id"):
-            usage = (evt.get("message") or {}).get("usage") or {}
+        elif self.cli == "claude_code" and evt.get("type") == "assistant":
+            message = evt.get("message") or {}
+            usage = message.get("usage") or {}
+            self._requests[message.get("id")] = claude_result_usage({"usage": usage})
+            if evt.get("parent_tool_use_id"):
+                return
             self.note_context(sum(
                 int(usage.get(key) or 0)
                 for key in ("input_tokens", "cache_read_input_tokens", "cache_creation_input_tokens")
@@ -274,6 +288,20 @@ class TurnUsage:
             self.note(evt)
         except (TypeError, ValueError, AttributeError, KeyError):
             logger.debug("Skipping unreadable usage in a Brain turn event", exc_info=True)
+
+    def cut_off(self, session_id: str) -> None:
+        """The turn was stopped, so the CLI's own sum never came: what it reported request by request."""
+        if self.usage:
+            return
+        if self.cli == "claude_code":
+            for request in self._requests.values():
+                add_usage(self.usage, request)
+        elif self.cli == "codex" and session_id:
+            self.usage = codex_turn_usage(rollout_usage(session_id), self._before)
+            if self.usage.keys() <= {"num_turns"}:
+                self.usage = {}
+        elif self.cli == "agy":
+            self.usage = self._agy.total({})
 
     def fields(self, session_id: str) -> dict[str, Any]:
         if self.cli == "codex" and session_id:
@@ -356,6 +384,16 @@ class TurnTranscript:
             self.note(evt)
         except (TypeError, ValueError, AttributeError, KeyError):
             logger.debug("Skipping an unreadable Brain turn event", exc_info=True)
+
+    def cut_off(self) -> None:
+        """The turn was stopped: what AGY was still writing counts as said."""
+        self.say(self._agy_text)
+        self._agy_text = ""
+
+    @property
+    def heard(self) -> bool:
+        """Whether the CLI did or said anything yet, the Worker's own notes aside."""
+        return len(self._lines) > len(self._notes)
 
     @property
     def version(self) -> int:
@@ -481,12 +519,30 @@ def _note_dsh_line(run: DshRun, line: str, transcript: TurnTranscript, usage: Tu
         usage.note_context(run.context_tokens(event))
 
 
+def stopped_result(session_id: str | None, transcript: TurnTranscript) -> dict[str, Any]:
+    """F86: the operator stopped the turn. What it had said so far stays."""
+    transcript.cut_off()
+    return {"turn_state": "STOPPED", "turn_detail": english(msg("brain.turn_stopped")), "session_id": session_id or None,
+            **transcript.fields(finished=True)}
+
+
+async def _end_when_stopped(managed: ManagedProcess, stop: asyncio.Event, limit: asyncio.Timeout) -> None:
+    await stop.wait()
+    # A process that got away from the tree may hold the output open: reading ends then at the latest.
+    limit.reschedule(asyncio.get_running_loop().time() + TREE_EXIT_WAIT_SEC + OUTPUT_DRAIN_WAIT_SEC)
+    await managed.terminate_tree()
+
+
 async def run_brain_turn(
     payload: dict[str, Any], adapter: Any, *, local_root: Path, broker_url: str = "",
-    transcript: TurnTranscript | None = None, review_dirs: tuple[Path, ...] = (),
+    transcript: TurnTranscript | None = None, review_dirs: tuple[Path, ...] = (), stop: asyncio.Event | None = None,
+    pictures: tuple[Path, ...] = (), files: Path | None = None,
+    skills: Mapping[str, Files] | None = None,
 ) -> dict[str, Any]:
-    """Run one turn; return `turn_state` (IDLE on success, FAILED), `turn_detail`, the session ID seen, and what
-    `transcript` read of it (a caller passes its own to watch the turn while it runs)."""
+    """Run one turn; return `turn_state` (IDLE on success, FAILED, STOPPED), `turn_detail`, the session ID seen, and what
+    `transcript` read of it (a caller passes its own to watch the turn while it runs). `stop` ends the CLI with every
+    process below it; a turn that ended by itself in the same moment counts as ended by itself."""
+    stop = stop or asyncio.Event()
     brain_id = str(payload.get("brain_id") or "")
     cli = str(payload.get("cli") or "")
     session_id = payload.get("session_id") if isinstance(payload.get("session_id"), str) else ""
@@ -539,9 +595,18 @@ async def run_brain_turn(
             if launch is None:
                 raise ValueError(english(msg("dsh.not_activated")))
             dsh_server = mcp_row(SERVER_NAME, launch.command, launch.args, launch.env, CODEX_TOOL_TIMEOUT_SEC)
+        # Codex reads the skills of a run in the folder it works in. One the operator chose is not ours to write to.
+        own = invocation.worktree_path.is_relative_to((local_root / "brains").resolve())
+        try:
+            invocation.skills_dir = lay_out(
+                cli, skills or {}, run_dir=turn_dir / "skills", workdir=invocation.worktree_path if own else None, git=False,
+            )
+        except LookupError:
+            note = msg("skills.not_here")
+            transcript.step(english(note), note)
         cmd, use_stdin = turn_command(
             adapter, cli, invocation, prompt, claude_config=config, claude_server=claude_server, review_dirs=review_dirs,
-            codex_server=codex_server, dsh_server=dsh_server,
+            codex_server=codex_server, dsh_server=dsh_server, pictures=pictures, files=files,
         )
         managed = await spawn_managed_process(
             cmd, cwd=invocation.worktree_path, env={
@@ -555,6 +620,8 @@ async def run_brain_turn(
     except (ValueError, OSError) as exc:
         return result("FAILED", str(exc) if isinstance(exc, ValueError) else f"{cli} could not start: {exc}")
 
+    code: int | None = None
+    watch: asyncio.Task[None] | None = None
     error: str | None = None
     refused = False
     claude_result = False
@@ -562,13 +629,14 @@ async def run_brain_turn(
     dsh = DshRun() if cli == "dsh" else None
     tail: list[str] = []
     try:
-        if use_stdin:
-            assert managed.proc.stdin is not None
-            managed.proc.stdin.write(prompt.encode("utf-8"))
-            await managed.proc.stdin.drain()
-            managed.proc.stdin.close()
         assert managed.proc.stdout is not None
-        async with asyncio.timeout(timeout):
+        async with asyncio.timeout(timeout) as limit:
+            watch = asyncio.create_task(_end_when_stopped(managed, stop, limit))
+            if use_stdin:
+                assert managed.proc.stdin is not None
+                managed.proc.stdin.write(prompt.encode("utf-8"))
+                await managed.proc.stdin.drain()
+                managed.proc.stdin.close()
             while raw := await managed.proc.stdout.readline():
                 line = raw.decode("utf-8", errors="replace").strip()
                 if dsh is not None:
@@ -609,25 +677,43 @@ async def run_brain_turn(
             code = await managed.proc.wait()
     except TimeoutError:
         await managed.terminate_tree()
-        return result("FAILED", f"Brain turn timed out after {timeout}s")
+        if not stop.is_set():
+            return result("FAILED", f"Brain turn timed out after {timeout}s")
     except (OSError, ConnectionError) as exc:
-        return result("FAILED", f"Brain turn I/O failed: {exc}")
+        if not stop.is_set():
+            return result("FAILED", f"Brain turn I/O failed: {exc}")
     finally:
+        if watch is not None:
+            if not stop.is_set():
+                watch.cancel()
+            await asyncio.gather(watch, return_exceptions=True)
         await managed.reap()
-    if dsh is not None:
-        if SERVER_NAME in dsh.servers_down:
-            return result("FAILED", english(msg("dsh.no_broker")))
-        # Paid by use: a balance that is used up has no reset to wait for, so no `quota` goes with it.
-        if session_id and dsh.failure and not dsh.session_id:
-            # Its store no longer has the session, and every later turn would fail the same way. The new one has not read
-            # the Brain instructions: reported as compacted, it gets them with its next turn.
-            note = msg("dsh.new_session")
+    if stop.is_set() and code != 0:
+        if managed.tree_exited is False:
+            note = msg("brain.turn_left")
             transcript.step(english(note), note)
-            fresh = await run_brain_turn(
-                {**payload, "session_id": ""}, adapter, local_root=local_root, broker_url=broker_url,
-                transcript=transcript, review_dirs=review_dirs,
-            )
-            return {**fresh, "context_compacted": True}
+        # A session that was only just opened may not be on disk yet; the next turn then starts one of its own.
+        session = seen_session if transcript.heard else session_id
+        usage.cut_off(session or "")
+        return {**stopped_result(session, transcript), **usage.fields(session or "")}
+    if dsh is not None and SERVER_NAME in dsh.servers_down:
+        return result("FAILED", english(msg("dsh.no_broker")))
+    lost = dsh.failure and not dsh.session_id if dsh is not None else (
+        code != 0 and not transcript.heard and any(map(LOST_SESSION.search, [error or "", *tail]))
+    )
+    if session_id and lost:
+        # Its store no longer has the session, and every later turn would fail the same way. The new one has not read
+        # the Brain instructions: reported as compacted, it gets them with its next turn.
+        note = msg("brain.new_session")
+        transcript.step(english(note), note)
+        fresh = await run_brain_turn(
+            {**payload, "session_id": "", "prompt": f"{prompt}{payload.get('earlier_files') or ''}"}, adapter,
+            local_root=local_root, broker_url=broker_url, transcript=transcript, review_dirs=review_dirs, stop=stop,
+            pictures=pictures, files=files, skills=skills,
+        )
+        return {**fresh, "context_compacted": True}
+    if dsh is not None:
+        # Paid by use: a balance that is used up has no reset to wait for, so no `quota` goes with it.
         failure = dsh.ended(code)
         if failure and failure.code in SANDBOX_CODES:
             return result("FAILED", english(msg("dsh.sandbox_planner")))

@@ -2,12 +2,14 @@
 import type { Source } from "./Files";
 
 /** `temp`: opened by one click, the next file opened so takes its place. `was`: the file as it was before the change. */
-export type Tab = { id: string; temp?: true } & ({ kind: "canvas" } | { kind: "deliver" } | { kind: "review"; task: string } | { kind: "file"; source: Source; was?: true });
+export type Tab = { id: string; temp?: true } & ({ kind: "canvas" } | { kind: "deliver" } | { kind: "memory" } | { kind: "skills" } | { kind: "review"; task: string } | { kind: "file"; source: Source; was?: true });
 /** `on`: the tab in front in each group; `focus`: the group used last. The canvas is always the first tab of the first group. */
 export interface Layout { groups: Tab[][]; on: string[]; focus: number }
 
 export const CANVAS: Tab = { id: "canvas", kind: "canvas" };
 export const DELIVER: Tab = { id: "deliver", kind: "deliver" };
+export const MEMORY: Tab = { id: "memory", kind: "memory" };
+export const SKILLS: Tab = { id: "skills", kind: "skills" };
 export const EMPTY: Layout = { groups: [[CANVAS]], on: ["canvas"], focus: 0 };
 export const reviewTab = (task: string): Tab => ({ id: `review:${task}`, kind: "review", task });
 /** The same path in the newest code, in the main branch and in one attempt of a task are different files. */
@@ -85,7 +87,7 @@ export function restore(text: string | null): Layout {
   try { read = JSON.parse(text ?? "null"); } catch { /* as if nothing was kept */ }
   const seen = new Set<string>();
   const groups = (Array.isArray(read?.groups) ? read.groups : []).slice(0, 2).map((g) => onlyOneTemp((Array.isArray(g) ? g : []).flatMap((t: any): Tab[] => {
-    const tab = t?.kind === "review" && typeof t.task === "string" ? reviewTab(t.task)
+    const tab = t?.kind === "review" && typeof t.task === "string" ? reviewTab(t.task) : t?.kind === "memory" ? MEMORY : t?.kind === "skills" ? SKILLS
       : t?.kind === "file" && typeof t.source?.path === "string" && typeof t.source.projectId === "string" ? fileTab(t.source as Source, { ...(t.temp ? { temp: true } : {}), ...(t.was ? { was: true } : {}) }) : null;
     if (!tab || seen.has(tab.id)) return [];
     seen.add(tab.id);

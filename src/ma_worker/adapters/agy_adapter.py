@@ -501,7 +501,7 @@ class AgyCliOrSdkAdapter(ExecutorAdapter):
             cmd.extend(["--resume", resume_session_id])
         if invocation.output_summary_path and invocation.sandbox_mode != "read-only":
             cmd.extend(["--add-dir", str(invocation.output_summary_path.parent)])
-        for path in add_dirs:
+        for path in (*add_dirs, *([invocation.skills_dir] if invocation.skills_dir else [])):
             cmd.extend(["--add-dir", str(path)])
         if self.model_hint:
             cmd.extend(["--model", self.model_hint])

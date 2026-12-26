@@ -268,6 +268,34 @@ def planner_on(sched, node_id):
     return token
 
 
+def test_the_files_of_a_conversation_go_only_to_the_computer_whose_turn_runs(side, sched) -> None:
+    creds, other = pair(sched, "desk"), pair(sched, "other")
+    sched.register_worker(registration("desk"))
+    sched.register_project(sample_project_cfg("demo"))
+    planner_on(sched, "desk")
+
+    async def content():
+        yield b"what the operator added"
+
+    file = asyncio.run(sched.store_message_file("demo", "a.log", content()))["file_id"]
+    with sched.storage.transaction() as conn:
+        diag = sched._insert_node_diagnostic(
+            conn, "desk", "brain_turn", "local-mock-1", {"files": [{"file_id": file}]}, utc_now_iso())["diag_id"]
+        conn.execute("UPDATE brains SET lease_holder = ? WHERE brain_id = 'planner'", (diag,))
+    path = f"/api/v1/worker/diagnostics/{diag}/files/{file}"
+
+    def get(who, **more):
+        return side("GET", path, headers={
+            **bearer(who["worker_token"]), **sign_hmac_headers(who["hmac_secret"], "GET", path, b""), **more})
+
+    assert get(creds).status_code == 404, "the turn has not begun"
+    assert sched.get_worker_runtime_config("desk")["pending_diagnostics"]
+    assert get(creds).content == b"what the operator added"
+    assert [get(other).status_code, get(other, **{"X-MA-Worker-Node": "desk"}).status_code] == [403, 403]
+    assert side("GET", path, headers=bearer(creds["worker_token"])).status_code == 401, "signed, like everything a turn is given"
+    assert side("GET", f"/api/live/message-files/{file}", headers=bearer(creds["worker_token"])).status_code == 404
+
+
 def test_a_planner_passes_while_its_computer_does(side, sched) -> None:
     pair(sched, "desk")
     sched.register_worker(registration("desk"))
@@ -557,7 +585,7 @@ class FakeInstall:
     def status(self, _config):
         return {"supported": True, "running": False}
 
-    def firewall(self, _config):
+    def firewall(self, _config, *_ports):
         return self.rule
 
     check_firewall = firewall
@@ -739,7 +767,7 @@ def test_nothing_of_the_feature_is_loaded_while_it_is_off(tmp_path) -> None:
         "from ma_core.config import BrokerConfig\nfrom ma_core.serve import create_unified_app\n"
         "app = create_unified_app(BrokerConfig(data_dir=pathlib.Path(sys.argv[1]), port=8621), auto_seed_project=False)\n"
         "with TestClient(app): pass\n"
-        "print([m for m in sys.modules if m.startswith(('ma_core.tailnet', 'ma_core.joined'))])\n"
+        "print([m for m in sys.modules if m.startswith(('ma_core.tailnet', 'ma_core.joined', 'ma_core.phone_gate', 'ma_core.phone_views'))])\n"
     )
     done = subprocess.run([sys.executable, "-c", code, str(tmp_path)], capture_output=True, text=True, check=True,
                           env={**os.environ, "PYTHONPATH": str(Path(__file__).parents[1] / "src"),

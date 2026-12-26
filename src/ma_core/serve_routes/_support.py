@@ -14,7 +14,7 @@ from ma_broker.scheduling.brain_turns import OWN_FOLDER_CAPABILITY
 import ma_studio
 from ma_core.config import PROJECT_TEMPLATE_FILE, BrokerConfig
 from ma_core.messages import current_lang, tr
-from ma_core.operator_auth import decide, from_local_studio_page
+from ma_core.operator_auth import decide, from_local_studio_page, from_phone
 
 
 STUDIO_DIR = Path(ma_studio.__file__).resolve().parent
@@ -29,6 +29,8 @@ from ma_studio.sync_engine import compile_brain_instructions, is_brain_agent  # 
 
 def require_operator(app: FastAPI, cfg: BrokerConfig, request: Request) -> None:
     """Stricter than the rest of Studio, which trusts loopback: local mode accepts only the Studio page itself."""
+    if from_phone(request):
+        raise HTTPException(status_code=403, detail=tr("phone.on_the_computer"))
     if from_local_studio_page(cfg, dict(request.headers), request.url.scheme):
         return
     auth = decide(
@@ -37,6 +39,15 @@ def require_operator(app: FastAPI, cfg: BrokerConfig, request: Request) -> None:
     )
     if not auth.allowed:
         raise HTTPException(status_code=auth.status, detail=auth.message)
+
+
+def for_phone(request: Request, view: str, answer: dict[str, Any]) -> dict[str, Any]:
+    """The answer, cut down when a phone asks (`ma_core/phone_views.py`)."""
+    if not from_phone(request):
+        return answer
+    from ma_core import phone_views
+
+    return getattr(phone_views, view)(request.app, answer)
 
 
 def _brain_gateway_url(config: BrokerConfig) -> str | None:

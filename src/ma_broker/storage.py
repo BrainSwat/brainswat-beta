@@ -461,6 +461,16 @@ CREATE TABLE IF NOT EXISTS tailnet_nodes (
     UNIQUE (instance_id, stable_id)
 );
 
+-- Phones that may open the workbench over Tailscale (`scheduling/phones.py`): the hash of what each one holds, and the
+-- Tailscale device it was given to.
+CREATE TABLE IF NOT EXISTS phones (
+    credential_hash TEXT PRIMARY KEY,
+    stable_id TEXT NOT NULL,
+    name TEXT NOT NULL,
+    added_at TEXT NOT NULL,
+    last_seen_at TEXT NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS node_credentials (
     node_id TEXT PRIMARY KEY,
     worker_token TEXT NOT NULL,
@@ -570,6 +580,34 @@ CREATE TABLE IF NOT EXISTS baseline_syncs (
 CREATE INDEX IF NOT EXISTS idx_baseline_syncs_project ON baseline_syncs(project_id, created_at);
 CREATE INDEX IF NOT EXISTS idx_baseline_syncs_diag ON baseline_syncs(diag_id);
 
+-- F85: taking an accepted task's change out of the integration branch (UNDO) and putting it back (RESTORE). `target_commit`
+-- is the commit that is reverted, `commit` the one that does it. READY: made and allowed, the branch moves next, so that
+-- a crash in between is finished afterwards. `helper_task_id`: the task that takes it out by hand after a conflict.
+CREATE TABLE IF NOT EXISTS task_undos (
+    undo_id TEXT PRIMARY KEY,
+    project_id TEXT NOT NULL,
+    task_id TEXT NOT NULL,
+    attempt_no INTEGER NOT NULL,
+    action TEXT NOT NULL CHECK (action IN ('UNDO', 'RESTORE')),
+    status TEXT NOT NULL CHECK (status IN ('VERIFYING', 'READY', 'DONE', 'CONFLICT', 'FAILED', 'ERROR')),
+    target_commit TEXT NOT NULL,
+    base_commit TEXT,
+    "commit" TEXT,
+    stage_branch TEXT,
+    node_id TEXT,
+    diag_id TEXT,
+    deadline_ts REAL,
+    rebuilds INTEGER NOT NULL DEFAULT 0,
+    unchecked INTEGER NOT NULL DEFAULT 0,
+    verified INTEGER NOT NULL DEFAULT 0,
+    helper_task_id TEXT,
+    result_json TEXT,
+    created_at TEXT NOT NULL,
+    finished_at TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_task_undos_project ON task_undos(project_id, status);
+CREATE INDEX IF NOT EXISTS idx_task_undos_task ON task_undos(task_id);
+
 CREATE TABLE IF NOT EXISTS node_diagnostics (
     diag_id TEXT PRIMARY KEY,
     node_id TEXT NOT NULL,
@@ -654,6 +692,37 @@ CREATE TABLE IF NOT EXISTS memory_notes (
 );
 CREATE INDEX IF NOT EXISTS idx_memory_notes_layer ON memory_notes(scope, project_id);
 
+-- F89: a note as it was before the operator deleted or moved it (`before_json`) and what that left (`after_json`, null
+-- after a delete), kept for a few minutes so that they can take it back. No Brain reads it. `project_id`: the project it left or went to.
+CREATE TABLE IF NOT EXISTS memory_undo (
+    note_id TEXT PRIMARY KEY,
+    project_id TEXT,
+    before_json TEXT NOT NULL,
+    after_json TEXT,
+    changed_at TEXT NOT NULL
+);
+
+-- F90: the skills the operator added to a project. The files are one bundle, `<data-dir>/skills/<hash>.json`.
+CREATE TABLE IF NOT EXISTS skills (
+    skill_id TEXT PRIMARY KEY,
+    project_id TEXT NOT NULL,
+    name TEXT NOT NULL,
+    description TEXT NOT NULL,
+    hash TEXT NOT NULL,
+    source_json TEXT NOT NULL,
+    added_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    UNIQUE (project_id, name)
+);
+
+-- F90: which agent (a card, by its agent ID) gets which of them.
+CREATE TABLE IF NOT EXISTS skill_uses (
+    project_id TEXT NOT NULL,
+    skill_id TEXT NOT NULL,
+    agent_id TEXT NOT NULL,
+    PRIMARY KEY (skill_id, agent_id)
+);
+
 CREATE TABLE IF NOT EXISTS env_locks (
     seq INTEGER PRIMARY KEY AUTOINCREMENT,
     hold_id TEXT NOT NULL UNIQUE,
@@ -684,6 +753,25 @@ CREATE TABLE IF NOT EXISTS brain_turn_usage (
 );
 
 CREATE INDEX IF NOT EXISTS idx_brain_turn_usage_run ON brain_turn_usage (run_id);
+
+-- F84: what the operator added to a message; the content is a file under `attachments/`. Without a `message_id` it was
+-- uploaded and not sent yet. `given`: 1 once the conversation's session was told of it, 2 when it was compacted since.
+CREATE TABLE IF NOT EXISTS message_files (
+    file_id TEXT PRIMARY KEY,
+    project_id TEXT NOT NULL,
+    conversation_id TEXT,
+    message_id TEXT,
+    name TEXT NOT NULL,
+    kind TEXT NOT NULL CHECK (kind IN ('picture', 'file')),
+    media_type TEXT NOT NULL,
+    size INTEGER NOT NULL,
+    sha256 TEXT NOT NULL,
+    given INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_message_files_conversation ON message_files (conversation_id);
+CREATE INDEX IF NOT EXISTS idx_message_files_message ON message_files (message_id);
 
 -- A Brain's instructions (its duties and the canvas topology), compiled by Studio at every canvas publish and keyed
 -- by its Agent. The Broker hands them to the Brain's sessions; nothing writes them into a working directory.
@@ -905,6 +993,8 @@ class BrokerStorage:
                         conn.execute(f"ALTER TABLE brains ADD COLUMN {column} TEXT")
                 if "instructions_hash" not in conversation_columns:
                     conn.execute("ALTER TABLE conversations ADD COLUMN instructions_hash TEXT")
+                if "stops_json" not in conversation_columns:  # F86: what the operator stopped since the last finished turn
+                    conn.execute("ALTER TABLE conversations ADD COLUMN stops_json TEXT")
                 # How large the Brain's own session was at its last turn (a conversation's is on its row).
                 if "context_tokens" not in brain_columns:
                     conn.execute("ALTER TABLE brains ADD COLUMN context_tokens INTEGER")
@@ -958,6 +1048,16 @@ class BrokerStorage:
             cur = self._conn.execute(sql, params)
             row = cur.fetchone()
             return dict(row) if row is not None else None
+
+    @contextmanager
+    def reading(self) -> Iterator[sqlite3.Connection]:
+        """A connection of its own that only reads, for a long query on another thread: nobody waits for its lock."""
+        conn = sqlite3.connect(f"{self.db_path.resolve().as_uri()}?mode=ro", uri=True)
+        try:
+            conn.row_factory = sqlite3.Row
+            yield conn
+        finally:
+            conn.close()
 
     @staticmethod
     def loads(raw: str | None, default: Any = None) -> Any:

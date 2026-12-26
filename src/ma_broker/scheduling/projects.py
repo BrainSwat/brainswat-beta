@@ -679,6 +679,12 @@ class ProjectsMixin:
             return {"kind": kind, "path": row["path"], "is_git": bool(row["is_git"]), "commit": row["commit"]}
         return {"kind": "push"}
 
+    def source_folders(self) -> list[str]:
+        """Every folder a project's code was taken from, on this computer or another."""
+        return [row["path"] for row in self.storage.query_all(
+            "SELECT path FROM project_sources WHERE path IS NOT NULL UNION SELECT path FROM project_node_sources"
+            " UNION SELECT path FROM project_source_items WHERE path IS NOT NULL")]
+
     def backfill_project_sources(self, card_paths: dict[str, str]) -> dict[str, int] | None:
         """Once per database: record the source of every project that has code but no source record (imported by a
         version before `project_sources`). `card_paths`: each project's Studio card path, preferred as the old

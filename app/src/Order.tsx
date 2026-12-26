@@ -1,7 +1,7 @@
 import { useState } from "react";
 import { agentName, type Desk } from "./Actions";
 import { AgentMark, productOf } from "./Agent";
-import { isReviewed, phase } from "./flow";
+import { isReviewed, isUndone, phase } from "./flow";
 import { T, clock } from "./i18n";
 import { Rail } from "./Marks";
 import type { Line } from "./model";
@@ -16,6 +16,7 @@ export function standing(task: Task, all: Task[], inbox: InboxItem[], reviewed =
     case "BLOCKED_DEPS": case "QUEUED": {
       const ahead = (task.depends_on ?? []).flatMap((id) => all.find((t) => t.task_id === id) ?? []).filter((t) => t.status !== "ACCEPTED" && t !== task);
       const gone = ahead.find((t) => ["CANCELLED", "DROPPED"].includes(t.status));
+      if (gone && isUndone(gone)) return { tone: "wait", text: T(`前面的「${gone.title}」已撤销`, `“${gone.title}” before it was undone`) };
       if (gone) return { tone: "wait", text: T(`前面的「${gone.title}」已放弃`, `“${gone.title}” before it was dropped`) };
       if (ahead.length) {
         const [first, rest] = [ahead[0]!.title, ahead.length - 1];

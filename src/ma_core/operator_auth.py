@@ -41,6 +41,9 @@ COOKIE_NAME = "ma_operator"
 LOOPBACK_HOSTS = frozenset({"127.0.0.1", "::1", "localhost", "testclient"})
 # Routes the Broker app authenticates itself; the gate must not interfere with them.
 SELF_AUTHENTICATED_PREFIXES = ("/api/v1/worker/", "/api/v1/brain/", "/api/v1/dashboard/", "/git/")
+# Set in the ASGI scope, where no client can put it, for a request that the gate for phones let through
+# (`ma_core/phone_gate.py`): the ID of the phone's Tailscale device.
+PHONE_KEY = "bswat.phone"
 LOGIN_PATH = "/login"
 LOGIN_PAGE = Path(__file__).resolve().parent.parent / "ma_studio" / "static" / "login.html"
 PUBLIC_PATHS = frozenset({"/api/health"})
@@ -204,6 +207,10 @@ class AuthDecision:
 
 
 ALLOW = AuthDecision()
+
+
+def from_phone(request: Any) -> bool:
+    return PHONE_KEY in request.scope
 
 
 def _cookie(headers: dict[str, str], name: str) -> str:
@@ -390,6 +397,8 @@ class OperatorAuthMiddleware:
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         if scope["type"] not in ("http", "websocket"):
+            return await self.app(scope, receive, send)
+        if PHONE_KEY in scope:  # its gate has decided, by rules of its own
             return await self.app(scope, receive, send)
         is_ws = scope["type"] == "websocket"
         path = scope.get("path", "")

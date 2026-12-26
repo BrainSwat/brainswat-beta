@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 import subprocess
 from collections.abc import Iterator
+from functools import lru_cache
 from pathlib import Path
 from typing import NamedTuple
 
@@ -80,6 +81,16 @@ def list_folder(bare_repo: Path, commit: str, folder: str) -> tuple[list[dict[st
     ]
     entries.sort(key=lambda entry: (entry["type"] != "folder", str(entry["name"]).casefold()))
     return entries[:MAX_TREE_ENTRIES], len(entries) > MAX_TREE_ENTRIES
+
+
+@lru_cache(maxsize=4)
+def list_files(bare_repo: Path, commit: str) -> tuple[str, ...]:
+    """The path of every file at a commit, which never changes."""
+    result = subprocess.run([*_git(bare_repo), "ls-tree", "-r", "-z", commit], capture_output=True, check=False, timeout=30)
+    if result.returncode != 0:
+        raise RepoFileError("No such version")
+    lines = (line.partition(b"\t") for line in result.stdout.split(b"\0") if line)
+    return tuple(name.decode("utf-8", errors="replace") for meta, _, name in lines if b" blob " in meta)
 
 
 def stream_blob(bare_repo: Path, oid: str, start: int = 0, length: int | None = None) -> Iterator[bytes]:

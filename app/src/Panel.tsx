@@ -1,7 +1,7 @@
 import { whyMe, withSendBack } from "./Child";
 import { DeliveredHow } from "./Sources";
 import { useEffect, useState } from "react";
-import { Automation, Memories, Sync } from "./More";
+import { Automation, Sync } from "./More";
 import { ItemActions, itemDetail, type Desk } from "./Actions";
 import { AgentMark, spentText } from "./Agent";
 import { TOP_UP, money, paysByUse, readAt, toneOf, topUp } from "./balance";
@@ -17,10 +17,11 @@ import { EnvSettings, EnvStatus, Place } from "./Team";
 import { standOf } from "./TaskDialog";
 import { AgentSignIn } from "./AgentSignIn";
 import { api, q } from "./api";
+import { PHONE, SHELL } from "./frame";
 import { T, clock } from "./i18n";
 import { cliOfAgent, signInNeed } from "./signIn";
 import { asksBack, inboxKey, openRuns } from "./flow";
-import { windowName, agentCard, elsewhere, headline, leftOf, plansNow, projectCard, tokensUsed } from "./model";
+import { windowName, agentCard, elsewhere, headline, leftOf, plansNow, projectCard, tokensUsed, outOfQuota } from "./model";
 import type { Balance, Brain, Entity, Project, QuotaPolicy, Task, Worker } from "./types";
 import { Icon, useAct, useSay } from "./ui";
 import { isBuddy, troubleNow } from "./workbuddy";
@@ -81,6 +82,7 @@ function AgentSheet({ entity, worker, brain, desk, readings, onGone }: { entity:
     {(told.length > 0 || card.items.length > 0 || need || why) && <><h4>{T("现在", "Now")}</h4>
       {told.map((line, i) => <div key={i} className={`st ${line.tone}`}><i /><span>{line.text}</span></div>)}
       {card.items.map((item) => <div key={inboxKey(item)} className="ask"><b><State is="you" />{headline(item)}</b><p>{[whyMe(item), itemDetail(item, desk)].filter(Boolean).join(T("", " "))}</p><ItemActions item={item.planner_away ? withSendBack(item, desk.projectId) : item} desk={desk} /></div>)}
+      {!PHONE && brain && outOfQuota(brain) && <p className="h">{T("额度提前恢复或刚充过值，读到后会自己继续。也可以", "If its quota came back early or you bought more, it goes on by itself once that is read. Or ")}<button type="button" className="link" onClick={() => void save(`/api/live/brains/${q(brain.brain_id)}/wake`, "POST", {})}>{T("现在就试", "try now")}</button></p>}
       {need && <AgentSignIn cli={need.cli} node={need.node} refused={need.refused} refresh={desk.refresh} />}
       {why && <p className="h">{why}</p>}</>}
     {worker && paysByUse(worker) ? <>{isBuddy(worker) ? <h4>{T("用量", "Usage")}</h4> : <ReadAgain what="account" label={T("重新读余额", "Read the balance again")} readings={readings}>{T("余额", "Balance")}</ReadAgain>}
@@ -94,7 +96,7 @@ function AgentSheet({ entity, worker, brain, desk, readings, onGone }: { entity:
       {worker?.executor_type === "claude_code" && <p className="h">{T("Claude Code 只在做任务时报告额度。", "Claude Code reports its quota only while it works on a task.")}</p>}</>}
     {node && cliOfAgent(config) === "opencode" && <><h4>{T("账号", "Account")}</h4><p className="h">{T("免费模型不用登录。登录后可以用自己账号里的模型。", "Its free models need no sign-in. Signed in, it can use the models of your own account.")}</p>
       <AgentSignIn cli="opencode" node={node} refresh={desk.refresh} /></>}
-    <fieldset aria-busy={busy}>
+    {PHONE ? <>{recent.length > 0 && <><h4>{T("最近做完", "Recently finished")}</h4><TaskRows tasks={recent} desk={desk} /></>}<p className="h">{T("它的设置要在电脑上改。", "Its settings are changed on the computer.")}</p></> : <fieldset aria-busy={busy}>
       <h4>{T("能做什么", "What it does")}</h4>
       {worker?.ceiling && <CeilingDial agent={entity} desk={desk} />}
       {canPlan && <Plans entity={entity} desk={desk} />}
@@ -112,7 +114,7 @@ function AgentSheet({ entity, worker, brain, desk, readings, onGone }: { entity:
       <Place key={entity.id} agent={entity} desk={desk} onGone={onGone} />
       {recent.length > 0 && <><h4>{T("最近做完", "Recently finished")}</h4><TaskRows tasks={recent} desk={desk} /></>}
       <AgentAdvanced key={`more ${entity.id}`} agent={entity} desk={desk} label={config?.account_label as string | undefined} onLabel={config && ((label) => void change({ account_label: label }))} />
-    </fieldset></>;
+    </fieldset>}</>;
 }
 
 function QuotaChoice({ project, desk }: { project: Project; desk: Desk }) {
@@ -135,10 +137,10 @@ function ProjectStatus({ entity, project, desk, delivery }: { entity: Entity; pr
     {card.lines.map((line, i) => <div key={i} className={`st ${line.tone}`}><i /><span>{line.text}</span></div>)}
     {card.items.map((item) => <div key={item.kind + item.run_id} className="ask"><b>{headline(item)}</b><p>{[whyMe(item), itemDetail(item, desk)].filter(Boolean).join(T("", " "))}</p><ItemActions item={item.planner_away ? withSendBack(item, desk.projectId) : item} desk={desk} /></div>)}
     {delivery}
-    {project && <Sync project={project} desk={desk} />}
+    {project && !PHONE && <Sync project={project} desk={desk} />}
     {runs.slice(0, 4).map((run) => <div key={run.run_id}><h4>{run.title}</h4>{run.tasks.length ? <TaskRows tasks={run.tasks} desk={desk} /> : <p className="h">{T("还没有任务。", "No tasks yet.")}</p>}</div>)}
     <h4>{T("代码", "Code")}</h4>
-    <dl><dt>{T("位置", "Where")}</dt><dd><Folder projectId={desk.projectId} shown={entity.path} /></dd><dt>{T("交付", "Delivery")}</dt><dd><DeliveredHow projectId={desk.projectId} /></dd></dl>
+    <dl>{!PHONE && <><dt>{T("位置", "Where")}</dt><dd><Folder projectId={desk.projectId} shown={entity.path} /></dd></>}<dt>{T("交付", "Delivery")}</dt><dd><DeliveredHow projectId={desk.projectId} /></dd></dl>
     <div className="acts"><button onClick={desk.browse}>{T("看文件", "Browse files")}</button></div>
   </>;
 }
@@ -162,7 +164,8 @@ function ProjectSettings({ project, desk }: { project: Project; desk: Desk }) {
     </form>
     <QuotaChoice project={project} desk={desk} />
     <Automation projectId={project.project_id} />
-    <Memories projectId={project.project_id} />
+    <h4>{T("规划者记住的事", "What the orchestrator remembers")}</h4>
+    <div className="acts"><button type="button" onClick={desk.openMemory}>{T("打开记忆", "Open memory")}</button></div>
     <Advanced project={project} desk={desk} save={save} />
     <PutAway project={project} desk={desk} />
   </fieldset>;
@@ -183,8 +186,8 @@ export function Panel({ entity, desk, onClose, delivery }: { entity: Entity | nu
       {e && <>
         <div className="head">{agent ? <AgentMark entity={agent} worker={worker} /> : <span className="mark place"><Icon name={e.kind === "project" ? "folder" : "machine"} /></span>}
           <h2>{e.name}<small>{e.kind === "project" ? T("项目", "Project") : agent ? [worker?.node_id, worker ? worker.node_status === "ONLINE" ? T("在线", "online") : T("离线", "offline") : T("没有电脑报告它", "no computer reports it")].filter(Boolean).join(" · ") : T("环境", "Environment")}</small></h2></div>
-        <button type="button" className="ghost only x" onClick={onClose} aria-label={T("关闭", "Close")}><Icon name="close" /></button>
-        {!agent && <div className="tabs" role="tablist">
+        <button type="button" className="ghost only x" onClick={onClose} aria-label={T("关闭", "Close")}><Icon name={SHELL === "windows" ? "left" : "close"} /></button>{/* beside the cross of the window, a second one would be taken for it */}
+        {!agent && !PHONE && <div className="tabs" role="tablist">
           <button type="button" role="tab" aria-selected={tab === "status"} onClick={() => setTab("status")}>{T("状态", "Status")}</button>
           <button type="button" role="tab" aria-selected={tab === "settings"} onClick={() => setTab("settings")}>{T("设置", "Settings")}</button></div>}
         <div id="body" role={agent ? undefined : "tabpanel"} key={e.id + (agent ? "" : tab)}>

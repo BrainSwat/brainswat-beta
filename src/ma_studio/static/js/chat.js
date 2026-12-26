@@ -407,7 +407,7 @@ function chatCardHtml(card, ctx = {}) {
     case "operator_message":
       return `
         <div class="chat-msg chat-msg-operator" data-chat-seq="${esc(card.seq)}">
-          <div class="chat-msg-body">${esc(card.text)}</div>
+          <div class="chat-msg-body">${esc([card.text, ...(card.attached || []).map((file) => file.name)].filter(Boolean).join("\n"))}</div>
           <div class="chat-meta">${esc(t("chat.you"))} · ${esc(chatTime(card.at))}</div>
         </div>`;
     case "brain_reply": {

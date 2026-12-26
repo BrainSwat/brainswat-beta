@@ -104,6 +104,7 @@ Agent 和验收命令在你的电脑上用你的用户权限运行，四档权�
 | [一个项目，几个地方的代码](docs/zh/guides/several-places.md) | 几个仓库和文件夹合成一个项目，一起交付 |
 | [GitHub 和其他 Git 网站](docs/zh/guides/connect-github.md) | 打开仓库、交付成 PR |
 | [查看文件](docs/zh/guides/preview-files.md) | 图片、文档、网页和 Office 文件 |
+| [技能](docs/zh/guides/skills.md) | 教 Agent 怎么做某一类事，选给谁用 |
 | [定时开工](docs/zh/guides/scheduled-runs.md) | 到点自动开始一批任务 |
 | [几种做法都试试](docs/zh/guides/explorations.md) | 几个 Agent 用不同做法做同一件事，只合入你选的那个 |
 | [服务器和容器](docs/zh/guides/environments.md) | 让 Agent 在 SSH 主机、Docker 和 WSL 里运行命令 |

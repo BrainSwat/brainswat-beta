@@ -51,6 +51,7 @@ ACTIONABLE_EVENT_TYPES = frozenset(
         "task.failed_retryable",
         "task.failed_exhausted",
         "task.merge_conflict",
+        "task.undone",  # only when tasks wait for it now (`matches_awaited_event`)
         "worker.lease_expired",
         "executor.paused",
         "run.planning_requested",
@@ -61,6 +62,15 @@ ACTIONABLE_EVENT_TYPES = frozenset(
         "run.verification_failed",
     }
 )
+
+
+# Stands in for the text of a message that has none: the column allows no empty one.
+NO_TEXT = "\u2060"  # a character that nobody sees or types
+
+
+def message_text(stored: str) -> str:
+    """What the message says; empty for one that has files or steps only."""
+    return "" if stored == NO_TEXT else stored
 
 
 def event_decision_fields(evt: dict[str, Any], *, message_text_limit: int = 2000) -> dict[str, Any]:
@@ -80,7 +90,8 @@ def event_decision_fields(evt: dict[str, Any], *, message_text_limit: int = 2000
         return {
             "message_id": payload["message_id"],
             "run_id": payload["run_id"],
-            "text": payload["text"][:message_text_limit],
+            "text": message_text(payload["text"])[:message_text_limit],
+            **({"files": payload["files"]} if payload.get("files") else {}),  # how many the operator added (F84)
             **({"conversation_id": payload["conversation_id"]} if payload.get("conversation_id") else {}),
         }
     if event_type == "run.dag_rejected":

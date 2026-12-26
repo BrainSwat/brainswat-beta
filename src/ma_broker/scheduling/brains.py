@@ -16,8 +16,9 @@ from typing import Any
 
 from ma_broker.scheduling.brain_stall import epoch_iso
 from ma_broker.scheduling.brain_turns import OWN_FOLDER_CAPABILITY, TURN_EXECUTORS
-from ma_broker.scheduling.common import TOKEN_ENDED, StateConflictError
+from ma_broker.scheduling.common import NO_TEXT, TOKEN_ENDED, StateConflictError, message_text
 from ma_broker.scheduling.lifecycle import OPEN_RUN_STATUSES
+from ma_broker.scheduling.message_files import FILES_PER_MESSAGE
 from ma_core.config import utc_now_iso
 from ma_core.messages import columns, msg, stored, tr
 
@@ -94,6 +95,7 @@ class BrainsMixin:
             row["online"] = row["revoked_at"] is None and seen is not None and seen >= cutoff
             row["stood_down"] = row.pop("token_hash").startswith(TOKEN_ENDED)  # until the operator makes it a planner anew
             row["away"] = self.planner_away(row["brain_id"], cutoff + 600)
+            row["files"] = self.planner_files(row["brain_id"]) if row["revoked_at"] is None else None  # F84
         return rows
 
     def session_terminal_target(
@@ -506,11 +508,11 @@ class BrainsMixin:
 
     def post_operator_message(
         self, brain_id: str, project_id: str, text: str, run_id: str | None = None,
-        conversation_id: str | None = None, change_planner: bool = False,
+        conversation_id: str | None = None, change_planner: bool = False, file_ids: list[str] | None = None,
     ) -> dict[str, Any]:
         return self._write_brain_message(
             brain_id, project_id, text, run_id=run_id, from_brain=False, conversation_id=conversation_id,
-            change_planner=change_planner,
+            change_planner=change_planner, file_ids=file_ids,
         )
 
     def reply_from_brain(
@@ -593,8 +595,15 @@ class BrainsMixin:
         self, brain_id: str, project_id: str, text: str, *,
         run_id: str | None, from_brain: bool, in_reply_to: str | None = None, notify_only: bool = False,
         conversation_id: str | None = None, proposal: dict[str, str] | None = None, change_planner: bool = False,
+        file_ids: list[str] | None = None,
     ) -> dict[str, Any]:
-        """`change_planner`: the conversation goes to `brain_id` first, in the same transaction."""
+        """`change_planner`: the conversation goes to `brain_id` first, in the same transaction. `file_ids`: uploads that
+        go along (F84); the text may be empty then."""
+        if file_ids:
+            if len(file_ids) > FILES_PER_MESSAGE:
+                raise ValueError(tr("files.too_many", limit=FILES_PER_MESSAGE))
+            self.require_planner_files(brain_id)
+            text = text if text.strip() else NO_TEXT
         if not text.strip():
             raise ValueError("Message text must not be empty")
         if len(text) > 4000:
@@ -644,9 +653,12 @@ class BrainsMixin:
                 self._mark_brain_messages_read(
                     conn, brain_id, project_id, run_id, None, conversation_id=conversation_id,
                 )
+            if file_ids:
+                self._attach_files_in_tx(conn, message, file_ids)
+                message["files"] = len(file_ids)
             events.append(self._insert_brain_message_in_tx(conn, message))
         self._broadcast_events(events)
-        return message
+        return {**message, "text": message_text(text)}
 
     def _insert_brain_message_in_tx(self, conn: Connection, message: dict[str, Any]) -> dict[str, Any]:
         """Store a message and emit its `brain.reply` / `brain.message` event; the caller has checked its thread."""
@@ -684,6 +696,7 @@ class BrainsMixin:
                 "message_id": message["message_id"], "target_brain_id": brain_id, "run_id": message["run_id"],
                 "text": message["text"], **({"conversation_id": conversation_id} if conversation_id else {}),
                 **({"handed_over": True} if handed_over else {}),
+                **({"files": message["files"]} if message.get("files") else {}),
             },
         )
 
@@ -704,7 +717,8 @@ class BrainsMixin:
                 raise ValueError("Unknown message cursor for this Brain")
             sql += " AND (created_at, rowid) > (?, ?)"
             params.extend((cursor["created_at"], cursor["rowid"]))
-        return self.storage.query_all(sql + " ORDER BY created_at, rowid LIMIT ?", (*params, max(1, min(limit, 200))))
+        rows = self.storage.query_all(sql + " ORDER BY created_at, rowid LIMIT ?", (*params, max(1, min(limit, 200))))
+        return [{**row, "text": message_text(row["text"])} for row in rows]
 
     def _emit_run_planning_requested(
         self, conn: Connection, *, project_id: str, run_id: str, title: str, goal: str, brain_id: str,

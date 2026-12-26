@@ -8,6 +8,7 @@ its own two routes (`routes/brain.py`); nothing here is reachable with a Brain t
 - `PATCH /api/live/memory/{note_id}`, `DELETE ...`.
 - `POST /api/live/memory/{note_id}/promote`: a project note becomes a preference (also settles a Brain's suggestion).
 - `POST /api/live/memory/{note_id}/demote`: a preference becomes a note of the given project.
+- `POST /api/live/memory/{note_id}/restore`: take back the last delete or move of a note, for a few minutes.
 - `POST /api/live/memory/{note_id}/keep`: decline a Brain's suggestion; the note stays in its project.
 """
 
@@ -84,6 +85,11 @@ def register_live_memory_routes(app: FastAPI, *, sched: BrokerScheduler) -> None
     async def live_demote_note(note_id: str, body: DemoteNoteRequest) -> dict[str, Any]:
         with _http_errors():
             return sched.move_memory_note(note_id, scope="project", project_id=body.project_id)
+
+    @app.post("/api/live/memory/{note_id}/restore")
+    async def live_restore_note(note_id: str) -> dict[str, Any]:
+        with _http_errors():
+            return sched.restore_memory_note(note_id)
 
     @app.post("/api/live/memory/{note_id}/keep")
     async def live_keep_note(note_id: str) -> dict[str, Any]:

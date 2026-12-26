@@ -64,6 +64,23 @@ When a task has failed or was cancelled, open it and click "Do it again…". You
 - **The code of attempt …:** an earlier one.
 - **From scratch, without the earlier code:** for when it went the wrong way. The old attempts can still be looked at.
 
+## Undo a task you approved
+
+An approved task can be undone until it is delivered: its change is taken out of BrainSwat's branch, the changes of the other tasks stay, and your own branches and files are not touched. There are three places for it:
+
+- in the conversation, point at the task's line and click the undo arrow on its right;
+- when "Deliver" shows you all changes, beside each task's name on the left;
+- in the task's "Details", click "Undo".
+
+If other tasks build on it, you are told which ones first. In a project with check commands, they run on the code without the change, and it is undone only if they pass. Afterwards you can "Put it back", or "Do it again…" from the present code. The orchestrator learns of it the next time it works and does not do the task again by itself.
+
+When it cannot be undone, nothing changes and the task says why:
+
+- **Later work changed the same places, or the checks fail without it:** choose an agent and click "Have it taken out". That is an ordinary task, checked and reviewed as usual; the first one counts as undone once you approve it. After failed checks you can also "Undo it unchecked".
+- **It is delivered:** once it was merged into your branch, written back to your folder, pushed, or proposed in a pull request (also one that is not merged), it cannot be undone here. Hand over a new task to take it out. In a project from several places, it counts as delivered as soon as one of the places it changed has it. Putting the result on the branch `agent/integration` of your repository does not count; do that again and the branch is updated.
+
+Tasks that only look, and explorations, merged nothing, so there is nothing to undo.
+
 ## Only in the classic view: test again after each merge
 
 Two tasks can each pass and still break together. The full check at the end finds that. To find it after each task, open "Settings" at the bottom left → "Classic view" → "Build", select the project's card, and in "Advanced Settings" tick "Enable post-merge verification". Each merge is then tried on a temporary branch first and counts only if the command passes. It takes that much longer.

@@ -4,6 +4,7 @@ import { agentName, type Desk } from "./Actions";
 import { AgentSignIn } from "./AgentSignIn";
 import { api, q } from "./api";
 import { REACHES, TYPES, changed, cutOff, envKind, envState, envUse, envWhere, formOf, found, holdText, isChoice, isComplete, isHere, runners, toEnv, type Checked, type EnvForm } from "./env";
+import { PHONE } from "./frame";
 import { T, clock } from "./i18n";
 import { plansNow } from "./model";
 import { drop, edgeOf, link } from "./links";
@@ -251,8 +252,8 @@ export function EnvStatus({ env, desk }: { env: Entity; desk: Desk }) {
   return <><h4>{T("现在", "Now")}</h4>
     <div className={`st ${now.tone}`}><i /><span>{now.text}{st?.last_probed_at && T(`，${clock(st.last_probed_at)} 检查`, `, checked ${clock(st.last_probed_at)}`)}</span></div>
     {now.why && <p className="h">{now.why}</p>}
-    <div className="acts"><button disabled={busy} onClick={() => void act(async () => { setMissed(null); const { now: r, detail } = await check(env.id); await desk.refresh(); if (r) say(r.text, r.tone !== "ok"); else setMissed(detail); })}>{busy ? T("正在检查…", "Checking…") : T("检查一下", "Check now")}</button>
-      <button disabled={busy} onClick={() => void act(async () => { const r = await api<{ command: string; detail: string }>(`/api/envs/${q(env.id)}/open-terminal`, "POST", {}); say(r.detail); })}>{T("打开终端", "Open a terminal")}</button></div>
+    {!PHONE && <div className="acts"><button disabled={busy} onClick={() => void act(async () => { setMissed(null); const { now: r, detail } = await check(env.id); await desk.refresh(); if (r) say(r.text, r.tone !== "ok"); else setMissed(detail); })}>{busy ? T("正在检查…", "Checking…") : T("检查一下", "Check now")}</button>
+      <button disabled={busy} onClick={() => void act(async () => { const r = await api<{ command: string; detail: string }>(`/api/envs/${q(env.id)}/open-terminal`, "POST", {}); say(r.detail); })}>{T("打开终端", "Open a terminal")}</button></div>}
     <div aria-live="polite">{missed !== null && <><p className="h">{st?.last_probed_at ? T("这次检查没有等到回答，上面是上一次的结果。", "This check got no answer. Above is what the last one found.") : T("这次检查没有等到回答。", "This check got no answer.")}</p>{missed && <p className="h">{missed.replace(/^\[via [^\]]*\]\s*/, "")}</p>}</>}</div>
     {holders.length + waiting.length > 0 && <><h4>{T("谁在用", "Who uses it now")}</h4>
       {holders.map((h, i) => <Hold key={`${h.task_id}-${i}`} hold={h} waits={false} desk={desk} />)}{waiting.map((h, i) => <Hold key={`w-${h.task_id}-${i}`} hold={h} waits desk={desk} />)}</>}

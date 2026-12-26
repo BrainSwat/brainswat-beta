@@ -10,7 +10,7 @@ from typing import Any
 from uuid import UUID
 
 from fastapi import Depends, FastAPI, File, Form, Header, HTTPException, Request, UploadFile
-from fastapi.responses import StreamingResponse
+from fastapi.responses import FileResponse, Response, StreamingResponse
 from sse_starlette.sse import EventSourceResponse
 from starlette.background import BackgroundTask
 
@@ -70,6 +70,14 @@ def register_worker(
             headers={"Content-Length": str(release.size)},
             background=BackgroundTask(wheel.close),
         )
+
+    @app.get("/api/v1/worker/skills/{digest}", dependencies=[Depends(verify_worker_release_auth)])
+    def worker_skill(digest: str, request: Request) -> Response:
+        """The files of a skill, for a computer that has an agent it is ticked for (F90)."""
+        data = sched.skill_for_node(digest, paired_node(request))
+        if data is None:
+            raise HTTPException(status_code=404, detail="No such skill for this computer")
+        return Response(data, media_type="application/json")
 
     @app.post("/api/v1/worker/pair")
     async def worker_pair(payload: dict[str, Any]) -> dict[str, Any]:
@@ -138,6 +146,19 @@ def register_worker(
             raise HTTPException(status_code=409, detail=str(exc)) from exc
         except (json.JSONDecodeError, ValueError) as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.get("/api/v1/worker/diagnostics/{diag_id}/files/{file_id}", dependencies=[Depends(verify_worker_release_auth)])
+    def worker_turn_file(diag_id: str, file_id: str, request: Request) -> FileResponse:
+        """F84: a file of the conversation, for the Worker that runs this planner turn."""
+        try:
+            _, path = sched.turn_file(diag_id, file_id, paired_node(request))
+        except PermissionError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
+        except LookupError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        if not path.is_file():
+            raise HTTPException(status_code=404, detail="The file is gone")
+        return FileResponse(path, media_type="application/octet-stream")
 
     @app.post("/api/v1/worker/register")
     async def worker_register(request: Request, raw_body: bytes = Depends(verify_worker_auth)) -> dict[str, Any]:

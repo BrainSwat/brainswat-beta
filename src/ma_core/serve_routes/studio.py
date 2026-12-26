@@ -25,6 +25,7 @@ from ma_core.serve_routes._support import (
     _brain_repo_hints,
     canvas_removal_blockers,
     canvas_removal_message,
+    for_phone,
     _governing_policies,
     _is_ssh_config_alias,
     _publish_canvas_policies,
@@ -91,8 +92,8 @@ def register_studio_routes(
         )
 
     @app.get("/api/state")
-    async def studio_get_state() -> dict[str, Any]:
-        return with_compiled_meta(store.get_state())
+    async def studio_get_state(request: Request) -> dict[str, Any]:
+        return for_phone(request, "state", with_compiled_meta(store.get_state()))
 
     @app.put("/api/state", response_model=None)
     async def studio_put_state(body: dict[str, Any]) -> dict[str, Any] | JSONResponse:

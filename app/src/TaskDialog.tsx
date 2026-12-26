@@ -5,10 +5,12 @@ import { Num, Path } from "./FileName";
 import { api, q } from "./api";
 import { T } from "./i18n";
 import { permissionStatus, ranText } from "./permissionText";
-import type { TaskDetail, TaskDiff, TaskPermission } from "./types";
+import type { TaskDetail, TaskDiff, TaskPermission, Undo } from "./types";
 import { Exploration, OpenSession } from "./TaskExtras";
 import { Again, Process, sessionAttempt } from "./TaskWork";
 import { Dialog, Prose } from "./ui";
+import { UndoPart } from "./Undo";
+import { undoWord } from "./undoText";
 
 export const STATUS: Record<string, [string, string]> = {
   AWAITING_APPROVAL: ["等你同意", "Waits for your OK"], BLOCKED_DEPS: ["等前面的任务", "Waits for earlier tasks"], QUEUED: ["排队中", "Queued"],
@@ -18,7 +20,7 @@ export const STATUS: Record<string, [string, string]> = {
 };
 
 /** Where a task stands, in words. */
-export const standOf = (task: { status: string; permission?: TaskPermission }): string => permissionStatus(task) ?? T(...(STATUS[task.status] ?? [task.status, task.status]));
+export const standOf = (task: { status: string; permission?: TaskPermission; undo?: Undo }): string => permissionStatus(task) ?? undoWord(task) ?? T(...(STATUS[task.status] ?? [task.status, task.status]));
 
 export function TaskDialog({ taskId, desk, tick, onClose }: { taskId: string; desk: Desk; tick: number; onClose: () => void }) {
   const [detail, setDetail] = useState<TaskDetail | null>(null);
@@ -65,6 +67,7 @@ export function TaskDialog({ taskId, desk, tick, onClose }: { taskId: string; de
         <Process detail={detail} desk={desk} />
         {session && <OpenSession key={session.attempt_no} attempt={session} taskId={taskId} desk={desk} />}
         <Exploration detail={detail} desk={desk} />
+        <UndoPart key={`undo ${taskId}`} task={detail.task} desk={desk} tick={tick} />
         <Again key={taskId} detail={detail} desk={desk} onOpen={desk.openTask} />
       </>}
     </Dialog>

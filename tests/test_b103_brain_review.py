@@ -333,7 +333,7 @@ async def test_the_worker_fetches_the_code_and_the_prompt_reads_it(scheduler, tm
     assert "+changed by impl" in shown.stdout
 
     claude, _ = turn_command(
-        ClaudeCodeCliAdapter("planner", claude_bin="claude"), "claude_code", SimpleNamespace(resume_session_id=""), "",
+        ClaudeCodeCliAdapter("planner", claude_bin="claude"), "claude_code", SimpleNamespace(resume_session_id="", skills_dir=None), "",
         claude_config=tmp_path / "mcp.json", review_dirs=dirs,
     )
     allowed = claude[claude.index("--allowedTools") + 1:claude.index("--disallowedTools")]
@@ -356,3 +356,17 @@ def test_a_worker_without_the_fetch_keeps_the_old_review(scheduler, tmp_path):
     _, payload = start_turn(scheduler, tmp_path, capabilities=())
     assert "review" not in payload
     assert scheduler.accept_and_merge_task(project_id="demo", task_id="impl", brain_id="planner")["merged"] is True
+
+
+def test_a_turn_names_the_skills_ticked_for_its_planner(scheduler, tmp_path):
+    files = {"SKILL.md": b"---\nname: money\ndescription: How money is kept\n---\n"}
+    added = scheduler.add_skill("demo", files, {"kind": "folder", "path": "/money"}, ["planner"])
+    scheduler.add_skill("demo", {"SKILL.md": files["SKILL.md"].replace(b"money\n", b"other\n", 1)}, {"kind": "folder", "path": "/other"}, [])
+    create_run(scheduler, brain_id="planner")
+    _, payload = start_turn(scheduler, tmp_path)
+    assert payload["skills"] == [{"name": "money", "hash": added["hash"]}]
+
+
+def test_a_turn_on_an_older_worker_names_no_skills(scheduler, tmp_path):
+    create_run(scheduler, brain_id="planner")
+    assert "skills" not in start_turn(scheduler, tmp_path, [name for name in WORKER_CAPABILITIES if name != "agent.skills"])[1]

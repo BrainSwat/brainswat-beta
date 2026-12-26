@@ -24,6 +24,6 @@ export function Folders({ start, label, onPick, onClose }: { start: string; labe
     {error && <p className="err" role="alert">{error}</p>}
     <div className="rows">{list.folders.map((f) => <button type="button" key={f.name} onClick={() => into(f.name)}><Icon name={f.git ? "branch" : "folder"} />{f.name}{f.git && <small>Git</small>}</button>)}
       {!list.folders.length && <p className="h">{T("里面没有别的文件夹", "No folders inside")}</p>}</div>
-    {list.wide && <p className="h">{T("主目录和整个磁盘不能当成一个项目，点进去选放代码的文件夹。", "A home folder or a whole drive cannot be a project. Go into the folder that holds the code.")}</p>}
+    {list.wide && <p className="h">{T("主目录和整个磁盘太大，点进去选你要的那个文件夹。", "A home folder or a whole drive is too much. Go into the folder you mean.")}</p>}
     <div className="acts"><button type="button" className="pri" disabled={list.wide} onClick={() => onPick(list.path)}>{label}</button><button type="button" className="ghost" onClick={onClose}>{T("取消", "Cancel")}</button></div></div>;
 }

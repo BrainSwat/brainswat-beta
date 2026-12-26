@@ -62,7 +62,7 @@ export function timeline(detail: TaskDetail, name: (id: string) => string, plann
     } else if (ev.event_type === "task.rejected" && p.feedback) {
       out.push({ kind: "said", id, at, mine, text: String(p.feedback), back: true, cut: String(p.feedback).length >= 500 });
       continue;
-    } else if (ev.event_type === "task.accepted" && !p.exploration && (mine || (planner?.id && ev.actor?.id === planner.id))) {
+    } else if (ev.event_type === "task.accepted" && !p.exploration && !p.restored && (mine || (planner?.id && ev.actor?.id === planner.id))) {
       const who = planner?.name ?? "";
       add({ id, at, tone: "ok", text: mine ? T("你批准了，已合入", "You approved it; it is merged") : T(`${who} 批准了，已合入`, `${who} approved it; it is merged`) });
       continue;
@@ -77,7 +77,7 @@ export function timeline(detail: TaskDetail, name: (id: string) => string, plann
 }
 
 /** What sending a message to the task does now: which route takes it, or why it cannot be sent. */
-export function nextStep(status: string, other: { run: boolean; closed: boolean }): { how: "add" | "note" | "retry" | "continue" | null; hint: string } {
+export function nextStep(status: string, other: { run: boolean; closed: boolean; undone?: boolean }): { how: "add" | "note" | "retry" | "continue" | null; hint: string } {
   if (other.closed) return { how: null, hint: T("这个对话只能看", "This conversation can only be read") };
   if (status === "ACCEPTED") return { how: "continue", hint: T("接着说：会在合入的结果上开一个新任务", "Go on: this starts a new task on the merged result") };
   if (status === "LEASED" || status === "RUNNING") return { how: "note", hint: T("先说，它做完这一轮就接着做", "Say it now; it goes on with it when this round is done") };
@@ -86,6 +86,7 @@ export function nextStep(status: string, other: { run: boolean; closed: boolean 
   if (status === "QUEUED" || status === "BLOCKED_DEPS") return { how: "add", hint: T("还没开始：补充的话会加进任务里", "Not started yet: what you add goes into the task") };
   if (other.run) return { how: null, hint: T("这个对话正在做另一批，做完再接着这一个", "This conversation is busy with another batch; go on here when it has finished") };
   if (status === "MERGE_CONFLICT") return { how: "retry", hint: T("说一句，它会在最新的代码上重做", "Add a word and it redoes this on the latest code") };
+  if (other.undone) return { how: "retry", hint: T("说一句，它会从现在的代码重新做", "Add a word and it does this again from the present code") };
   return { how: "continue", hint: T("接着说：它会继续改这个任务", "Go on: it keeps working on this task") };
 }
 

@@ -151,6 +151,7 @@ class PullRequestsMixin:
             raise ValueError("GitHub pull requests are not enabled")
         with self.storage.transaction() as conn:
             conn.execute("BEGIN IMMEDIATE")
+            self.require_no_open_undo(run["project_id"])
             commit = self.pull_request_commit(conn, run_id)
             project = self.get_project(self.get_run(run_id)["project_id"])
             return self._queue_pr_in_tx(conn, project, run_id, commit, "operator")
@@ -174,7 +175,7 @@ class PullRequestsMixin:
             if not merged or not merged["merge_commit"]:
                 raise ValueError("No merged integration commit recorded for this run")
             commit = merged["merge_commit"]
-        return commit
+        return self.commit_after_undos(run["project_id"], commit)
 
     def latest_delivered_run(self, project_id: str) -> str | None:
         """The project's most recently finished run that merged work, or None."""
@@ -198,6 +199,9 @@ class PullRequestsMixin:
             for check in self.storage.loads(task["report"], {}).get("verification_results", [])
         ]
         closing = self._completion_payload(run["run_id"]).get("closing_check")
+        undo = self.undo_that_made(run["project_id"], commit)
+        if undo and (closing or {}).get("commit") != commit:  # F85: made after the run's own check
+            closing = {"status": "PASSED"} if undo["verified"] else None
         body = build_pr_body(
             title=run["title"], goal=run["goal"], merged_tasks=tasks, verification_results=checks,
             closing_check={"commit": commit, "passed": bool(closing and closing["status"] == "PASSED")},
@@ -333,7 +337,9 @@ class PullRequestsMixin:
                 payload = {key: row[key] for key in ("run_id", "head_branch", "base_branch", "commit")}
                 payload.update(pr_number=result["number"], pr_url=result["html_url"], updated=outcome == "updated")
             else:
-                payload = {"run_id": rid, "outcome": outcome, "reason": reason}
+                # `pushed`: the commit is, or after a lost answer may be, on the host all the same (F85: it counts as sent).
+                payload = {"run_id": rid, "outcome": outcome, "reason": reason, "commit": row["commit"],
+                           "pushed": bool(result.get("pushed") or outcome in ("error", "network") or row["attempts"] > 1)}
             event = self._emit_event(
                 conn=conn, project_id=pid, run_id=rid, actor_kind="broker", actor_id="scheduler",
                 event_type="run.pr_opened" if opened else "run.pr_failed", severity="SUCCESS" if opened else "WARN",

@@ -53,6 +53,7 @@ from ma_worker.adapters.base import (
     writable_dirs,
 )
 from ma_worker.discovery import discover_cli_version, discover_codex_cli_models
+from ma_worker.skills import CODEX_OPTIONS
 from ma_worker.win_job import ManagedProcess, spawn_managed_process
 
 _WORKSPACE_ROUTING_FAILURE = re.compile(r"workspace routing discovery failed", re.IGNORECASE)
@@ -453,6 +454,8 @@ class CodexCliAdapter(ExecutorAdapter):
                 cmd.extend(["-c", f"model_reasoning_effort={effort}"])
             if invocation.env_mcp is not None:
                 cmd.extend(invocation.env_mcp.codex_overrides())
+            if invocation.skills_dir:
+                cmd.extend(CODEX_OPTIONS)
             cmd.extend([invocation.resume_session_id, "-"])
             return cmd
 
@@ -476,6 +479,8 @@ class CodexCliAdapter(ExecutorAdapter):
         if invocation.env_mcp is not None:
             # B63: the `ma-env` server rides on this run only; ~/.codex/config.toml stays untouched.
             cmd.extend(invocation.env_mcp.codex_overrides())
+        if invocation.skills_dir:
+            cmd.extend(CODEX_OPTIONS)
         cmd.append("-")
         return cmd
 

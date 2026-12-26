@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { api, q } from "./api";
+import { PHONE } from "./frame";
 import { T, lang } from "./i18n";
 import { amount, blockedThere, changedPlaces, deliveredLine, goesTo, list, moving, newKey, outAlready, stepOf, whyThere } from "./placeText";
 import { fetchNewest, syncUrl } from "./newest";
@@ -62,7 +63,7 @@ export function useJointDelivery(projectId: string | null, places: Source[], com
   }, [load, commit, idle]);
 
   // Some refusals end by themselves; the others are looked at again when the user comes back.
-  const passing = !now && plan !== null && ["stopping", "sync_open", "delivery_open"].includes(plan.reason_code ?? "");
+  const passing = !now && plan !== null && ["stopping", "sync_open", "undo_open", "delivery_open"].includes(plan.reason_code ?? "");
   const blocked = !now && plan !== null && !plan.available;
   useEffect(() => {
     if (!blocked) return;
@@ -134,7 +135,7 @@ export function useJointDelivery(projectId: string | null, places: Source[], com
         : refused ? <div className="deliver"><p className="h">{T("现在还不能交付：", "Cannot be delivered yet: ")}{refused}</p></div> : null}
   </> : null);
 
-  const getNewest = <button className="pri" disabled={asking} onClick={fetchFirst}>{asking ? T("正在拿…", "Fetching…") : T("先拿最新代码", "Get the newest code first")}</button>;
+  const getNewest = PHONE ? <p className="h">{T("先在电脑上拿最新代码，再交付。", "Get the newest code on the computer first, then deliver.")}</p> : <button className="pri" disabled={asking} onClick={fetchFirst}>{asking ? T("正在拿…", "Fetching…") : T("先拿最新代码", "Get the newest code first")}</button>;
   const out = now ? outAlready(now) : [];
   const count = now ? now.items.filter((item) => item.state !== "UNCHANGED").length : changed.length;
   const dialog = several && open && (now || plan) ? <Dialog title={title(count)} onClose={close}>

@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { CANVAS, DELIVER, EMPTY, close, closeOthers, compare, fileTab, isTwo, join, move, open, pin, restore, reviewTab, show, split, tabsOf, type Layout } from "./tabs";
+import { CANVAS, DELIVER, EMPTY, MEMORY, SKILLS, close, closeOthers, compare, fileTab, isTwo, join, move, open, pin, restore, reviewTab, show, split, tabsOf, type Layout } from "./tabs";
 
 const at = (path: string) => ({ projectId: "p", path });
 const file = (path: string) => fileTab(at(path));
@@ -64,7 +64,7 @@ describe("two beside each other", () => {
 
 describe("after a reload", () => {
   it("finds the same again, but no delivery", () => {
-    const l = compare(put(reviewTab("t"), temp("b")), at("a"));
+    const l = compare(put(MEMORY, SKILLS, reviewTab("t"), temp("b")), at("a"));
     expect(restore(JSON.stringify(l))).toEqual(l);
     expect(ids(restore(JSON.stringify(put(file("a"), DELIVER))))).toEqual(["canvas a"]);
   });

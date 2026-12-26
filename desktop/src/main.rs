@@ -6,6 +6,8 @@
 #![windows_subsystem = "windows"]
 
 #[cfg(windows)]
+mod buttons;
+#[cfg(windows)]
 mod notify;
 
 use std::collections::{HashMap, HashSet};
@@ -203,6 +205,7 @@ fn make(app: &AppHandle, target: WebviewUrl, project: Option<String>) -> String 
         .title("BrainSwat")
         .inner_size(1360.0, 860.0)
         .min_inner_size(380.0, 480.0)
+        .prevent_overflow_with_margin(tauri::LogicalSize::new(32.0, 32.0))
         // A window shows our own server and nothing else; every other address opens in the browser.
         .on_navigation(move |url| {
             let ours = matches!(url.scheme(), "tauri" | "about" | "blob" | "data")
@@ -222,6 +225,10 @@ fn make(app: &AppHandle, target: WebviewUrl, project: Option<String>) -> String 
             } else {
                 shell.loaded.lock().unwrap().remove(window.label());
             }
+            #[cfg(windows)]
+            if matches!(load.event(), PageLoadEvent::Finished) {
+                buttons::page_loaded(&window);
+            }
             hand_over(&loading, window.label());
         })
         .on_document_title_changed(|window, title| {
@@ -236,11 +243,27 @@ fn make(app: &AppHandle, target: WebviewUrl, project: Option<String>) -> String 
             }
             NewWindowResponse::Deny
         });
+    // Windows puts each window a little lower and further to the right: where there is no room for that, its corner would lie outside.
+    let small = app.primary_monitor().ok().flatten().is_some_and(|screen| {
+        let room = screen.work_area().size.to_logical::<f64>(screen.scale_factor());
+        room.width < 1600.0 || room.height < 1000.0
+    });
+    if small {
+        window = window.center();
+    }
     if let Some(folder) = shell.words["webview"].as_str() {
         window = window.data_directory(PathBuf::from(folder));
     }
-    if let Err(error) = window.build() {
-        eprintln!("window: {error}");
+    #[cfg(windows)]
+    {
+        window = window.decorations(false).initialization_script(buttons::TOLD_FIRST);
+    }
+    match window.build() {
+        #[cfg(windows)]
+        Ok(window) => buttons::attach(&window),
+        #[cfg(not(windows))]
+        Ok(_) => {}
+        Err(error) => eprintln!("window: {error}"),
     }
     label
 }

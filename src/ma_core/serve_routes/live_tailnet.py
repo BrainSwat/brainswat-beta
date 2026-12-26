@@ -20,6 +20,7 @@ from ma_core import tailnet_settings
 from ma_core.config import BrokerConfig, utc_now_iso
 from ma_core.messages import MESSAGES, tr
 from ma_core.serve_routes._support import require_operator
+from ma_core.serve_routes.live_phones import Phones, register_live_phone_routes
 from ma_core.version import package_version
 
 logger = logging.getLogger(__name__)
@@ -56,10 +57,10 @@ class _Parts:
         return JoinedHosts(config, tailscale, embedded=embedded, on_change=on_change)
 
     @staticmethod
-    def entrance(gate: Any, *, on_change: Callable[[], None]) -> Any:
-        from ma_core.tailnet_gate import Entrance
+    def entrance(gate: Any, *, on_change: Callable[[], None], ports: tuple[int, ...] | None = None) -> Any:
+        from ma_core.tailnet_gate import TAILNET_PORTS, Entrance
 
-        return Entrance(gate, on_change=on_change)
+        return Entrance(gate, on_change=on_change, ports=ports or TAILNET_PORTS)
 
 
 class Tailnet:
@@ -86,6 +87,7 @@ class Tailnet:
         self._peers_at: str | None = None
         self._paused: list[dict[str, str]] | None = None  # the saved hosts, while the feature is off
         self.on = False
+        self.phones = Phones(app, cfg, sched, self)  # switched on by itself
         self.host: Any = None
         self.entrance: Any = None
         self.joined: Any = None
@@ -106,6 +108,7 @@ class Tailnet:
             except Exception:  # never the reason why BrainSwat does not start
                 logger.exception("Pairing over Tailscale could not be started")
                 await self._switch_off()
+        await self.phones.start()
 
     async def stop(self) -> None:
         """The entrance first, then the work for other computers; the rest of the server ends after this."""
@@ -114,6 +117,7 @@ class Tailnet:
                 task.cancel()
                 await asyncio.gather(task, return_exceptions=True)
         try:
+            await self.phones.switch_off()
             await self._switch_off()
             if self._made is not None:
                 await asyncio.to_thread(self._made.tailscale.cancel_login)
@@ -179,8 +183,8 @@ class Tailnet:
         return self._clock() - self._looked_at < LOOKED_SEC
 
     async def _keep_reading(self) -> None:
-        """While the feature is on, or somebody looks. Otherwise it ends, and nothing of the feature runs."""
-        while self.on or self._looked():
+        """While one of the two entrances is on, or somebody looks. Otherwise it ends, and nothing of the feature runs."""
+        while self.on or self.phones.on or self._looked():
             self._woken.clear()
             try:
                 await self.read()
@@ -201,7 +205,7 @@ class Tailnet:
         parts = self._parts
         self._read_at = self._clock()
         await asyncio.to_thread(parts.tailscale.refresh)
-        if parts.install.firewall(self._cfg) == "missing":
+        if "missing" in (parts.install.firewall(self._cfg), self.phones.on and self.phones.firewall()):
             await asyncio.to_thread(parts.install.check_firewall, self._cfg)
         if self.host is not None:
             self.host.sweep()
@@ -218,17 +222,20 @@ class Tailnet:
             self.changed()
 
     def _place_entrance(self) -> None:
-        if self.entrance is None:
-            return
+        if self.entrance is not None:
+            self._place(self.entrance, self._parts.install.firewall(self._cfg))
+        self.phones.place()
+
+    def _place(self, entrance: Any, firewall: str) -> None:
         status = self._parts.tailscale.status()
-        if status.state in ("starting", "error") and status.detail != "other_user" and self.entrance.state["state"] == "on":
+        if status.state in ("starting", "error") and status.detail != "other_user" and entrance.state["state"] == "on":
             return  # not read this time, which says nothing: closing would cut off every computer at work here
         if not (status.state in ("online", "offline") and status.tun and status.ip):
-            self.entrance.listen_on(None, "userspace" if status.state == "userspace" else "tailscale")
-        elif self._parts.install.firewall(self._cfg) == "missing":
-            self.entrance.listen_on(None, "firewall")
+            entrance.listen_on(None, "userspace" if status.state == "userspace" else "tailscale")
+        elif firewall == "missing":
+            entrance.listen_on(None, "firewall")
         else:
-            self.entrance.listen_on(status.ip)
+            entrance.listen_on(status.ip)
 
     # --- the document ---------------------------------------------------------------------------------------------------
 
@@ -264,6 +271,7 @@ class Tailnet:
             ],
             "hosts": hosts,
             "helpers": [{key: helper[key] for key in ("node_id", "instance_id", "name")} for helper in helpers],
+            "phones": self.phones.document(),
         }
 
     def _saved_hosts(self) -> list[dict[str, str]]:
@@ -297,16 +305,19 @@ class Tailnet:
 
     # --- what the operator does -----------------------------------------------------------------------------------------
 
+    async def require_tun(self) -> None:
+        """A Tailscale without a network of its own hands every connection from outside on from 127.0.0.1, which local
+        mode takes for the operator."""
+        status = await asyncio.to_thread(self._parts.tailscale.refresh)
+        if status.state == "userspace" or (status.state in ("online", "offline") and not status.tun):
+            raise HTTPException(status_code=409, detail=tr("tailnet.userspace"))
+
     async def enable(self, on: bool) -> None:
         async with self._switching:
             if on == self.on:
                 return
             if on:
-                status = await asyncio.to_thread(self._parts.tailscale.refresh)
-                # Such a Tailscale hands every connection from outside on from 127.0.0.1, which local mode takes for the
-                # operator.
-                if status.state == "userspace" or (status.state in ("online", "offline") and not status.tun):
-                    raise HTTPException(status_code=409, detail=tr("tailnet.userspace"))
+                await self.require_tun()
                 try:
                     await self._switch_on()
                 except Exception:
@@ -369,6 +380,7 @@ def register_live_tailnet_routes(
     """The caller starts and stops what this returns with the server."""
     tailnet = Tailnet(app, cfg, sched, make_parts=make_parts)
     app.state.tailnet, app.state.joined = tailnet, None
+    register_live_phone_routes(app, cfg=cfg, sched=sched, tailnet=tailnet)
 
     @app.get("/api/live/tailnet")
     async def live_tailnet() -> dict[str, Any]:

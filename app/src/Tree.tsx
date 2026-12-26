@@ -19,6 +19,8 @@ import { resultOf, took } from "./TaskWork";
 import { byChecks, count, fold, isOpen, kept, rowOf, type Past, type Row, type Tree } from "./taskTree";
 import type { Task } from "./types";
 import { Icon } from "./ui";
+import { UndoButton } from "./Undo";
+import { canUndo, undoRuns, undoWord } from "./undoText";
 
 /** Where the trees of a conversation are folded or opened by hand; it outlives a look into one of the tasks. */
 export interface Folds { is: Record<string, boolean>; set: (key: string, on: boolean) => void }
@@ -92,10 +94,11 @@ function TaskRow({ row, desk, all, trunk, fresh, change, lit, kin, onKin, open, 
 }) {
   const { task, now } = row;
   const { ws, projectId } = desk;
+  const may = desk.unsent || isOpen(ws.snap.snapshot?.runs.find((r) => r.run_id === task?.run_id));
   const who = agentName(desk, row.agent);
   const title = plainTitle(row.title);
   const waits = ["deps", "quota", "balance", "busy"].includes(now?.is ?? ""); // what for is said in full
-  const word = !now ? "" : task && waits ? detail(task, now, all, desk)
+  const word = !now ? "" : task && undoWord(task) ? undoWord(task)! : task && waits ? detail(task, now, all, desk)
     : stateWords(now, { checked: task?.progress?.verification, reviewed: Boolean(task && isReviewed(task, brainOf(desk, ws.snap.snapshot?.runs ?? [], task), projectId)) });
   const what = !task || !now || waits ? "" : now.is === "permission" && task.permission?.waiting ? T(`要「${levelName(task.permission.waiting.level)}」`, `wants “${levelName(task.permission.waiting.level)}”`)
     : ["review", "merged", "kept"].includes(now.is) ? row.result?.split("\n")[0]!.replaceAll(/[*`#]/g, "").trim() || "" : detail(task, now, all, desk);
@@ -110,11 +113,12 @@ function TaskRow({ row, desk, all, trunk, fresh, change, lit, kin, onKin, open, 
     <span className="node"><AgentMark tile {...markOf(desk, row.agent)} /></span>
     <div className="hd"><button className="ti" title={T("打开这个任务的对话", "Open this task's conversation")} aria-label={`${title}${T("，", ", ")}${[who, word].filter(Boolean).join(T("，", ", "))}`} onClick={() => desk.openTask(row.id)}>{title}</button>
       {task && <Again task={task} />}
+      {now?.is === "merged" && task && canUndo(task) && may && <UndoButton taskId={row.id} title={title} desk={desk} />}
       {task && now && now.step >= 0 && now.mood !== "ok" && ["run", "hold"].includes(now.mood) ? <Since at={task.progress?.started_at} label={T("这一次", "This attempt")} />
         : now && ["ok", "bad"].includes(now.mood) && row.at && <time>{clock(task?.updated_at ?? row.at)}</time>}
       {more && <button className="more" aria-expanded={open} aria-label={open ? T("收起经过", "Hide what happened") : T("看经过", "Show what happened")} onClick={() => onOpen(!open)}><Icon name="down" /></button>}</div>
     {before && !open && <p className={`was ${before.kind}`} title={pastText(before)}><Mark glyph={PAST_GLYPH[before.kind]} /><span>{pastText(before)}</span></p>}
-    <p className="is"><Now is={now ? standIcon(now) : "gone"} at={now?.step ?? 0} />
+    <p className="is"><Now is={undoRuns(task?.undo) ? "run" : now ? standIcon(now) : "gone"} at={now?.step ?? 0} />
       <span className="by">{who}</span>{word && <span className="word" title={waits ? word : undefined}>{word}</span>}
       {task && now && (now.is === "work" || now.is === "quiet") ? <Live task={task} /> : what && <span className="step" title={what}>{what}</span>}</p>
     {open && more && <div className="in">

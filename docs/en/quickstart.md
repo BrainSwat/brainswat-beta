@@ -22,7 +22,7 @@ curl -fsSL https://raw.githubusercontent.com/BrainSwat/brainswat-beta/main/insta
 
 The script needs no sudo and brings its own Python. If the terminal does not find `bswat` afterwards, do what the last lines of the script say and open a new terminal.
 
-**Windows, from the command line:** you need this instead of the installer to open BrainSwat on your phone, or for other computers to join with a command. Install [Git for Windows](https://git-scm.com/download/win), then run in PowerShell:
+**Windows, from the command line:** you need this instead of the installer to open BrainSwat in the browser of another computer, or for other computers to join with a command. Install [Git for Windows](https://git-scm.com/download/win), then run in PowerShell:
 
 ```powershell
 irm https://raw.githubusercontent.com/BrainSwat/brainswat-beta/main/install.ps1 | iex

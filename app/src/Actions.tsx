@@ -1,5 +1,6 @@
 import { useState } from "react";
 import { api, q } from "./api";
+import { onTheComputer } from "./phoneText";
 import { T, clock } from "./i18n";
 import { headline, notStarted, ruleOf, takeovers } from "./model";
 import { topUp } from "./balance";
@@ -14,7 +15,7 @@ import { DROP, sure } from "./controls";
 
 export interface Desk {
   ws: Workspace; projectId: string; entities: Entity[]; refresh: () => Promise<void>;
-  openTask: (taskId: string) => void; seeChanges: (taskId: string) => void; /** The tasks whose changes are on screen, and BATCH for a whole batch. */ reviewing: ReadonlySet<string>; /** The operator has decided about a task. */ settled: (taskId: string) => void; browse: () => void; openChat: (conversationId?: string) => void; openMachines: () => void; openTailscale: () => void;
+  openTask: (taskId: string) => void; seeChanges: (taskId: string) => void; /** The tasks whose changes are on screen, and BATCH for a whole batch. */ reviewing: ReadonlySet<string>; /** The operator has decided about a task. */ settled: (taskId: string) => void; browse: () => void; openChat: (conversationId?: string) => void; openMemory: () => void; openMachines: () => void; openTailscale: () => void; /** Merged work waits to be delivered. */ unsent: boolean;
 }
 
 const LABELS: Record<string, [string, string]> = {
@@ -27,7 +28,7 @@ const LABELS: Record<string, [string, string]> = {
 };
 
 /** The changes are on screen with their own buttons: no second pair of them beside it. */
-export const Reviewing = () => <p className="h">{T("正在左边看改动", "Its changes are open on the left")}</p>;
+export const Reviewing = () => <p className="h">{T("正在看改动", "Its changes are open")}</p>;
 
 /** The buttons that settle one inbox item, on a card, in the chat and in the panel. `primary` makes the first one orange. */
 export function ItemActions({ item, desk, primary, most }: { item: InboxItem; desk: Desk; primary?: boolean; most?: number }) {
@@ -35,7 +36,7 @@ export function ItemActions({ item, desk, primary, most }: { item: InboxItem; de
   const say = useSay();
   const [asking, setAsking] = useState(false);
   const { ws, projectId } = desk;
-  const buttons: { label: string; run: () => void; /** Decides nothing: a small card never leaves it out beside a button that does. */ look?: boolean }[] = [];
+  const buttons: { label: string; run: () => void; /** Decides nothing: a small card never leaves it out beside a button that does. */ look?: boolean; /** Never the orange one, also where a phone has no other. */ drops?: boolean }[] = [];
 
   const send = (path: string, method: string, body?: unknown, done?: string) => act(async () => {
     const result = await api<{ merged?: boolean; status?: string; reasons?: string[]; fire?: { outcome: string; reason: string | null } }>(path, method, body);
@@ -83,7 +84,7 @@ export function ItemActions({ item, desk, primary, most }: { item: InboxItem; de
     else if (action.id === "reply") buttons.push({ label: text, run: () => desk.openChat(item.conversation_id) });
     else if (action.input) buttons.push({ label: text, run: () => setAsking(true) });
     else if (action.method !== "GET") {
-      buttons.push({ label: text, run: async () => {
+      buttons.push({ label: text, drops: action.id === "drop", run: async () => {
         if (action.id === "drop" && !(await sure(DROP()))) return;
         // A card has room for the headline only.
         if (most && (givesMore(action) || action.id === "promote_note") && !(await sure({ title: headline(item), text: itemDetail(item, desk), act: text }))) return;
@@ -105,10 +106,11 @@ export function ItemActions({ item, desk, primary, most }: { item: InboxItem; de
       </form>
     );
   }
-  return (
+  return (<>
+    {item.on_the_computer && !most && <p className="h">{buttons.some((b) => !b.look) ? T("其余的选择在电脑上。", "The other choices are on the computer.") : onTheComputer()}</p>}
     <div className="acts">
-      {buttons.slice(0, most).map((b, i) => <button key={b.label} disabled={busy} data-look={b.look} className={primary && i === 0 ? "you" : ""} title={b.label} onClick={b.run}>{b.label}</button>)}
-    </div>
+      {buttons.slice(0, most).map((b, i) => <button key={b.label} disabled={busy} data-look={b.look} className={primary && i === 0 && !b.drops ? "you" : ""} title={b.label} onClick={b.run}>{b.label}</button>)}
+    </div></>
   );
 }
 

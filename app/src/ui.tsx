@@ -9,13 +9,13 @@ import { blocks, follow, inline, type Block, type Inline } from "./markdown";
 export { Dialog } from "./controls";
 export { Icon } from "./icons";
 
-/** `failed`: stays until it is closed or the next action begins. `"keep"`: no failure, but it stays until it is closed. */
-type Say = (text: string, failed?: boolean | "keep") => void;
+/** `failed`: stays until it is closed or the next action begins. `"keep"`: no failure, but it stays until it is closed. A function: takes back what was done. */
+type Say = (text: string, failed?: boolean | "keep" | (() => void)) => void;
 const Toast = createContext<Say>(() => undefined);
 export const useSay = () => useContext(Toast);
 
 export function ToastProvider({ children }: { children: ReactNode }) {
-  const [shown, setShown] = useState<{ text: string; within?: Element; keep?: boolean }>({ text: "" });
+  const [shown, setShown] = useState<{ text: string; within?: Element; keep?: boolean; undo?: () => void }>({ text: "" });
   const { text, within } = shown;
   const stays = shown.within !== undefined;
   const timer = useRef<ReturnType<typeof setTimeout>>(undefined);
@@ -24,15 +24,17 @@ export function ToastProvider({ children }: { children: ReactNode }) {
   const close = () => { kept.current = false; setShown({ text: "" }); };
   // Dialogs lie above the page; what is shown last lies above them.
   useEffect(() => { if (text) { try { box.current?.hidePopover(); box.current?.showPopover(); } catch { /* an old browser shows it in the page */ } } }, [shown]);
-  const say: Say = (next, bad) => {
+  const say: Say = (next, how) => {
+    const undo = typeof how === "function" ? how : undefined, bad = undo ? false : how;
     if (!next && kept.current) return;
     kept.current = bad === "keep";
     // A failure stays until it is read: inside the open dialog, as nothing outside of one can be clicked.
-    setShown({ text: next, within: bad ? topDialog() ?? document.body : undefined, keep: bad === "keep" });
+    setShown({ text: next, within: bad ? topDialog() ?? document.body : undefined, keep: bad === "keep", undo });
     clearTimeout(timer.current);
-    if (!bad) timer.current = setTimeout(() => setShown({ text: "" }), 3500);
+    if (!bad) timer.current = setTimeout(() => setShown({ text: "" }), undo ? 8000 : 3500);
   };
-  const toast = <div id="toast" ref={box} popover="manual" role={stays && !shown.keep ? "alert" : "status"} className={`${text ? "on" : ""} ${stays ? "bad" : ""}`}>{text && <State is={stays && !shown.keep ? "bad" : "ok"} />}<span>{text}</span>
+  const toast = <div id="toast" ref={box} popover="manual" role={stays && !shown.keep ? "alert" : "status"} className={`${text ? "on" : ""} ${stays ? "bad" : shown.undo ? "undo" : ""}`}>{text && <State is={stays && !shown.keep ? "bad" : "ok"} />}<span>{text}</span>
+    {shown.undo && <button type="button" className="ghost s" onClick={() => { clearTimeout(timer.current); close(); shown.undo!(); }}><Icon name="back" size={14} />{T("撤销", "Undo")}</button>}
     {stays && <button type="button" className="ghost only" onClick={(e) => { e.stopPropagation(); close(); }} aria-label={T("关闭", "Close")}><Icon name="close" /></button>}</div>;
   return <Toast.Provider value={say}>{children}{within ? createPortal(toast, within) : toast}</Toast.Provider>;
 }

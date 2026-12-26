@@ -10,6 +10,7 @@ from __future__ import annotations
 import asyncio
 import re
 import shlex
+import shutil
 from collections.abc import Awaitable, Callable
 from typing import Any
 
@@ -18,6 +19,7 @@ import httpx
 from ma_core.config import WorkerConfig, load_paired_credentials, save_paired_credentials
 from ma_core.instruction_files import cli_name
 from ma_core.permission_levels import PERMISSION_CAPABILITY
+from ma_core.skills import SKILLS_CAPABILITY
 from ma_worker.adapters.acp_adapter import AcpAdapter
 from ma_worker.adapters.base import ExecutorAdapter
 from ma_worker.adapters.custom_cli_adapter import CustomCliAdapter
@@ -28,6 +30,7 @@ from ma_worker.daemon import BrokerStartupError, WorkerDaemon
 from ma_worker.diagnostics import DiagnosticResult
 from ma_worker.discovery import worker_identity
 from ma_worker.slots import Slots
+from ma_worker.turn_files import files_dir
 
 CONNECTED, UNREACHABLE, REFUSED, REMOVED = "connected", "unreachable", "refused", "removed"
 MAX_PAUSE_SEC = 60.0
@@ -39,7 +42,8 @@ REMOVED_REASONS = frozenset({"node_retired", "credentials_revoked"})  # as `ma_c
 
 CAPABILITIES = (
     "verification.direct_exec", "project.prepare_commands", "brain.review_fetch", "brain.code_copy", "brain.own_folder",
-    "task.model_choice", PERMISSION_CAPABILITY,
+    "brain.turn_stop", "brain.turn_files",
+    "task.model_choice", PERMISSION_CAPABILITY, SKILLS_CAPABILITY,
 )
 # Everything else is refused, also what a later version of the host may add.
 ALLOWED_DIAGNOSTICS = frozenset({
@@ -205,6 +209,7 @@ class JoinedWorker(WorkerDaemon):
         if not BRAIN_ID_PATTERN.fullmatch(brain_id):
             return self._check(result, "brain_token", False, "Invalid planner ID")
         self._brain_token(brain_id).unlink(missing_ok=True)
+        await asyncio.to_thread(shutil.rmtree, files_dir(self.config.local_root, brain_id), ignore_errors=True)
         if (turn := self._turns.get(brain_id)) is not None:
             turn.cancel()  # its CLI can reach the host no more and would only use up quota
         return self._check(result, "brain_token", True, f"Planner '{brain_id}' removed from this computer")

@@ -1,0 +1,34 @@
+/* In the window program: there is no title bar, and the page goes up to the window's edges. `data-shell` says in which system,
+   `data-window` how the window is now (frame.ts). In a browser neither is there, and nothing here applies. */
+.hold{position:fixed;inset:0 0 auto;height:48px;pointer-events:none;app-region:drag}
+/* taken out of it: what is pressed or pulled at the top. Not every button of the page: one that is scrolled out of sight below a header would leave a hole in it */
+[data-shell] :is(.crown,.strip,.top,#app>header,.banners,.bare,.veil,.begin) :is(button,a,input,textarea,select,summary,label,.tab),[data-shell] :is(.grip,.gutter,#add,#open,#info>.x,main:not(.rowed) .card,#order,.pop,.float,.dialog,#toast){app-region:no-drag}
+
+/* the buttons of Windows. As large as `WIDTH` and `HEIGHT` in desktop/src/buttons.rs, which lays its own window over them */
+.caption{position:fixed;right:0;top:0;z-index:95;display:flex;color:var(--ink2);pointer-events:none}.caption i{display:grid;place-items:center;width:46px;height:48px;transition:background var(--quick),color var(--quick)}
+[data-window~=min-hot] .min,[data-window~=max-hot] .max{background:var(--fill2);color:var(--ink)}[data-window~=min-down] .min,[data-window~=max-down] .max{background:var(--line2);color:var(--ink)}[data-window~=close-hot] .close{background:var(--shut);color:var(--on-mark)}[data-window~=close-down] .close{background:var(--shut-down);color:var(--on-mark)}
+[data-window~=away] .caption i:not([data-window~=close-hot] .close){opacity:.5}.max>:last-child{display:none;transform:scaleX(-1)}[data-window~=maximised] .max>:first-child{display:none}[data-window~=maximised] .max>:last-child{display:block}
+/* what stands beside them keeps its room, with a line between */
+[data-shell=windows] :is(#talk>header,#app>header){padding-right:151px}[data-shell=windows] :is(#talk>header,#info,#open,#app>header)::after{content:"";position:absolute;right:142px;top:16px;width:1px;height:16px;background:var(--line2)}[data-shell=windows] main>#open::after{right:-14px;top:50%;translate:0 -50%}
+[data-shell=windows] #info>.head{min-height:56px;padding:10px 151px 6px 48px}[data-shell=windows] #info>.x{right:auto;left:10px;top:8px}
+[data-shell=windows] #talk{container-type:inline-size}
+/* a box above the page leaves the corners free: the window can be closed or moved while it is open */
+[data-shell] .dialog{max-height:calc(100dvh - 112px)}
+
+@media(min-width:900px){
+[data-shell] main{height:100%;margin:0 0 0 1px;border-radius:var(--r3) 0 0 var(--r3)}[data-shell] .bareapp main{margin:0;border-radius:0}
+[data-shell] .strip{height:48px}[data-shell] #add{top:10px}[data-shell] main>#open{top:0;height:48px;display:grid;align-items:center}[data-shell] #open>.state{top:7px}[data-shell] .rowed #chat.begin{top:72px}[data-shell] .rowed>.banners{top:60px}
+[data-shell=windows] #open{right:156px}[data-shell=windows] .rowed:has(>#open) .panes>[data-panel]:last-child .strip{padding-right:192px}[data-shell=windows] .rowed:has(>#chat.begin) .panes>[data-panel]:last-child .strip{padding-right:151px}
+/* a card that was moved up there goes under them, not into them */
+[data-shell=windows] main:not(.rowed) #cv::after{content:"";position:absolute;right:0;top:0;z-index:1;width:142px;height:48px;border-radius:0 0 0 var(--r3);background:var(--stage);pointer-events:none}[data-shell=windows] main:not(.rowed):has(>#open) #cv::after{width:192px}
+/* a narrow conversation: its title before the button that makes it larger */
+@container(max-width:372px){[data-shell=windows] .top>.enlarge{display:none}}
+/* macOS: its three dots in the first row, beside the button that folds the sidebar, and the project in the next */
+[data-shell=macos]:not([data-window~=fullscreen]) #side{position:relative;padding-top:46px}[data-shell=macos]:not([data-window~=fullscreen]) #side:not(.shut) .crown>.only{position:absolute;right:8px;top:7px}
+}
+@media(max-width:899px){
+[data-shell] #app{grid-template-rows:48px minmax(0,1fr)}[data-shell] #app.bareapp{grid-template-rows:minmax(0,1fr)}[data-shell] .bareapp main{height:calc(100% - 48px);margin-top:48px}
+[data-shell] #app>header{position:relative}[data-shell] #app>header .needs{flex:0 1 auto;min-width:32px;padding:0 8px;overflow:hidden}[data-shell] #app>header .needs>span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}[data-shell] #app>header>.proj{flex:none;max-width:min(46vw,calc(100vw - 232px))}
+[data-shell=windows] #talk>header{padding-right:12px}[data-shell=windows] :is(#talk>header,#info)::after{display:none}[data-shell=windows] #info>.head{padding-right:20px}
+[data-shell=macos]:not([data-window~=fullscreen]) #app>header{padding-left:80px}
+}

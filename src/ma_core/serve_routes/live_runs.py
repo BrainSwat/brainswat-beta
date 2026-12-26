@@ -30,11 +30,12 @@ from ma_broker.scheduling.project_deletion import ProjectDeletionBlocked
 from ma_broker.scheduling.projects import checked_out_branch, is_repository_at, uncommitted_at
 from ma_core.config import BrokerConfig, utc_now_iso
 from ma_core import terminal_launch
-from ma_core.operator_auth import LOOPBACK_HOSTS, same_origin
+from ma_core.operator_auth import LOOPBACK_HOSTS, from_phone, same_origin
 from ma_core.schemas import SchemaValidationError
 from ma_core.serve_routes._support import (
     _publish_brain_instructions,
     _publish_canvas_policies,
+    for_phone,
     remove_project_from_studio,
     _require_registered_project,
     planner_refusal,
@@ -165,8 +166,8 @@ def register_live_run_routes(
         return {"brain_id": body.brain_id, "token": token}
 
     @app.get("/api/live/brains")
-    async def live_list_brains() -> dict[str, Any]:
-        return {"brains": sched.list_brains()}
+    async def live_list_brains(request: Request) -> dict[str, Any]:
+        return for_phone(request, "brains", {"brains": sched.list_brains()})
 
     @app.put("/api/live/brains/{brain_id}/managed")
     async def live_manage_brain(brain_id: str, body: ManageBrainRequest) -> dict[str, Any]:
@@ -617,11 +618,17 @@ def register_live_run_routes(
 
     write_backs: set[str] = set()
 
+    def wait_for_undo(project_id: str) -> None:
+        """F85: the code is about to change by itself, so nothing is delivered until an undo has ended."""
+        with _task_errors_as_http():
+            sched.require_no_open_undo(project_id)
+
     async def write_back_local(project_id: str) -> dict[str, Any]:
         """Delivery to a plain directory on the Broker's machine (B135): its project files become the integration
         branch's, as the take-back to a plain directory on a node does."""
         if project_id in write_backs:
             raise HTTPException(status_code=409, detail=f"Project '{project_id}' is already being written back")
+        wait_for_undo(project_id)
         write_backs.add(project_id)
         try:
             result = await asyncio.to_thread(sched.write_back_local_directory, project_id)
@@ -635,7 +642,7 @@ def register_live_run_routes(
             write_backs.discard(project_id)
 
     @app.post("/api/live/projects/{project_id}/integration/export")
-    async def live_export_integration(project_id: str) -> dict[str, Any]:
+    async def live_export_integration(request: Request, project_id: str) -> dict[str, Any]:
         """Export the integration branch to the source directory on the Broker's machine: a repository gets it as
         its `agent/integration` branch; plain files are written back (B135)."""
         project = sched.get_project(project_id)
@@ -643,7 +650,7 @@ def register_live_run_routes(
         git_url = shlex.quote(f"{broker_url.rstrip('/')}/git/{project_id}.git")
         refspec = shlex.quote(f"refs/heads/{branch.removeprefix('refs/heads/')}:{EXPORT_REF}")
         # As for the import push command: local mode carries the fixed loopback token, other modes a placeholder.
-        if cfg.network_mode == "local":
+        if cfg.network_mode == "local" and not from_phone(request):
             token, lead = getattr(app.state, "operator_token", ""), " In the source repository, run: "
         else:
             token, lead = "<operator token>", " In the source repository, replace <operator token> and run: "
@@ -651,6 +658,7 @@ def register_live_run_routes(
         local = require_local_source(project_id, tr("source.hint.export") + manual_hint)
         if not local["is_git"]:
             return await write_back_local(project_id)
+        wait_for_undo(project_id)
         try:
             return await sched.export_integration(project_id, source_path=local["path"], actor_id="operator")
         except StateConflictError as exc:
@@ -660,6 +668,13 @@ def register_live_run_routes(
 
     land_jobs = LandJobs()
     app.state.land_jobs = land_jobs
+
+    def delivery_running(project_id: str) -> bool:
+        """What of a delivery only this process knows, for an undo (F85)."""
+        jobs = (land_jobs.get(project_id), app.state.upstream_jobs.get(project_id))
+        return project_id in write_backs or any(job and job["status"] == "running" for job in jobs)
+
+    sched.delivery_running = delivery_running
 
     def land_commands(config: dict[str, Any]) -> list[dict[str, Any]] | None:
         return (
@@ -695,6 +710,7 @@ def register_live_run_routes(
         protected = git_cfg.get("protected_branches") or ["main"]
         main_branch = str(protected[0]).removeprefix("refs/heads/")
         source_path, commands = land_preconditions(project_id, project)
+        wait_for_undo(project_id)
         integration_branch = git_cfg.get("integration_branch", EXPORT_BRANCH)
         loop = asyncio.get_running_loop()
 
@@ -817,6 +833,8 @@ def register_live_run_routes(
             return refuse("no_source", "The project's code was pushed to the Broker, not imported from a directory or "
                           "an address, so there is nowhere to deliver it to." if source else
                           "The project has no recorded source to deliver to.")
+        if sched.undo_open(project_id):
+            return refuse("undo_open", tr("undo.delivery_waits"))
         if kind == "pull_request":
             target = sched.pull_request_target(project)
             plan["details"] = {"host": target["host"], "repository": target["repository"], "base": target["base"]}
@@ -1097,7 +1115,7 @@ def register_live_run_routes(
             overview = sched.get_project_runs_overview(pid, include_archived=include_archived)
             guardrails = project["config"]["guardrails"]
             overview["max_total_attempts_per_run"] = int(guardrails.get("max_total_attempts_per_run", 50))
-        return {
+        return for_phone(request, "snapshot", {
             "connected": True,
             "unified": True,
             "network_mode": cfg.network_mode,
@@ -1124,17 +1142,17 @@ def register_live_run_routes(
             "winding_down": sched.winding_down,
             # Whether this page can have the system's own dialog for choosing a folder opened.
             "folder_dialog": can_choose_folder(request),
-        }
+        })
 
     @app.get("/api/live/inbox")
-    async def live_inbox(response: Response, project_id: str) -> dict[str, Any]:
+    async def live_inbox(request: Request, response: Response, project_id: str) -> dict[str, Any]:
         """What needs the operator now (docs/13 §4.3): structured items with their actions, and the total."""
         try:
             result = sched.get_operator_inbox(project_id)
         except LookupError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         response.headers["Cache-Control"] = "no-store"
-        return result
+        return for_phone(request, "inbox", result)
 
     @app.get("/api/live/inbox-totals")
     async def live_inbox_totals(response: Response) -> dict[str, Any]:
@@ -1151,7 +1169,7 @@ def register_live_run_routes(
             raise HTTPException(status_code=404, detail=str(exc)) from exc
 
     @app.get("/api/live/tasks/{task_id}")
-    async def live_task_detail(task_id: str) -> dict[str, Any]:
+    async def live_task_detail(request: Request, task_id: str) -> dict[str, Any]:
         st = app.state.storage
         task = st.query_one("SELECT * FROM tasks WHERE task_id = ?", (task_id,))
         if not task:
@@ -1216,7 +1234,11 @@ def register_live_run_routes(
 
             if outside := scope_outside_files(task["spec"], latest["report"]):
                 latest["scope_outside"] = outside
-        return {"task": task, "attempts": attempts, "artifacts": artifacts, "events": events, "logs": logs}
+        if undo := sched.undo_views(task["project_id"]).get(task_id):  # F85
+            task["undo"] = undo
+        return for_phone(request, "task", {
+            "task": task, "attempts": attempts, "artifacts": artifacts, "events": events, "logs": logs,
+        })
 
     @app.get("/api/live/tasks/{task_id}/diff")
     def live_task_diff(
@@ -1236,7 +1258,7 @@ def register_live_run_routes(
         async def _gen():
             try:
                 for evt in sched.list_events_since(project_id=project_id, after_seq=after_seq, limit=200):
-                    yield {"id": str(evt["seq"]), "event": evt["event_type"], "data": json.dumps(evt)}
+                    yield {"id": str(evt["seq"]), "event": evt["event_type"], "data": json.dumps(for_phone(request, "event", evt))}
                 while True:
                     if await request.is_disconnected():
                         break
@@ -1245,7 +1267,8 @@ def register_live_run_routes(
                         if project_id and evt.get("project_id") not in (project_id, "_global", "_system"):
                             continue
                         # What only tells the page to read again has no place in the order of events to go on from.
-                        yield {**({"id": str(evt["seq"])} if "seq" in evt else {}), "event": evt["event_type"], "data": json.dumps(evt)}
+                        yield {**({"id": str(evt["seq"])} if "seq" in evt else {}), "event": evt["event_type"],
+                               "data": json.dumps(for_phone(request, "event", evt))}
                     except asyncio.TimeoutError:
                         yield {"event": "ping", "data": json.dumps({"time": utc_now_iso()})}
             finally:
@@ -1520,6 +1543,7 @@ def register_live_run_routes(
         try:
             return sched.cancel_run(
                 project_id=pid, run_id=run_id, reason=str(req.get("reason") or "Cancelled in Topology Studio")[:500],
+                stop_turn=True,
             )
         except StateConflictError as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
